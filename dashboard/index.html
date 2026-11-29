@@ -20,7 +20,7 @@
   <script src="/static/js/vendor/mermaid.min.js"></script>
   <script src="/static/js/vendor/marked.min.js"></script>
   <script src="/static/js/vendor/cytoscape.min.js"></script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=41">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=45">
 </head>
 <body>
 <div class="app-shell">
@@ -84,6 +84,9 @@
 
 <!-- ── Main column ───────────────────────────────────────────────────────── -->
 <main class="main">
+<!-- Mobile nav: hamburger opens the off-canvas rail drawer (<=720px) -->
+<button class="rail-hamburger" id="rail-hamburger" aria-label="Open navigation menu" aria-controls="rail" aria-expanded="false" onclick="toggleRailDrawer()"><span></span><span></span><span></span></button>
+<div class="rail-scrim" id="rail-scrim" onclick="closeRailDrawer()" aria-hidden="true"></div>
 <!-- ── Scan bar: which scan the dashboard is showing + start a new one ───────
      Shown only in platform mode (body.cp-platform, set by sessions.js). -->
 <div id="scan-bar" class="scan-bar">
@@ -260,7 +263,7 @@
 </div>
 
 <script src="/static/js/shared.js"></script>
-<script src="/static/js/common.js?v=9"></script>
+<script src="/static/js/common.js?v=10"></script>
 <script src="/static/js/overview.js"></script>
 <script src="/static/js/findings.js?v=10"></script>
 <script src="/static/js/coverage.js?v=1"></script>

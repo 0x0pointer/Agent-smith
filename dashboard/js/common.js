@@ -78,6 +78,7 @@
 
   function switchTab(name) {
     _activeTab = name;
+    if (typeof closeRailDrawer === 'function') closeRailDrawer();
     // Match by id, not by position: the rail's visual order is free to change.
     document.querySelectorAll('.tab-btn').forEach(b => {
       b.classList.toggle('active', b.id === 'tab-btn-' + name);
@@ -162,6 +163,24 @@
     });
   }
   window.toggleRailGroup = toggleRailGroup;
+
+  // ── Mobile nav drawer (<=720px): the rail is off-canvas; a hamburger opens it ──
+  function toggleRailDrawer(force) {
+    const rail = document.getElementById('rail');
+    const scrim = document.getElementById('rail-scrim');
+    const ham = document.getElementById('rail-hamburger');
+    if (!rail) return;
+    const open = (force === undefined) ? !rail.classList.contains('open') : !!force;
+    rail.classList.toggle('open', open);
+    if (scrim) scrim.classList.toggle('show', open);
+    if (ham) ham.setAttribute('aria-expanded', open ? 'true' : 'false');
+    document.body.classList.toggle('rail-open', open);
+  }
+  function closeRailDrawer() { toggleRailDrawer(false); }
+  window.toggleRailDrawer = toggleRailDrawer;
+  window.closeRailDrawer = closeRailDrawer;
+  // Esc closes the drawer
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeRailDrawer(); });
   window._initRailGroups = _initRailGroups;
 
   // ── HIR panel ────────────────────────────────────────────────────────────
