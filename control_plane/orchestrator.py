@@ -1152,6 +1152,7 @@ def list_runs() -> list[dict]:
             "updated_at": row.get("updated_at"),
             "client": _agent(row).get("client") or "",
             "model": _agent(row).get("model") or "",
+            "scan_mode": _agent(row).get("scan_mode") or "pentest",
         }
         for row in rows
     ]

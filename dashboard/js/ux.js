@@ -155,32 +155,34 @@ function _needsYouItems() {
   const session = _uxGet(() => _sessionData, null);
   const status = (session && session.status) || '';
 
+  // `count` is how many underlying things a row represents, so the badge can sum
+  // the REAL total (e.g. 2 resource requests) instead of the number of rows.
   if (_uxGet(() => _hirActive, false) || status === 'intervention_required') {
     items.push({ tone: 'danger', title: 'Scan paused — Smith needs a decision',
-                 detail: 'Nothing happens until you answer.', action: 'Answer now', run: 'hir' });
+                 detail: 'Nothing happens until you answer.', action: 'Answer now', run: 'hir', count: 1 });
   }
   const idle = _uxGet(() => window._scanIdle, null);
   if (idle && status !== 'intervention_required') {
     items.push({ tone: 'warn', title: 'Scan is idle',
                  detail: (idle.detail || 'Smith is not running.') + ' Nothing was restarted — it waits for you.',
-                 action: 'Resume scan', run: 'restart' });
+                 action: 'Resume scan', run: 'restart', count: 1 });
   }
   const wishes = _uxGet(() => _oaWishOpen, []) || [];
   if (wishes.length) {
     items.push({ tone: 'warn', title: `${wishes.length} request${wishes.length === 1 ? '' : 's'} from Smith`,
                  detail: String((wishes[0] && wishes[0].need) || 'Smith is blocked on something only you can provide.').slice(0, 140),
-                 action: 'Review', run: 'tab:setup-gates' });
+                 action: 'Review', run: 'tab:setup-gates', count: wishes.length });
   }
   const gates = (_uxGet(() => _oaGates, []) || []).filter(g => g && ['pending_election', 'elected_now', 'failed'].includes(g.status));
   if (gates.length) {
     items.push({ tone: 'warn', title: `${gates.length} manual setup step${gates.length === 1 ? '' : 's'} waiting`,
                  detail: 'A skill needs something set up by hand (a device, an emulator, a tunnel).',
-                 action: 'Review', run: 'tab:setup-gates' });
+                 action: 'Review', run: 'tab:setup-gates', count: gates.length });
   }
   const alerts = (_uxGet(() => _qaData && _qaData.alerts, []) || []).filter(a => a && a.urgency === 'high');
   if (alerts.length) {
     items.push({ tone: 'info', title: `${alerts.length} high-priority QA alert${alerts.length === 1 ? '' : 's'}`,
-                 detail: String(alerts[0].message || '').slice(0, 140), action: 'Open Timeline', run: 'tab:timeline' });
+                 detail: String(alerts[0].message || '').slice(0, 140), action: 'Open Timeline', run: 'tab:timeline', count: alerts.length });
   }
   return items;
 }
@@ -214,9 +216,15 @@ function renderNeedsYou() {
   const count = document.getElementById('needs-you-count');
   if (!btn || !panel) return;
   const items = _needsYouItems();
-  btn.hidden = items.length === 0;
-  if (!items.length) { toggleNeedsYou(false); panel.innerHTML = ''; panel.dataset.rendered = ''; return; }
-  if (count) count.textContent = String(items.length);
+  // Per-scan indicator: only while an open scan is in view, not on the platform /
+  // home pages (those carry their own "Needs you" panel). The data is the open
+  // scan's, so showing it globally was misleading (#needs-you-scope).
+  const onScan = !document.body.classList.contains('on-platform-tab');
+  if (!items.length) { btn.hidden = true; toggleNeedsYou(false); panel.innerHTML = ''; panel.dataset.rendered = ''; return; }
+  if (!onScan) { btn.hidden = true; toggleNeedsYou(false); return; }   // keep panel for when we return
+  btn.hidden = false;
+  // Sum the REAL totals (2 requests -> "2"), not the number of rows.
+  if (count) count.textContent = String(items.reduce((n, i) => n + (i.count || 1), 0));
   btn.classList.toggle('is-urgent', items.some(i => i.tone === 'danger'));
   const html = items.map(i => `<div class="needs-you-item is-${i.tone}">
       <div class="needs-you-text">

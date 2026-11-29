@@ -53,10 +53,35 @@ class SteeringDirective:
     ack_message: str | None = None
 
 
+def _effective_run_id(run_id: str | None) -> str | None:
+    """Explicit run_id wins; otherwise fall back to the worker's own run
+    (``SMITH_RUN_ID``) in multi-run mode; else None (single-run -> global file).
+
+    Without this, a control-plane worker read/wrote the GLOBAL steering file while
+    ``/api/steer`` wrote the RUN's DB snapshot — so a human instruction sat pending
+    and was never injected on the agent's next tool call (the "instruction not
+    picked up" bug). The dashboard has no SMITH_RUN_ID and passes run_id explicitly,
+    so it is unaffected."""
+    if run_id:
+        return run_id
+    try:
+        from core import run_context as _rc
+        # Only auto-scope when there is an EXPLICIT SMITH_RUN_ID (a control-plane
+        # worker). run_context.run_id() defaults to "single-run" when unset, so
+        # gating on multi_run_mode() is what keeps single-run / tests on the global
+        # file instead of a bogus "single-run" DB snapshot.
+        if _rc.multi_run_mode():
+            return _rc.run_id()
+    except Exception:
+        pass
+    return None
+
+
 class SteeringQueue:
     """Persistent steering directive queue backed by steering_queue.json."""
 
     def _load(self, run_id: str | None = None) -> list[dict]:
+        run_id = _effective_run_id(run_id)
         if run_id:
             repo = _db.get_repository()
             if repo is None:
@@ -77,6 +102,7 @@ class SteeringQueue:
         return []
 
     def _save(self, directives: list[dict], run_id: str | None = None) -> None:
+        run_id = _effective_run_id(run_id)
         try:
             if run_id:
                 repo = _db.get_repository()

@@ -159,16 +159,23 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
     index = _read("index.html")
     common = _read("js", "common.js")
     platform = index[index.index('id="rail-items-platform"'):index.index('id="rail-scan"')]
-    primary = index[index.index('id="rail-items-primary"'):index.index('data-group="more"')]
+    # The open scan's pages are now ONE flat list under "Open scan" — no collapsible
+    # "More" group and no sub-headers.
+    primary = index[index.index('id="rail-items-primary"'):index.index('</nav>')]
 
     # Pages about all scans come first...
     assert [t for t in ("home", "sessions", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
         ["home", "sessions", "all-findings", "apps", "knowledge"]
     assert platform.count('class="tab-btn') == 5
-    # ...then the three main pages of the open scan.
-    assert [t for t in ("findings", "coverage", "activity") if f'id="tab-btn-{t}"' in primary] == \
-        ["findings", "coverage", "activity"]
-    assert primary.count('class="tab-btn') == 3
+    # ...then ALL the open scan's pages, flat.
+    assert [t for t in ("findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log")
+            if f'id="tab-btn-{t}"' in primary] == \
+        ["findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log"]
+    assert primary.count('class="tab-btn') == 9
+    # No collapsible More group and no plain sub-headers anymore (the "Open scan"
+    # section title keeps rail-sub-head).
+    assert 'data-group="more"' not in index
+    assert '<span class="rail-sub">' not in index
     assert index.index('id="rail-items-platform"') < index.index('id="rail-scan-name"') < index.index('id="rail-items-primary"')
     # Every tab that still has a page has a rail button (nothing reachable became
     # unreachable). Components + Metrics were removed entirely; AI Red Team folded

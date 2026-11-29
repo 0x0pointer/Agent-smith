@@ -104,9 +104,9 @@ def test_dashboard_has_no_ai_redteam_tab():
     assert "switchTab('ai-redteam')" not in html
     assert "/static/js/ai-redteam.js" not in html
     assert 'id="tab-ai-redteam"' not in html
-    # the new AI panel (on the Findings page) + its script must be present
-    assert 'id="findings-ai-panel"' in html
-    assert "/static/js/ai-panel.js" in html
+    # No bespoke AI UI at all — AI/LLM findings just appear as normal findings.
+    assert 'id="findings-ai-panel"' not in html
+    assert "/static/js/ai-panel.js" not in html
 
 
 def test_parse_garak_eval_fallbacks(store):

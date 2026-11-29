@@ -217,7 +217,7 @@ function _pfRenderHome() {
   const serious = (f.critical || 0) + (f.high || 0);
   kpis.innerHTML = [
     _pfKpi('Active scans', t.active || 0, `${t.scans || 0} in total`, t.active ? 'good' : '', 'sessions'),
-    _pfKpi('Need you', t.needs_you || 0, t.needs_you ? 'Scans waiting for you' : 'Nothing is waiting', t.needs_you ? 'warn' : '', 'sessions'),
+    _pfKpi('Need you', t.needs_you || 0, t.needs_you ? 'Scans waiting for you' : 'Nothing is waiting', t.needs_you ? 'warn' : '', '#pf-home-needs'),
     _pfKpi('Open findings', f.total || 0, serious ? `${f.critical || 0} critical · ${f.high || 0} high` : 'None critical or high', serious ? 'bad' : '', 'all-findings'),
     _pfKpi('Apps tested', t.apps || 0, 'Grouped by host', '', 'apps'),
   ].join('');
@@ -234,10 +234,16 @@ function _pfRenderHome() {
   if (needs) {
     const waiting = (_pfOverview.runs || []).filter(r => (r.needs_you || []).length);
     needs.innerHTML = waiting.length
-      ? waiting.map(r => `<button type="button" class="pf-need" data-pf-action="open-run" data-run-id="${esc(r.run_id)}">
+      ? waiting.map(r => {
+          // Open the run AT THE ITEM: resource requests / manual setup live on the
+          // Operator Actions tab; a pause/idle is actioned from the scan's main view.
+          const why = (r.needs_you || []).join(' ').toLowerCase();
+          const gotoTab = /request|setup|gate/.test(why) ? 'setup-gates' : 'findings';
+          return `<button type="button" class="pf-need" data-pf-action="open-run" data-run-id="${esc(r.run_id)}" data-goto-tab="${gotoTab}">
             <span class="pf-need-target">${esc(r.target || r.run_id)}</span>
             <span class="pf-need-why">${r.needs_you.map(esc).join(' · ')}</span>
-          </button>`).join('')
+          </button>`;
+        }).join('')
       : '<div class="pf-empty"><p>Nothing needs you right now.</p></div>';
   }
 
@@ -444,11 +450,19 @@ function _pfOnClick(ev) {
   const action = el.getAttribute('data-pf-action');
   const runId = el.getAttribute('data-run-id') || '';
   const app = el.getAttribute('data-app') || '';
-  if (action === 'open-run' && typeof selectRun === 'function') selectRun(runId, { tab: 'findings' });
+  if (action === 'open-run' && typeof selectRun === 'function') selectRun(runId, { tab: el.getAttribute('data-goto-tab') || 'findings' });
   else if (action === 'stop-run') _pfStopRun(runId);
   else if (action === 'resume-run') _pfResumeRun(runId);
   else if (action === 'new-scan' && typeof openNewScanDialog === 'function') openNewScanDialog();
-  else if (action === 'goto') switchTab(el.getAttribute('data-tab') || 'home');
+  else if (action === 'goto') {
+    const dest = el.getAttribute('data-tab') || 'home';
+    if (dest.charAt(0) === '#') {   // a selector -> scroll to it on THIS page (e.g. the Needs-you panel)
+      const target = document.querySelector(dest);
+      if (target) { try { target.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch (e) { target.scrollIntoView(); } }
+    } else {
+      switchTab(dest);
+    }
+  }
   else if (action === 'open-finding') _pfOpenFinding(el.getAttribute('data-finding-id'), runId);
   else if (action === 'rescan-app') {
     const a = ((_pfOverview && _pfOverview.apps) || []).find(x => x.app === app);

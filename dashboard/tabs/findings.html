@@ -34,44 +34,9 @@
     </div>
   </div>
   <div id="vstats"></div>
-  <!-- #7: AI / LLM security panel — folded in from the old AI Red Team tab. Shown
-       ONLY when the scan has AI/LLM findings (ai-panel.js self-hides otherwise). -->
-  <div id="findings-ai-panel" class="fx-ai-panel" hidden></div>
   <details class="fx-legend" id="findings-legend" hidden>
     <summary>What do the verification labels mean?</summary>
     <dl id="findings-legend-list"></dl>
   </details>
   <div id="findings-wrap"><div class="empty-placeholder">No findings yet. They appear here as soon as Smith confirms one.</div></div>
 </div>
-
-<style>
-  /* #7 AI / LLM security panel on the Findings page */
-  /* :not([hidden]) so the panel's `display:flex` does NOT override the `hidden`
-     attribute — otherwise it shows as an empty box when there are no AI findings. */
-  .fx-ai-panel:not([hidden]) { border: 1px solid #7b78ff55; border-radius: 10px; background: #7b78ff0d;
-    padding: 12px 14px; margin: 4px 0 14px; display: flex; flex-direction: column; gap: 10px; }
-  .ai-panel-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .ai-panel-head h3 { margin: 0; font-size: var(--fs-md, .98rem); color: #9d9bff; }
-  .ai-panel-sub { font-size: var(--fs-xs, .74rem); color: var(--text-dim, #8b949e); }
-  .ai-panel-sevs { display: flex; gap: 5px; margin-left: auto; flex-wrap: wrap; }
-  .ai-cov-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--fs-xs, .74rem); }
-  .ai-cov-label { color: var(--text-dim, #8b949e); margin-right: 2px; }
-  .ai-cov { padding: 1px 8px; border-radius: 999px; border: 1px solid; font-size: var(--fs-xs, .72rem); }
-  .ai-st-vuln { color: #f85149; border-color: #f8514966; background: #f8514915; }
-  .ai-st-clean { color: #3fb950; border-color: #3fb95055; background: #3fb95012; }
-  .ai-st-prog { color: #4f8cff; border-color: #4f8cff55; background: #4f8cff12; }
-  .ai-st-pend { color: #8b949e; border-color: #30363d; }
-  .ai-st-skip, .ai-st-na { color: #6e7681; border-color: #30363d; opacity: .8; }
-  .ai-finds { display: flex; flex-direction: column; gap: 2px; }
-  .ai-find { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: 6px;
-    text-decoration: none; color: var(--text, #c9d1d9); }
-  .ai-find:hover { background: #7b78ff1a; }
-  .ai-find-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ai-tool { font-size: var(--fs-xs, .7rem); color: #8b949e; font-family: ui-monospace, SFMono-Regular, monospace; }
-  .ai-sev { font-size: var(--fs-xs, .7rem); font-weight: 700; padding: 1px 7px; border-radius: 4px; text-transform: uppercase; }
-  .ai-sev-critical { background: #f8514922; color: #f85149; }
-  .ai-sev-high { background: #fa8c1622; color: #fa8c16; }
-  .ai-sev-medium { background: #d2992222; color: #d29922; }
-  .ai-sev-low { background: #5bf29b22; color: #5bf29b; }
-  .ai-sev-info { background: #7b78ff22; color: #9d9bff; }
-</style>

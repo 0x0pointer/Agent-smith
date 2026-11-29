@@ -2156,6 +2156,11 @@
 .sess-row { cursor:pointer; transition:background var(--dur-fast); }
 .sess-row:hover { background:var(--purple-dim); }
 .sess-id { font-family:var(--font-mono); color:var(--text-dim); font-size: var(--fs-2xs); }
+.runs-plat { color: var(--text-muted); }
+.runs-model { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-muted); white-space: nowrap; }
+.runs-type { white-space: nowrap; }
+.sess-auto { display: inline-block; font-size: var(--fs-2xs); font-weight: 700; letter-spacing: .04em;
+  padding: 0 5px; border-radius: var(--r-sm); background: rgba(250,140,22,.15); color: #fa8c16; border: 1px solid #fa8c1655; }
 
 /* New since last viewed — a left accent + faint glow. */
 .sess-new { box-shadow:inset 3px 0 0 var(--purple); background:var(--purple-dim); }

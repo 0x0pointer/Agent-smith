@@ -74,8 +74,7 @@
   // ── Tab switching ─────────────────────────────────────────────────────────
   // Order MUST match the .tab-btn DOM order in index.html's sidebar (switchTab maps by index).
   const TAB_NAMES = ['home', 'all-findings', 'apps', 'knowledge', 'findings', 'coverage', 'skills', 'activity', 'world-model', 'threat-model', 'setup-gates', 'logs', 'session-log', 'sessions'];
-  // (AI Red Team is no longer a tab — its useful elements fold into the Findings
-  //  page as a panel shown only when AI findings exist; see ai-panel.js. #7)
+  // (AI Red Team is no longer a tab — AI/LLM findings appear as normal findings.)
 
   function switchTab(name) {
     _activeTab = name;
@@ -96,6 +95,9 @@
     const tabEl = document.getElementById(`tab-${name}`);
     document.body.classList.toggle('on-platform-tab', !!tabEl && tabEl.classList.contains('tab-platform'));
     if (typeof platformOnTab === 'function') platformOnTab(name);
+    // #needs-you-scope: the top-right "Needs you" button is per-scan — refresh its
+    // visibility now that the platform/scan context may have changed.
+    if (typeof renderNeedsYou === 'function') renderNeedsYou();
     if (name === 'coverage')      pollCoverage();
     if (name === 'skills')        pollSkills();
     if (name === 'activity')      pollToolResults();

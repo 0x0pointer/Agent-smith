@@ -19,7 +19,7 @@
   <script src="/static/js/vendor/mermaid.min.js"></script>
   <script src="/static/js/vendor/marked.min.js"></script>
   <script src="/static/js/vendor/cytoscape.min.js"></script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=35">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=36">
 </head>
 <body>
 <div class="app-shell">
@@ -57,26 +57,16 @@
       </div>
       <p class="rail-scan-empty">Open a scan to see its findings, coverage and logs here.</p>
     </div>
-    <!-- Primary pages of the open scan. Everything else sits under "More"
-         (collapsed on first visit; state persists per group in localStorage —
-         see toggleRailGroup()/_initRailGroups() in common.js). -->
+    <!-- All pages of the open scan in one flat list under "Open scan" — no
+         collapsible "More" group and no sub-headers. -->
     <div class="rail-section rail-primary" data-group="primary">
       <div class="rail-group-items" id="rail-items-primary">
         <button class="tab-btn active" id="tab-btn-findings" onclick="switchTab('findings')">Findings</button>
         <button class="tab-btn" id="tab-btn-coverage" onclick="switchTab('coverage')">Coverage</button>
         <button class="tab-btn" id="tab-btn-activity" onclick="switchTab('activity')">Tool Results</button>
-      </div>
-    </div>
-    <div class="rail-section" data-group="more">
-      <button type="button" class="rail-group" aria-expanded="false" aria-controls="rail-items-more" onclick="toggleRailGroup('more')"><span class="rail-caret" aria-hidden="true"></span>More</button>
-      <div class="rail-group-items" id="rail-items-more">
-        <span class="rail-sub">Needs you</span>
         <button class="tab-btn" id="tab-btn-setup-gates" onclick="switchTab('setup-gates')">Operator Actions</button>
-        <span class="rail-sub">Results</span>
         <button class="tab-btn" id="tab-btn-skills" onclick="switchTab('skills')">Skills</button>
-        <span class="rail-sub">Analysis</span>
         <button class="tab-btn" id="tab-btn-world-model" onclick="switchTab('world-model')">World Model</button>
-        <span class="rail-sub">Logs</span>
         <button class="tab-btn" id="tab-btn-timeline" onclick="switchTab('timeline')">Timeline</button>
         <button class="tab-btn" id="tab-btn-logs" onclick="switchTab('logs')">Logs</button>
         <button class="tab-btn" id="tab-btn-session-log" onclick="switchTab('session-log')">Session Log</button>
@@ -269,23 +259,22 @@
 </div>
 
 <script src="/static/js/shared.js"></script>
-<script src="/static/js/common.js?v=7"></script>
+<script src="/static/js/common.js?v=9"></script>
 <script src="/static/js/overview.js"></script>
 <script src="/static/js/findings.js?v=7"></script>
-<script src="/static/js/ai-panel.js?v=1"></script>
 <script src="/static/js/coverage.js?v=1"></script>
 <script src="/static/js/world-model.js?v=7"></script>
 <script src="/static/js/threat-model.js?v=3"></script>
 <script src="/static/js/logs.js"></script>
 <script src="/static/js/session-log.js"></script>
-<script src="/static/js/sessions.js?v=6"></script>
-<script src="/static/js/platform.js?v=2"></script>
+<script src="/static/js/sessions.js?v=7"></script>
+<script src="/static/js/platform.js?v=3"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
 <script src="/static/js/skills.js"></script>
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/setup-gates.js?v=3"></script>
 <script src="/static/js/tool-results.js"></script>
-<script src="/static/js/ux.js"></script>
-<script src="/static/js/main.js?v=1"></script>
+<script src="/static/js/ux.js?v=1"></script>
+<script src="/static/js/main.js?v=2"></script>
 </body>
 </html>

@@ -93,8 +93,6 @@
   setInterval(() => { if (_activeTab === 'overview') pollOverview(); }, POLL_MS);
   setInterval(() => { if (_activeTab === 'activity') pollToolResults(); }, POLL_MS);
   setInterval(() => { if (_activeTab === 'world-model') pollWorldModel(); }, POLL_MS);
-  // AI panel (#7): refresh with the findings cadence when the Findings tab is open.
-  setInterval(() => { if (_activeTab === 'findings') pollAiPanel(); }, POLL_MS);
 
   // Request browser notification permission on load
   _requestNotifPermission();
@@ -105,7 +103,6 @@
   // Initial load
   pollOverview();
   pollFindings();
-  pollAiPanel();          // #7: AI/LLM panel on the Findings page (self-hides if none)
   pollSession();
   pollIntervention();
   pollCoverage();

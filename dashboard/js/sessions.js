@@ -482,15 +482,37 @@ function _renderRuns(rows, total) {
       <td class="runs-target">${_sessEsc(r.target || '—')}${isSel ? ' <span class="badge-cur">OPEN</span>' : ''}</td>
       <td><span class="sess-status sess-${_sessEsc(st)}">${_sessEsc(st)}</span></td>
       <td>${sevCell(r.run_id)}</td>
-      <td>${_sessEsc(r.depth || '—')}</td>
+      <td class="runs-plat">${_sessEsc(_platLabel(r.client))}</td>
+      <td class="runs-model" title="${_sessEsc(r.model || 'platform default')}">${_sessEsc(_modelLabel(r.model))}</td>
+      <td class="runs-type">${_scanTypeCell(r)}</td>
       <td title="${_sessEsc(started.title)}">${_sessEsc(started.text)}</td>
       <td class="sess-id">${_sessEsc(r.run_id || '')}</td>
       <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button></td>
     </tr>`;
   }).join('');
   out.innerHTML = `<table class="sessions-table">
-    <thead><tr><th>Target</th><th>Status</th><th>Findings</th><th>Depth</th><th>Started</th><th>Scan ID</th><th></th></tr></thead>
+    <thead><tr><th>Target</th><th>Status</th><th>Findings</th><th>Platform</th><th>Model</th><th>Scan type</th><th>Started</th><th>Scan ID</th><th></th></tr></thead>
     <tbody>${body}</tbody></table>`;
+}
+
+// Platform (AI client), model, and scan-type cells for the Scans overview.
+function _platLabel(client) {
+  const c = String(client || '').toLowerCase();
+  return ({ opencode: 'opencode', claude: 'Claude', codex: 'Codex' })[c] || (c || 'default');
+}
+function _modelLabel(model) {
+  const m = String(model || '').trim();
+  if (!m) return 'default';
+  // Models can be long (e.g. "agent-smith-vllm/agent-smith") — show the last path
+  // segment; the full value is in the cell's title tooltip.
+  const seg = m.includes('/') ? m.split('/').pop() : m;
+  return seg.length > 22 ? seg.slice(0, 21) + '…' : seg;
+}
+function _scanTypeCell(r) {
+  const depth = _sessEsc(r.depth || '—');
+  const auto = String(r.scan_mode || '') === 'benchmark'
+    ? ' <span class="sess-auto" title="Autonomous (benchmark) — no human-in-the-loop">AUTO</span>' : '';
+  return `${depth}${auto}`;
 }
 
 // Runs we treat as live (mirror of orchestrator._ACTIVE_STATUSES).
