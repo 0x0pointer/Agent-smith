@@ -1,11 +1,25 @@
 
+    /* ── Brand fonts (NullPointer) — vendored locally under dashboard/fonts/ so they
+       work air-gapped and under the page CSP (default-src 'self'); OFL-licensed,
+       see dashboard/fonts/README.md. ── */
+    @font-face { font-family: "Outfit"; font-style: normal; font-weight: 400; font-display: swap; src: url("/static/fonts/outfit-400.woff2") format("woff2"); }
+    @font-face { font-family: "Outfit"; font-style: normal; font-weight: 500; font-display: swap; src: url("/static/fonts/outfit-500.woff2") format("woff2"); }
+    @font-face { font-family: "Outfit"; font-style: normal; font-weight: 600; font-display: swap; src: url("/static/fonts/outfit-600.woff2") format("woff2"); }
+    @font-face { font-family: "Outfit"; font-style: normal; font-weight: 700; font-display: swap; src: url("/static/fonts/outfit-700.woff2") format("woff2"); }
+    @font-face { font-family: "Chakra Petch"; font-style: normal; font-weight: 500; font-display: swap; src: url("/static/fonts/chakra-petch-500.woff2") format("woff2"); }
+    @font-face { font-family: "Chakra Petch"; font-style: normal; font-weight: 600; font-display: swap; src: url("/static/fonts/chakra-petch-600.woff2") format("woff2"); }
+    @font-face { font-family: "Chakra Petch"; font-style: normal; font-weight: 700; font-display: swap; src: url("/static/fonts/chakra-petch-700.woff2") format("woff2"); }
+    @font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 400; font-display: swap; src: url("/static/fonts/ibm-plex-mono-400.woff2") format("woff2"); }
+    @font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 500; font-display: swap; src: url("/static/fonts/ibm-plex-mono-500.woff2") format("woff2"); }
+    @font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 600; font-display: swap; src: url("/static/fonts/ibm-plex-mono-600.woff2") format("woff2"); }
+
     :root {
       --bg:             #13112e;
       --bg-card:        #1a1840;
       --bg-raised:      #2d2b55;
       --bg-deep:        #0d0b20;
       --text:           #e8e6f0;
-      --text-muted:     #9b98b8;
+      --text-muted:     #c1bee3;
       --text-dim:       #8683ad;
       --green:          #5bf29b;
       --purple:         #7b78ff;
@@ -19,16 +33,15 @@
       --sev-critical:   #ff4d4f;
       --sev-high:       #fa8c16;
       --sev-medium:     #faad14;
-      --sev-low:        var(--green);
+      --sev-low:        #58b3c9;
       --sev-info:       var(--purple);
 
       /* ── Type scale (fonts unchanged: Chakra Petch / Outfit / IBM Plex Mono) ── */
-      /* Fonts: system stacks only. The page CSP (default-src 'self') blocks
-         remote font files and the dashboard must work air-gapped, so the
-         Google-hosted faces this theme used to name never loaded. */
-      --font-display:   ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      --font-body:      ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-      --font-mono:      ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      /* Brand faces, vendored locally (dashboard/fonts/) — CSP-safe + air-gapped.
+         System stacks remain as fallbacks if a face fails to load. */
+      --font-display:   "Chakra Petch", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-body:      "Outfit", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono:      "IBM Plex Mono", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 
       /* ── Type scale — the ONLY font sizes the dashboard uses ── */
       --fs-2xs:         0.6875rem; /* 11px  eyebrows, badges, dense table heads */
@@ -1470,9 +1483,14 @@
       --surface-2:     #211f45;                  /* flat raised surface */
     }
 
-    /* Drop the scanline texture; crisp up the type. */
+    /* Brand canvas: indigo mixed down into near-black (echoes nullpointer.studio).
+       Panels/cards keep their solid surfaces, so text contrast is unaffected. */
     body {
-      background-image: none;
+      background:
+        radial-gradient(1100px 560px at 50% -10%, rgba(123,120,255,0.12), transparent 60%),
+        radial-gradient(760px 420px at 88% 4%, rgba(91,242,155,0.045), transparent 55%),
+        linear-gradient(180deg, #17153c 0%, #120f2c 42%, #0a0818 80%, #050409 100%)
+        var(--bg) fixed;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
