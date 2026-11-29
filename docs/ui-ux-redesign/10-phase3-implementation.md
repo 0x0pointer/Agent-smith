@@ -70,9 +70,14 @@ Toggle **light/dark** with the **Theme** button in the rail footer. Re-verify re
 - **all-findings (platform page)** still renders its own cross-scan grouped list, not the new `fx-table`
   — a consistency follow-up (it has extra app/scan dimensions, so it needs columns the open-scan table
   doesn't). Low risk, not yet done.
-- **Light-mode polish:** the token flip is clean, but a few **hardcoded** dark colours in dense/edge
-  components (some inline styles, the world-model graph node palette) are tuned for dark; they remain
-  legible in light but a full hardcoded-colour audit is a follow-up.
+- **Light-mode hardcoded-colour audit — DONE.** The full sweep is complete: all 48 hardcoded `#fff`
+  text colours were audited (38 title/value selectors tokenised to `var(--text)` so they follow the
+  theme in both modes; 10 kept white because they sit on fixed-colour surfaces — rail wordmark, solid
+  severity/brand buttons, coverage-cell markers), and ~50 hardcoded amber/yellow/orange/pink/light-red
+  accent colours (CVE, logs, world-model tags, skill/QA badges, platform warnings) were remapped to
+  their AA-safe light severity tokens in a light-only block. The safety-critical **HIR panel** warm
+  text was re-tuned to dark warm ink for the light workspace. Dark mode is byte-for-byte unchanged
+  except `#fff`→`#e8e6f0` (the standard text token; imperceptible).
 - **Accessibility:** several **pre-existing** template a11y items remain (unlabeled inputs, a couple of
   non-native interactive `div`s, `role=status`/`region` that could be `<output>`/`<section>`). Not
   introduced by the redesign; a good next pass.
