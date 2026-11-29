@@ -56,7 +56,10 @@ Toggle **light/dark** with the **Theme** button in the rail footer. Re-verify re
    the production app is the *Agent-Smith* product (a NullPointer project), so its own logo is correct;
    the NullPointer brand *system* (palette, fonts, gradient) is applied around it. Swappable if desired.
 2. **Light mode keeps a dark navigation rail** ("dark sidebar + light workspace") — the E light-mode
-   pattern — because the white-wordmark logo and dark brand need a dark anchor.
+   pattern — because the white-wordmark logo and dark brand need a dark anchor. The rail is rendered
+   as a deliberate **brand panel** (indigo→ink gradient + the signature purple top-glow + a soft seam
+   shadow over the light canvas), so the darkness reads as intentional NullPointer identity rather than
+   an unthemed slab.
 3. **Persistent right inspector: deferred.** Concept E showed a right inspector for drill-down, but the
    production dashboard already has a full **finding dossier page** (`/finding/<id>`) and a world-model
    inspector that serve that role; a second always-on inspector would duplicate them and add risk for

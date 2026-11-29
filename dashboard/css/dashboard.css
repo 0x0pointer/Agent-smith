@@ -3346,13 +3346,21 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
       --warn:          #a85600;
       --muted:         var(--text-muted);
     }
-    /* the rail keeps the dark NullPointer brand in light mode */
+    /* The rail keeps the dark NullPointer brand in light mode, but rendered as a
+       deliberate brand panel — an indigo gradient with the signature purple glow
+       (echoing the dark-mode canvas + the nullpointer.studio site) plus a soft seam
+       shadow — so it reads as intentional identity, not an unthemed black slab. */
     html[data-theme="light"] .rail {
-      --bg-card: #1a1840; --bg-deep: #0d0b20; --bg-raised: #2d2b55;
+      --bg-card: #1d1a46; --bg-deep: #0d0b20; --bg-raised: #2d2b55;
       --surface: #1a1840; --surface-2: #232052;
       --text: #e8e6f0; --text-muted: #c1bee3; --text-dim: #a4a0cf;
       --green: #5bf29b; --purple: #a9a6ff;
       --border: rgba(123,120,255,0.24); --border-subtle: rgba(123,120,255,0.12);
+      background:
+        radial-gradient(640px 300px at 50% -8%, rgba(123,120,255,0.24), transparent 60%),
+        linear-gradient(180deg, #1f1b4a 0%, #15123a 52%, #0d0b20 100%);
+      border-right: 1px solid rgba(123,120,255,0.18);
+      box-shadow: 7px 0 30px -16px rgba(29,26,70,0.60);
     }
     html[data-theme="light"] body {
       background:
