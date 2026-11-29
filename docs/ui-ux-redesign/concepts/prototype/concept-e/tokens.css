@@ -1,0 +1,90 @@
+/* Concept E — "NullPointer Command". Concept C's dense ops-console layout wearing
+   the real NullPointer Studio brand: exact site palette (#13112e / #5bf29b / #7b78ff),
+   the brand fonts (Chakra Petch display · Outfit body · IBM Plex Mono data), the
+   NullPointer logo, and a dark-only identity (the brand is dark). */
+@import url('https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Outfit:wght@400;500;600;700&display=swap');
+
+:root {
+  --font-display: "Chakra Petch", ui-sans-serif, system-ui, sans-serif;   /* the brand wordmark face */
+  --font-body:    "Outfit", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono:    "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --fs-2xs: .6875rem; --fs-xs: .75rem; --fs-sm: .8125rem; --fs-md: .8125rem;
+  --fs-body: var(--fs-md);
+  --fs-lg: .9375rem; --fs-xl: 1.0625rem;
+  --fs-page: clamp(1.15rem, 1.05rem + .6vw, 1.4rem);
+  --fs-hero: clamp(1.4rem, 1.15rem + 1.4vw, 1.9rem);
+
+  --sp-1: 4px; --sp-2: 7px; --sp-3: 10px; --sp-4: 14px; --sp-5: 18px; --sp-6: 22px; --sp-8: 30px;
+  --r-sm: 3px; --r-md: 5px; --r-lg: 8px; --r-pill: 999px;
+
+  /* NullPointer site palette, verbatim */
+  --bg:          #13112e;
+  --surface:     #1a1840;
+  --surface-2:   #232052;
+  --surface-3:   #2d2b55;
+  --border:      rgba(123,120,255,.24);
+  --border-subtle: rgba(123,120,255,.12);
+
+  --text:        #e8e6f0;
+  --text-muted:  #c1bee3;          /* site muted #9b98b8 lifted to clear AA on cards */
+  --text-dim:    #a4a0cf;
+
+  --accent:      #5bf29b;           /* brand green */
+  --accent-hover:#74f6ac;
+  --accent-ink:  #13112e;           /* dark text on green, exactly like the site CTA */
+  --link:        #a9a6ff;
+
+  --sev-critical: #ff5a5c;
+  --sev-high:     #ff9838;
+  --sev-medium:   #f5c518;
+  --sev-low:      #58b3c9;
+  --sev-info:     #8f8cff;
+  --focus: #5bf29b;
+
+  --graph-bg:    #0d0b20;
+  --graph-edge:  rgba(123,120,255,.24);
+  --graph-node-stroke: #0d0b20;
+}
+/* light mode — light workspace, AA-safe, with the NullPointer brand kept on the dark rail */
+:root[data-theme="light"] {
+  --bg:          #f4f3fb;
+  --surface:     #ffffff;
+  --surface-2:   #f1f0f9;
+  --surface-3:   #e7e5f3;
+  --border:      rgba(90,82,214,.18);
+  --border-subtle: rgba(90,82,214,.1);
+
+  --text:        #1b1838;
+  --text-muted:  #4a4670;
+  --text-dim:    #5f5b8e;
+
+  --accent:      #0b7a44;          /* dark green: AA as button bg (white ink) and as text on white */
+  --accent-hover:#096137;
+  --accent-ink:  #ffffff;
+  --link:        #5a52d6;
+
+  --sev-critical: #c21f28;
+  --sev-high:     #a85600;
+  --sev-medium:   #8a6d05;
+  --sev-low:      #276f82;
+  --sev-info:     #5a52d6;
+
+  --graph-bg:    #edecf7;
+  --graph-edge:  rgba(90,82,214,.2);
+  --graph-node-stroke: #ffffff;
+}
+/* keep the navigation rail on the dark NullPointer brand even in light mode — this
+   anchors the logo (its wordmark is white) and keeps the identity present. Dark tokens
+   are re-scoped to the rail so its nav/brand render as they do in dark mode. */
+:root[data-theme="light"] .rail {
+  --surface:     #181540;
+  --surface-2:   #232052;
+  --surface-3:   #2d2b55;
+  --text:        #e8e6f0;
+  --text-muted:  #c1bee3;
+  --text-dim:    #a4a0cf;
+  --accent:      #5bf29b;
+  --border:      rgba(123,120,255,.24);
+  --border-subtle: rgba(123,120,255,.12);
+}

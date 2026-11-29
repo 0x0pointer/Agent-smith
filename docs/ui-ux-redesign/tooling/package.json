@@ -1,0 +1,13 @@
+{
+  "name": "agent-smith-uiux-tooling",
+  "private": true,
+  "description": "Phase-1 UI/UX redesign tooling (screenshots, responsive audit, accessibility). Project-scoped; not an app dependency.",
+  "devDependencies": {
+    "@axe-core/playwright": "4.10.1",
+    "playwright": "1.49.1"
+  },
+  "dependencies": {
+    "lighthouse": "^13.6.0",
+    "pa11y": "^10.0.0"
+  }
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent-Smith — Design Review (Phase 2)</title>
+  <link rel="stylesheet" href="review.css">
+</head>
+<body>
+  <header class="rv-bar">
+    <div class="rv-brand">◆ Agent-Smith <span>Design Review</span></div>
+    <div class="rv-controls">
+      <div class="seg" id="mode-seg" data-group="mode">
+        <button data-v="single" class="active">Single</button>
+        <button data-v="compare">Compare A/B/C</button>
+      </div>
+      <label class="rv-sel" id="concept-wrap">Concept
+        <select id="concept"><option value="asis">AS-IS (current)</option><option value="a" selected>A · Evolution</option><option value="b">B · Modern</option><option value="c">C · Command</option><option value="d">D · Command (current theme)</option><option value="e">E · NullPointer Command</option></select>
+      </label>
+      <label class="rv-sel">Page
+        <select id="page">
+          <option value="overview">Overview</option><option value="scans">Scans</option>
+          <option value="findings" selected>Findings</option><option value="finding">Finding detail</option>
+          <option value="coverage">Coverage</option><option value="world">World Model</option>
+        </select>
+      </label>
+      <div class="seg" data-group="vp" id="vp-seg">
+        <button data-v="1440" class="active">Desktop</button>
+        <button data-v="768">Tablet</button>
+        <button data-v="390">Mobile</button>
+        <button data-v="320">320</button>
+      </div>
+      <div class="seg" data-group="theme" id="theme-seg">
+        <button data-v="dark" class="active">Dark</button>
+        <button data-v="light">Light</button>
+      </div>
+      <a class="rv-link" id="open-full" href="#" target="_blank" rel="noopener">Open ↗</a>
+      <button class="rv-link" id="rationale-btn">Rationale</button>
+    </div>
+  </header>
+
+  <main class="rv-stage" id="stage"></main>
+
+  <aside class="rv-rationale" id="rationale" hidden>
+    <div class="rv-rat-head"><h2 id="rat-title">Rationale</h2><button id="rat-close" aria-label="Close">✕</button></div>
+    <div id="rat-body"></div>
+  </aside>
+  <div class="rv-scrim" id="rat-scrim" hidden></div>
+
+  <script src="review.js"></script>
+</body>
+</html>

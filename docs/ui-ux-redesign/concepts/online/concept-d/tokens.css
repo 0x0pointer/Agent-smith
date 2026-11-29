@@ -1,0 +1,76 @@
+/* Concept D — "Command (current theme)". Concept C's dense ops-console layout,
+   dressed in Agent-Smith's existing indigo/green identity, and with the light
+   mode C doesn't have. Graph colours are tokenised so light works. */
+:root {
+  --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-body:    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono:    ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+
+  --fs-2xs: .6875rem; --fs-xs: .75rem; --fs-sm: .8125rem; --fs-md: .8125rem;
+  --fs-body: var(--fs-md);
+  --fs-lg: .9375rem; --fs-xl: 1.0625rem;
+  --fs-page: clamp(1.15rem, 1.05rem + .6vw, 1.35rem);
+  --fs-hero: clamp(1.4rem, 1.15rem + 1.4vw, 1.9rem);
+
+  --sp-1: 4px; --sp-2: 7px; --sp-3: 10px; --sp-4: 14px; --sp-5: 18px; --sp-6: 22px; --sp-8: 30px;
+  --r-sm: 3px; --r-md: 5px; --r-lg: 8px; --r-pill: 999px;
+
+  --sev-critical: #ff5a5c;
+  --sev-high:     #ff9838;
+  --sev-medium:   #f5c518;
+  --sev-low:      #58b3c9;
+  --sev-info:     #8f8cff;
+  --focus: #8f8cff;
+}
+
+/* dark — the current indigo identity, deepened for an ops console */
+:root, :root[data-theme="dark"] {
+  --bg:          #0f0d26;
+  --surface:     #181540;
+  --surface-2:   #211d52;
+  --surface-3:   #2b2663;
+  --border:      rgba(132,126,255,.22);
+  --border-subtle: rgba(132,126,255,.12);
+
+  --text:        #f1f0fa;
+  --text-muted:  #c3c0e6;          /* AA on indigo surfaces */
+  --text-dim:    #9d99cf;
+
+  --accent:      #5bf29b;           /* current green — CTA / live / active */
+  --accent-hover:#74f6ac;
+  --accent-ink:  #07241a;
+  --link:        #a9a6ff;           /* current purple */
+
+  --graph-bg:    #0b0920;
+  --graph-edge:  rgba(132,126,255,.22);
+  --graph-node-stroke: #0b0920;
+}
+
+/* light — indigo-tinted light mode (what C never had) */
+:root[data-theme="light"] {
+  --bg:          #f3f3fb;
+  --surface:     #ffffff;
+  --surface-2:   #f0effa;
+  --surface-3:   #e5e4f4;
+  --border:      rgba(90,82,214,.2);
+  --border-subtle: rgba(90,82,214,.11);
+
+  --text:        #1b1838;
+  --text-muted:  #4a4670;
+  --text-dim:    #5f5b8e;          /* darkened to clear AA on tinted surfaces */
+
+  --accent:      #0b7a44;          /* dark green: AA both as button bg (white ink) and as text on white */
+  --accent-hover:#096137;
+  --accent-ink:  #ffffff;
+  --link:        #5a52d6;
+
+  --sev-critical: #c21f28;
+  --sev-high:     #a85600;
+  --sev-medium:   #8a6d05;
+  --sev-low:      #276f82;
+  --sev-info:     #5a52d6;
+
+  --graph-bg:    #edecf7;
+  --graph-edge:  rgba(90,82,214,.2);
+  --graph-node-stroke: #ffffff;
+}

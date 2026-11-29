@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en" data-concept="a">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Agent-Smith — Design Prototype</title>
+  <link rel="stylesheet" href="base/base.css">
+  <script>
+    // Inject the chosen concept's tokens, layout and config synchronously,
+    // so a prototype page is a single clean concept and can be opened on its own.
+    (function () {
+      var p = new URLSearchParams(location.search);
+      var c = (p.get('concept') || 'a').toLowerCase();
+      if (!['a', 'b', 'c', 'd', 'e'].includes(c)) c = 'a';
+      document.documentElement.dataset.concept = c;
+      var t = (p.get('theme') || '').toLowerCase();
+      if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
+      document.write('<link rel="stylesheet" href="concept-' + c + '/tokens.css">');
+      document.write('<link rel="stylesheet" href="concept-' + c + '/layout.css">');
+      document.write('<scr' + 'ipt src="concept-' + c + '/concept.js"></scr' + 'ipt>');
+    })();
+  </script>
+</head>
+<body>
+  <div id="app" class="app"></div>
+  <script src="data/fixtures.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

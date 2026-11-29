@@ -1,0 +1,82 @@
+# 10 — Phase 3: Production Implementation (Concept E)
+
+> Implementation of the **approved Concept E** ("NullPointer Command") directly in the production
+> dashboard. Branch **`redesign/phase3-concept-e`** — not merged (awaiting review). No routes, API
+> contracts, business logic, security controls, or data were changed; this is identity + presentation +
+> responsiveness on top of the real engine.
+
+## How to run / review
+
+```bash
+# the control plane + dashboard
+smith start            # (or the project's usual launch) → http://127.0.0.1:7777
+```
+Open `http://127.0.0.1:7777` (operator token required for data). The redesign is live on the branch.
+Toggle **light/dark** with the **Theme** button in the rail footer. Re-verify responsiveness/overflow:
+`OP_TOKEN=<token> node docs/ui-ux-redesign/tooling/phase3-capture.js <label> <WxH>`.
+
+## Implemented milestones (all committed + browser-verified)
+
+| Commit | Milestone |
+|--------|-----------|
+| `92f0839d` | **Identity foundation** — brand fonts vendored locally (Outfit/Chakra Petch/IBM Plex Mono, OFL, `dashboard/fonts/`, air-gapped + CSP-safe); font tokens repointed; brand gradient canvas; Phase-1 token fixes (Low-severity teal, muted-text AA). |
+| `d6ec982c` | **Findings → dense table** — the signature E view; severity-grouped `fx-table` (Sev/Title/Endpoint/Tool/Verification/CWE/Time); preserves grouping/sort/filter/badges/row-navigation. |
+| `3adb374e` | **World-Model overflow fix** (Phase-1 P0) — `minmax(0,1fr)` grids; ellipsis columns can shrink. |
+| `b9308233` | **Viewport meta** — the dashboard had none, so phones rendered at 980px and scaled; no sub-980 media query ever fired. One line unlocked all existing responsive CSS. |
+| `5b07be2f` | **HIR-panel contrast** (Phase-1 P0) — the intervention panel (most safety-critical state) now clears AA. |
+| `361fe068` | **Mobile nav drawer** — off-canvas rail + hamburger (<=720px), closes on scrim/Esc/nav. |
+| `2cec8698` | **Light mode + theme toggle** — `html[data-theme=light]` token layer (AA-safe), dark brand rail kept as the anchor, persisted + flash-free restore. |
+
+## Implemented design system (tokens, in `dashboard/css/dashboard.css`)
+
+- **Type:** `--font-display` Chakra Petch, `--font-body` Outfit, `--font-mono` IBM Plex Mono (vendored
+  woff2, latin, ~200 KB total; system stacks as fallback).
+- **Colour:** brand palette `--bg #13112e` / `--green #5bf29b` / `--purple #7b78ff`; severity
+  `--sev-critical/high/medium/low/info` (Low now its own teal `#58b3c9`, not the accent green);
+  `--text`/`--text-muted (#c1bee3, AA)`/`--text-dim`; full `html[data-theme=light]` override set.
+- **Surfaces:** `--bg/--bg-card/--bg-raised/--bg-deep/--surface/--surface-2` + the brand gradient canvas.
+- **Spacing/radius/motion/layers:** existing `--sp-*`, `--r-*`, `--dur*`, `--z-*` scales (kept).
+- **Components restyled on these tokens:** findings table (`fx-table`), KPI/severity bar, coverage
+  heatmap (already matrix-based), world-model, rail + drawer, HIR panel, chips/badges.
+
+## Test results
+
+- **Horizontal overflow:** `✓ zero` across **2 themes × 9 viewports × 6 pages (108 combinations)**
+  — 1920/1440/1280/1024/768/430/390/360/320. (The Phase-1 world-model 1565px overflow is resolved.)
+- **Findings table:** verified 4 severity tables / 21 rows / 0 tiles; filters/group/sort re-render; no
+  console errors.
+- **Theme toggle:** flips dark↔light and persists across reload; restored flash-free.
+- **Mobile drawer:** hamburger visible <=720 / hidden on desktop; opens the drawer; closes on nav.
+- **HIR panel:** text re-coloured to warm light tones; verified legible on the dark gradient.
+- **Fonts:** served from `/static/fonts/` under the page CSP; all three families load.
+
+## Decisions that differ from the approved proposal (documented)
+
+1. **Rail keeps the Agent-Smith product logo** (not the NullPointer studio logo from the E prototype):
+   the production app is the *Agent-Smith* product (a NullPointer project), so its own logo is correct;
+   the NullPointer brand *system* (palette, fonts, gradient) is applied around it. Swappable if desired.
+2. **Light mode keeps a dark navigation rail** ("dark sidebar + light workspace") — the E light-mode
+   pattern — because the white-wordmark logo and dark brand need a dark anchor.
+3. **Persistent right inspector: deferred.** Concept E showed a right inspector for drill-down, but the
+   production dashboard already has a full **finding dossier page** (`/finding/<id>`) and a world-model
+   inspector that serve that role; a second always-on inspector would duplicate them and add risk for
+   little gain. The dossier page remains the drill-down. (Revisit if a side-panel is specifically wanted.)
+
+## Known limitations / remaining work
+
+- **all-findings (platform page)** still renders its own cross-scan grouped list, not the new `fx-table`
+  — a consistency follow-up (it has extra app/scan dimensions, so it needs columns the open-scan table
+  doesn't). Low risk, not yet done.
+- **Light-mode polish:** the token flip is clean, but a few **hardcoded** dark colours in dense/edge
+  components (some inline styles, the world-model graph node palette) are tuned for dark; they remain
+  legible in light but a full hardcoded-colour audit is a follow-up.
+- **Accessibility:** several **pre-existing** template a11y items remain (unlabeled inputs, a couple of
+  non-native interactive `div`s, `role=status`/`region` that could be `<output>`/`<section>`). Not
+  introduced by the redesign; a good next pass.
+- **Formal 3-pass visual refinement & multi-browser (Firefox/WebKit)**: this run verified with Chromium
+  + screenshot review per milestone; a dedicated final polish pass + cross-engine check is recommended
+  before merge.
+
+## Not merged
+
+Per the brief, the branch is **not merged and not deployed**. Review the branch, then authorize merge.

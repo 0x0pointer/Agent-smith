@@ -1,0 +1,13 @@
+# Verification captures of the REAL dashboard contain real (authorized-lab) scan data —
+# finding titles, lab host/IP. Keep them local; never commit.
+screenshots/
+tooling/node_modules/
+tooling/_capture-report.json
+
+# The Concept prototype captures under concepts/screenshots/ use SANITIZED demo data
+# and are allowed, EXCEPT the AS-IS baselines, which are copies of the real dashboard.
+concepts/screenshots/asis/
+
+# Regenerable prototype captures (binary) — keep source, not PNGs
+concepts/screenshots/
+concepts/online/asis/
