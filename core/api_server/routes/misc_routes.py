@@ -81,12 +81,6 @@ async def api_adjudication_log(request: Request) -> JSONResponse:
         return JSONResponse([])
 
 
-@router.get("/api/metrics")
-async def api_metrics() -> JSONResponse:
-    import core.metrics as metrics_mod
-    return JSONResponse(metrics_mod.load_all())
-
-
 @router.get("/api/quicklog")
 async def api_quicklog(request: Request) -> JSONResponse:
     root = _run_root(request)

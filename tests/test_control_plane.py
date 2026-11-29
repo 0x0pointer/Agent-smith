@@ -669,9 +669,22 @@ def test_two_runs_get_different_tool_server_configs(monkeypatch, tmp_path):
     assert len(set(ids)) == 2 and len(set(dirs)) == 2
 
 
-def test_non_claude_workers_are_left_on_their_own_mcp_config(tmp_path):
-    args = ["opencode", "run", "--dangerously-skip-permissions", "prompt"]
-    assert orchestrator._with_run_mcp_server(args, "opencode", tmp_path / "mcp.json") == args
+def test_every_client_gets_a_private_per_run_tool_server(monkeypatch, tmp_path):
+    # Each client reaches its OWN pentest-agent server — claude/codex via stdio,
+    # opencode via a per-run SSE server (claude via --mcp-config, opencode/codex via
+    # an env override). (Previously non-claude fell back to the shared :7778 server.)
+    monkeypatch.setattr(orchestrator, "_start_run_sse_server", lambda *a, **k: 9191)
+    run_dir = tmp_path / "runs" / "run-x"
+    run_dir.mkdir(parents=True)
+
+    oc_env, oc_args = orchestrator._run_agent_mcp("opencode", "run-x", run_dir)
+    assert oc_args == [] and "OPENCODE_CONFIG" in oc_env
+
+    cx_env, cx_args = orchestrator._run_agent_mcp("codex", "run-x", run_dir)
+    assert cx_args == [] and "CODEX_HOME" in cx_env
+
+    cl_env, cl_args = orchestrator._run_agent_mcp("claude", "run-x", run_dir)
+    assert cl_env == {} and "--mcp-config" in cl_args and "--strict-mcp-config" in cl_args
 
 
 def test_run_whose_agent_stopped_is_idle_and_can_be_resumed(monkeypatch, tmp_path):
@@ -812,3 +825,225 @@ def test_stop_keeps_the_recorded_workdir(monkeypatch, tmp_path):
         orchestrator.stop_run(created["run_id"])
 
     assert before and repo.get_run(created["run_id"])["workdir"] == before
+
+
+# ── Per-scan agent (client + model) picker ───────────────────────────────────
+
+def test_validate_agent_accepts_known_defaults_and_rejects_unknown():
+    assert orchestrator._validate_agent({"client": "opencode", "model": "p/m"}) == ("opencode", "p/m")
+    assert orchestrator._validate_agent({"client": "", "model": ""}) == ("", "")
+    assert orchestrator._validate_agent({}) == ("", "")
+    assert orchestrator._validate_agent("nope") == ("", "")
+    with pytest.raises(ValueError, match="invalid client"):
+        orchestrator._validate_agent({"client": "bogus"})
+    with pytest.raises(ValueError, match="model too long"):
+        orchestrator._validate_agent({"model": "x" * 500})
+
+
+def test_create_run_stores_and_surfaces_client_and_model(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({
+            "target": "https://a.example", "depth": "recon",
+            "client": "opencode", "model": "agent-smith-vllm/agent-smith",
+        })
+    with patch.object(orchestrator, "_worker_alive", return_value=True):
+        row = orchestrator.list_runs()[0]
+    assert row["client"] == "opencode"
+    assert row["model"] == "agent-smith-vllm/agent-smith"
+    doc = orchestrator._db.get_repository().load_snapshot(created["run_id"], "session")
+    assert doc["client"] == "opencode" and doc["model"] == "agent-smith-vllm/agent-smith"
+
+
+def _capture_spawn(monkeypatch, tmp_path, payload, run_id="run-agent"):
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator, "_new_run_id", lambda: run_id)
+    captured: dict = {}
+
+    def _popen(args, **kwargs):
+        captured["args"] = [str(a) for a in args]
+        captured["env"] = kwargs.get("env", {})
+        return MagicMock(pid=2222)
+
+    with patch("subprocess.Popen", side_effect=_popen):
+        orchestrator.create_run(payload)
+    return captured
+
+
+def test_opencode_run_is_isolated_with_per_run_sse_config(monkeypatch, tmp_path):
+    # opencode points at a per-run SSE server, NOT stdio (it deadlocks on a stdio pipe
+    # when a tool response is large). The server is stubbed so no real process starts.
+    monkeypatch.setattr(orchestrator, "_start_run_sse_server", lambda *a, **k: 9191)
+    cap = _capture_spawn(monkeypatch, tmp_path, {
+        "target": "https://t.example", "depth": "recon",
+        "client": "opencode", "model": "prov/mdl",
+    })
+    assert cap["args"][1] == "run"
+    assert "--model" in cap["args"] and "prov/mdl" in cap["args"]
+    server = json.loads(Path(cap["env"]["OPENCODE_CONFIG"]).read_text(encoding="utf-8"))["mcp"]["pentest-agent"]
+    assert server["type"] == "remote"
+    assert server["url"] == "http://127.0.0.1:9191/sse"
+    assert "--mcp-config" not in cap["args"]  # claude's flag is not used for opencode
+
+
+def test_claude_run_uses_strict_mcp_config_flags(monkeypatch, tmp_path):
+    cap = _capture_spawn(monkeypatch, tmp_path, {
+        "target": "https://t.example", "depth": "recon",
+        "client": "claude", "model": "claude-opus-5-5",
+    })
+    assert "--mcp-config" in cap["args"] and "--strict-mcp-config" in cap["args"]
+    assert "--model" in cap["args"] and "claude-opus-5-5" in cap["args"]
+    assert "OPENCODE_CONFIG" not in cap["env"]
+    assert cap["args"].index("--mcp-config") < cap["args"].index("-p")  # flags before the prompt
+
+
+def test_codex_run_sets_codex_home(monkeypatch, tmp_path):
+    cap = _capture_spawn(monkeypatch, tmp_path, {
+        "target": "https://t.example", "depth": "recon",
+        "client": "codex", "model": "gpt-5.5",
+    })
+    assert "exec" in cap["args"] and "-m" in cap["args"] and "gpt-5.5" in cap["args"]
+    home = cap["env"]["CODEX_HOME"]
+    toml = Path(home, "config.toml")
+    assert toml.exists() and "mcp_servers.pentest-agent" in toml.read_text(encoding="utf-8")
+
+
+def test_build_spawn_args_model_override_per_client():
+    from core.api_server.smith.spawn import _build_spawn_args
+    claude = _build_spawn_args("claude", "claude", None, "GO", model="claude-opus-5-5")
+    assert "--model" in claude and "claude-opus-5-5" in claude and claude[-2:] == ["-p", "GO"]
+    oc = _build_spawn_args("opencode", "opencode", None, "GO", model="prov/mdl")
+    assert oc[:2] == ["opencode", "run"] and "--model" in oc and "prov/mdl" in oc
+    codex = _build_spawn_args("codex", "codex", None, "GO", model="gpt-5.5")
+    assert codex[:2] == ["codex", "exec"] and "-m" in codex and "gpt-5.5" in codex and codex[-1] == "GO"
+
+
+def test_opencode_models_grouped_local_remote(monkeypatch, tmp_path):
+    from control_plane import agents
+    cfg = tmp_path / "opencode.json"
+    cfg.write_text(json.dumps({"provider": {
+        "spark": {"options": {"baseURL": "http://100.73.4.119:8000/v1"}, "models": {"m1": {"name": "M1"}}},
+        "cloud": {"options": {"baseURL": "https://api.vendor.com/v1"}, "models": {"big": {}}},
+    }}), encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(cfg))
+    models = agents._opencode_models()
+    by_id = {m["id"]: m for m in models}
+    assert by_id["spark/m1"]["group"] == "local"
+    assert by_id["cloud/big"]["group"] == "remote"
+    assert models[0]["group"] == "local"  # local models sort first
+
+
+def test_api_agents_operator_only(monkeypatch, tmp_path):
+    _configure_authenticated_multi_run(monkeypatch, tmp_path)
+    client = TestClient(app)
+    operator_token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/agents", headers={"Authorization": f"Bearer {operator_token}"})
+    assert r.status_code == 200
+    data = r.json()
+    assert {c["id"] for c in data["clients"]} == {"opencode", "claude", "codex"}
+    assert "default_client" in data
+    assert client.get("/api/agents").status_code in (401, 403)
+
+
+# ── Unlimited limits for thorough/danger/benchmark + no-crash before start() ──
+
+def test_compute_limits_unlimited_for_thorough_danger_benchmark():
+    from core.session import compute_limits
+    unlimited = {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}
+    for depth, mode in [("thorough", "pentest"), ("danger", "pentest"),
+                        ("standard", "benchmark"), ("recon", "benchmark")]:
+        assert compute_limits(depth, mode)[0] == unlimited, (depth, mode)
+    # capped depths keep finite limits
+    assert compute_limits("standard", "pentest")[0]["max_tool_calls"] == 25
+    assert compute_limits("recon", "pentest")[0]["max_time_minutes"] == 15
+    # force_limits lets an operator deliberately bound even a danger run
+    assert compute_limits("danger", "pentest", max_time_minutes=30, force_limits=True)[0]["max_time_minutes"] == 30
+
+
+def test_compute_limits_zero_is_per_field_unlimited(_=None):
+    """#2: the dashboard's 'Unlimited' option sends 0 → uncapped for THAT field on
+    ANY depth (None cost/time, 0 tool_calls), while None keeps the depth preset."""
+    from core.session import compute_limits
+    lim = compute_limits("standard", "pentest", max_cost_usd=0, max_time_minutes=0)[0]
+    assert lim["max_cost_usd"] is None and lim["max_time_minutes"] is None   # uncapped
+    assert lim["max_tool_calls"] == 25                                       # untouched preset
+    # a positive explicit cap is still honoured; None still means "depth default"
+    assert compute_limits("standard", "pentest", max_cost_usd=100)[0]["max_cost_usd"] == 100
+    assert compute_limits("standard", "pentest")[0]["max_cost_usd"] == 0.5
+
+
+def test_validate_scan_mode_and_extras_unlimited():
+    from control_plane import orchestrator as o
+    # #1 autonomous → benchmark
+    assert o._validate_scan_mode({"autonomous": True}) == "benchmark"
+    assert o._validate_scan_mode({"autonomous": False}) == "pentest"
+    assert o._validate_scan_mode({}) == "pentest"
+    # #2 _validate_extras accepts 0 (the Unlimited sentinel) as a bypass of the bounds
+    assert o._validate_extras({"max_cost_usd": 0})["max_cost_usd"] == 0
+    assert o._validate_extras({"max_time_minutes": 0})["max_time_minutes"] == 0
+    assert o._validate_extras({"max_cost_usd": 100, "max_time_minutes": 240}) == \
+        {"max_cost_usd": 100.0, "max_time_minutes": 240}
+
+
+def test_write_run_start_options_carries_benchmark_scan_mode(tmp_path):
+    """#1: benchmark mode rides in the run start options so the worker's session(start)
+    runs autonomously; the default pentest mode leaves the options file unchanged."""
+    import json
+    from control_plane import orchestrator as o
+    bench = json.loads(o._write_run_start_options(
+        tmp_path, "http://t", "danger", ["http://t"], [], scan_mode="benchmark").read_text())
+    assert bench["scan_mode"] == "benchmark"
+    plain = json.loads(o._write_run_start_options(
+        tmp_path, "http://t", "standard", ["http://t"], []).read_text())
+    assert "scan_mode" not in plain
+
+
+def test_create_run_seeds_unlimited_limits_for_danger(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "danger"})
+    doc = orchestrator._db.get_repository().load_snapshot(created["run_id"], "session")
+    assert doc["limits"] == {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}
+    assert doc.get("started")  # seeded so the limit / remaining checks never KeyError
+
+
+def test_check_limits_does_not_crash_without_a_limits_block(monkeypatch):
+    # The exact failure we hit live: a control-plane session before session(start) has
+    # status=running but (historically) no "limits" — the tool must not KeyError.
+    from core.session import limits as _limits
+    from core import session as _sess
+    monkeypatch.setattr(_sess, "_current", {"status": "running", "target": "x"})
+    assert _limits.check_limits({"est_cost_usd": 99.0, "tool_calls_total": 9999}) is None
+    assert _limits.remaining({"est_cost_usd": 1.0, "tool_calls_total": 5}) == {}
+
+
+def test_create_run_seeds_a_complete_session_doc(monkeypatch, tmp_path):
+    # run-042a2030's live crash: set_skill hard-read session["skill_history"], which the
+    # partial control-plane seed lacked. create_run now seeds the FULL doc.
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "danger"})
+    doc = orchestrator._db.get_repository().load_snapshot(created["run_id"], "session")
+    for key in ("skill_history", "tools_called", "known_assets", "scan_phase",
+                "gates", "limits", "surface_coverage", "complete_attempts"):
+        assert key in doc, key
+    assert doc["skill_history"] == []
+    assert doc["known_assets"]["auth_tokens"] == []
+
+
+def test_set_skill_does_not_crash_without_skill_history(monkeypatch):
+    from core.session import gates as _gates
+    from core import session as _sess
+    monkeypatch.setattr(_sess, "_reconcile_if_external_write", lambda: None)
+    monkeypatch.setattr(_sess, "_current", {"status": "running", "target": "x"})  # no skill_history
+    _gates.set_skill("pentester", "t")
+    assert _sess._current["skill_history"][-1]["skill"] == "pentester"
+
+
+def test_opencode_config_is_remote_sse_and_stop_is_safe(tmp_path):
+    p = orchestrator._write_opencode_mcp_config(tmp_path, 8123)
+    server = json.loads(Path(p).read_text(encoding="utf-8"))["mcp"]["pentest-agent"]
+    assert server["type"] == "remote"
+    assert server["url"] == "http://127.0.0.1:8123/sse"
+    # stopping a run that has no SSE server is a safe no-op (dashboard-restart path)
+    orchestrator._stop_run_sse_server("run-does-not-exist")

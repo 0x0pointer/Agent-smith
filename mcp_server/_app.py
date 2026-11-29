@@ -65,6 +65,14 @@ def _record(tool_name: str, target: str = "") -> None:
     # ``target`` (PR-C, optional) is forwarded only to the advisory surface-coverage
     # ledger (per-instance covered-attribution); it has no effect on the gate flags.
     scan_session.add_tool_called(tool_name, target)
+    # Control-plane progress heartbeat (multi-run only): mark a tool as in-flight so
+    # the supervisor does not mistake a long-running single tool (e.g. the 40-min
+    # thorough spider) for a wedged run. Fail-soft; no-op in single-run mode.
+    try:
+        from core import run_heartbeat
+        run_heartbeat.beat("tool_start", tool_name)
+    except Exception:
+        pass
 
 
 def _rehydrate_tools() -> None:

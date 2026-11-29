@@ -476,6 +476,7 @@
     /* ── Verification filter bar ── */
     .vstat-label { font-size: var(--fs-2xs); color: var(--text-dim); font-family: var(--font-mono);
                    align-self: center; white-space: nowrap; }
+    .vstat-all                    { background: var(--bg-raised);      border-color: var(--border);   color: var(--text-muted); }
     .vstat-confirmed_dynamic      { background: rgba(91,242,155,.15);  border-color: var(--green);    color: var(--green); }
     .vstat-new_dynamic_finding    { background: rgba(88,166,255,.15);  border-color: var(--purple);         color: var(--purple); }
     .vstat-code_confirmed         { background: rgba(123,120,255,.15); border-color: var(--purple);   color: var(--purple); }
@@ -781,6 +782,28 @@
       color: var(--text-muted); margin: .6rem 0; font-style: italic;
     }
     #tm-content hr { border: none; border-top: 1px solid var(--border); margin: 1.2rem 0; }
+    /* Threat-model finding body on the finding-detail page (#9) — same look as the
+       old Threat Model page's #tm-content. Tables scroll horizontally so the wide RTM
+       is readable on a phone instead of overflowing. */
+    .tm-doc h1 { font-family: var(--font-display); font-size: var(--fs-xl); color: #fff; margin: 1.2rem 0 0.6rem; }
+    .tm-doc h2 { font-family: var(--font-display); font-size: var(--fs-lg); color: var(--text);
+      margin: 1.1rem 0 0.5rem; border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
+    .tm-doc h3 { font-family: var(--font-display); font-size: var(--fs-md); color: var(--text-muted); margin: 0.8rem 0 0.4rem; }
+    .tm-doc p  { color: var(--text); font-size: var(--fs-sm); line-height: 1.6; margin-bottom: .6rem; }
+    .tm-doc ul, .tm-doc ol { padding-left: 1.4rem; color: var(--text); font-size: var(--fs-sm); margin-bottom: .6rem; }
+    .tm-doc li { margin: .2rem 0; }
+    .tm-doc strong { color: #fff; }
+    .tm-table-wrap { overflow-x: auto; margin: .8rem 0; -webkit-overflow-scrolling: touch; }
+    .tm-doc table { width: 100%; border-collapse: collapse; font-size: var(--fs-xs); margin: 0; }
+    .tm-doc th { background: var(--bg-raised); color: var(--text-dim); font-weight: 500; padding: .4rem .6rem;
+      border: 1px solid var(--border); text-align: left; font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; }
+    .tm-doc td { padding: .4rem .6rem; border: 1px solid var(--border-subtle); color: var(--text); vertical-align: top; }
+    .tm-doc tr:nth-child(even) td { background: var(--bg-deep); }
+    .tm-doc code { background: var(--bg-raised); padding: .1rem .3rem; border-radius: var(--r-sm);
+      font-family: var(--font-mono); font-size: .82em; color: var(--green); }
+    .tm-doc pre { background: var(--bg-deep); border: 1px solid var(--border-subtle); border-radius: var(--r-sm);
+      padding: .75rem; overflow-x: auto; margin: .6rem 0; }
+    .tm-doc hr { border: none; border-top: 1px solid var(--border); margin: 1.2rem 0; }
     .tm-mermaid-wrap {
       background: var(--bg-deep); border: 1px solid var(--border-subtle); border-radius: var(--r-sm);
       padding: 1rem; margin: .6rem 0; overflow-x: auto;
@@ -1405,9 +1428,27 @@
     .poc-list code { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--green); word-break: break-all; }
 
     /* ── Chain ── */
-    .dossier-chain { margin-bottom: 1rem; }
-    .dossier-chain-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.4rem; }
+    .dossier-chain { margin-bottom: 1rem; border: 1px solid var(--border); border-radius: var(--r-md);
+      background: var(--bg-raised); padding: 0.75rem 0.9rem; }
+    .dossier-chain-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.6rem; }
     .dossier-chain-name { font-family: var(--font-display); font-size: var(--fs-md); font-weight: 600; color: #fff; }
+    /* Linear kill-chain: entry finding → (MITRE) → … → 🎯 terminal impact. */
+    .chain-flow { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem 0.5rem; }
+    .chain-node { display: inline-flex; align-items: center; padding: 0.22rem 0.6rem; border-radius: var(--r-sm);
+      font-size: var(--fs-xs); font-weight: 600; text-decoration: none; border: 1px solid; max-width: 320px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chain-node:hover { opacity: .82; }
+    .chain-node.sev-critical { background: rgba(255,77,79,.14);  border-color: var(--danger); color: var(--danger); }
+    .chain-node.sev-high     { background: rgba(250,140,22,.14); border-color: #fa8c16;       color: #fa8c16; }
+    .chain-node.sev-medium   { background: rgba(250,173,20,.14); border-color: #faad14;       color: #faad14; }
+    .chain-node.sev-low      { background: var(--green-dim);     border-color: var(--green);  color: var(--green); }
+    .chain-node.sev-info     { background: var(--purple-dim);    border-color: var(--purple); color: var(--purple); }
+    .chain-arrow { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; color: var(--text-dim); }
+    .chain-arrow-glyph { font-size: var(--fs-md); line-height: 1; }
+    .chain-mitre { font-size: var(--fs-2xs); font-family: var(--font-mono); color: var(--text-dim);
+      background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); padding: 0 4px; white-space: nowrap; }
+    .chain-terminal { display: inline-flex; align-items: center; padding: 0.22rem 0.6rem; border-radius: var(--r-sm);
+      font-size: var(--fs-xs); font-weight: 600; background: rgba(255,77,79,.12); border: 1px solid var(--danger); color: var(--danger); }
 
     @media (max-width: 860px) {
       .dossier-grid { grid-template-columns: 1fr; }

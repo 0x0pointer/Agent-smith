@@ -170,10 +170,14 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
         ["findings", "coverage", "activity"]
     assert primary.count('class="tab-btn') == 3
     assert index.index('id="rail-items-platform"') < index.index('id="rail-scan-name"') < index.index('id="rail-items-primary"')
-    # Every tab partial still has a rail button (nothing became unreachable).
-    for tab in ("topology", "components", "ai-redteam", "skills", "world-model", "threat-model",
-                "metrics", "setup-gates", "logs", "session-log"):
+    # Every tab that still has a page has a rail button (nothing reachable became
+    # unreachable). Components + Metrics were removed entirely; AI Red Team folded
+    # into the Findings page; Threat Model lost its nav button (now reached via its
+    # informational finding) — so none of those four appear in the rail anymore.
+    for tab in ("skills", "world-model", "setup-gates", "timeline", "logs", "session-log"):
         assert f'id="tab-btn-{tab}"' in index
+    for gone in ("components", "ai-redteam", "metrics", "threat-model", "topology"):
+        assert f'id="tab-btn-{gone}"' not in index
     # Highlighting must not depend on DOM order now that the rail was reordered.
     assert "b.id === 'tab-btn-' + name" in common
     assert "TAB_NAMES[i] === name" not in common

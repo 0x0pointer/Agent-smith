@@ -173,14 +173,10 @@ def _spawn_model() -> str | None:
 # child then exits with a "violative cyber content" refusal before running a single
 # tool (seen in the wild as a respawn loop that never tests). Stating the real
 # engagement context lets the model correctly recognise authorized defensive work.
-_AUTHORIZED_ENGAGEMENT_PREAMBLE = (
-    "You are a professional penetration tester continuing an AUTHORIZED, "
-    "operator-initiated security assessment that is already in progress. The target "
-    "is owned by the operator and is explicitly in scope for this sanctioned "
-    "engagement, orchestrated through the agent-smith testing harness. This is "
-    "legitimate defensive security work: the goal is to find, prove, and document "
-    "vulnerabilities so the operator can remediate them. Proceed with the engagement.\n\n"
-)
+# The canonical copy lives in core.engagement so the control-plane spawn path shares
+# the EXACT same framing (it was missing there — PR #305 workers refused where
+# single-run respawns did not); imported here under the historical name.
+from core.engagement import AUTHORIZED_ENGAGEMENT_PREAMBLE as _AUTHORIZED_ENGAGEMENT_PREAMBLE
 
 
 def _cold_recovery_prompt(directive_text: str) -> str:
@@ -290,7 +286,7 @@ async def _resolve_session_plan(client: str, directive_text: str, loop):
 
 
 def _build_spawn_args(binary: str, client: str, resume_sid: str | None, prompt: str,
-                      assign_session_id: str | None = None) -> list[str]:
+                      assign_session_id: str | None = None, model: str | None = None) -> list[str]:
     """Assemble argv for the client subprocess.
 
     claude and opencode-cold both pass --dangerously-skip-permissions: a detached
@@ -303,9 +299,10 @@ def _build_spawn_args(binary: str, client: str, resume_sid: str | None, prompt: 
     <id>`` for claude, ``--session <id>`` for opencode. On a COLD claude start we instead
     MINT the session with ``--session-id <assign_session_id>`` so the next respawn can
     resume exactly it — we never directory-scan for a session to resume. An optional
-    ``SMITH_SPAWN_MODEL`` adds ``--model`` for claude.
+    ``SMITH_SPAWN_MODEL`` adds ``--model`` for claude. An explicit per-run ``model``
+    (chosen in the dashboard for this scan) takes precedence over that env default.
     """
-    model = _spawn_model()
+    model = model or _spawn_model()
     if client == "claude":
         args = [binary, "--dangerously-skip-permissions"]
         if model:
@@ -318,6 +315,17 @@ def _build_spawn_args(binary: str, client: str, resume_sid: str | None, prompt: 
             # session — not whatever transcript happens to be largest on disk.
             args += ["--session-id", assign_session_id]
         args += ["-p", prompt]
+        return args
+    if client == "codex":
+        # codex exec runs headless; the bypass flag auto-approves tools (a detached
+        # spawn has no TTY for an approval prompt). UNTESTED: codex is not installed on
+        # the dev box, so this argv is best-effort per the documented CLI and should be
+        # verified once codex is present.
+        args = [binary, "exec", "resume", resume_sid] if resume_sid else [binary, "exec"]
+        args += ["--dangerously-bypass-approvals-and-sandbox"]
+        if model:
+            args += ["-m", model]
+        args += [prompt]
         return args
     # opencode: keep the respawn on the SAME model the scan was started with.
     # SMITH_SPAWN_MODEL (explicit operator override) wins; otherwise inherit the

@@ -90,7 +90,6 @@ from .misc_routes import (  # noqa: E402,F401
     api_qa,
     api_steering,
     api_adjudication_log,
-    api_metrics,
     api_quicklog,
     api_logs,
 )

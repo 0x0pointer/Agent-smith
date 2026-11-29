@@ -73,7 +73,9 @@
 
   // ── Tab switching ─────────────────────────────────────────────────────────
   // Order MUST match the .tab-btn DOM order in index.html's sidebar (switchTab maps by index).
-  const TAB_NAMES = ['home', 'all-findings', 'apps', 'knowledge', 'findings', 'topology', 'components', 'ai-redteam', 'coverage', 'skills', 'activity', 'world-model', 'threat-model', 'metrics', 'setup-gates', 'logs', 'session-log', 'sessions'];
+  const TAB_NAMES = ['home', 'all-findings', 'apps', 'knowledge', 'findings', 'coverage', 'skills', 'activity', 'world-model', 'threat-model', 'setup-gates', 'logs', 'session-log', 'sessions'];
+  // (AI Red Team is no longer a tab — its useful elements fold into the Findings
+  //  page as a panel shown only when AI findings exist; see ai-panel.js. #7)
 
   function switchTab(name) {
     _activeTab = name;
@@ -94,9 +96,6 @@
     const tabEl = document.getElementById(`tab-${name}`);
     document.body.classList.toggle('on-platform-tab', !!tabEl && tabEl.classList.contains('tab-platform'));
     if (typeof platformOnTab === 'function') platformOnTab(name);
-    if (name === 'topology')      renderTopology(allData.diagrams || []);
-    if (name === 'components')    renderComponentMap(allData.findings || []);
-    if (name === 'ai-redteam')    pollAiRedteam();
     if (name === 'coverage')      pollCoverage();
     if (name === 'skills')        pollSkills();
     if (name === 'activity')      pollToolResults();
@@ -107,7 +106,6 @@
       pollQA();
     }
     if (name === 'world-model')   pollWorldModel();
-    if (name === 'metrics')       pollMetrics();
     if (name === 'threat-model')  pollThreatModel();
     if (name === 'setup-gates')   pollSetupGates();
     if (name === 'logs')          pollLogs();

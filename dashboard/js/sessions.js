@@ -245,6 +245,7 @@ function openNewScanDialog(prefill) {
   const dlg = document.getElementById('start-run-dialog');
   if (!dlg) return;
   if (typeof wizardReset === 'function') wizardReset(prefill || {});
+  if (typeof _loadAgentChoices === 'function') _loadAgentChoices();
   if (typeof dlg.showModal === 'function') {
     if (!dlg.open) dlg.showModal();
   } else {
@@ -302,10 +303,17 @@ async function startRunFromForm(ev) {
   if (notes) body.notes = notes;
   const codebase = ((document.getElementById('start-run-codebase') || {}).value || '').trim();
   if (codebase) body.codebase = codebase;
+  const client = (document.getElementById('start-run-client') || {}).value || '';
+  if (client) body.client = client;
+  const model = (document.getElementById('start-run-model') || {}).value || '';
+  if (model) body.model = model;
   const timeLimit = (document.getElementById('start-run-time-limit') || {}).value || '';
   if (timeLimit) body.max_time_minutes = Number(timeLimit);
   const costLimit = (document.getElementById('start-run-cost-limit') || {}).value || '';
   if (costLimit) body.max_cost_usd = Number(costLimit);
+  // #1 Autonomous (benchmark) mode: no human-in-the-loop.
+  const autonomous = !!(document.getElementById('start-run-autonomous') || {}).checked;
+  if (autonomous) body.autonomous = true;
   const status = document.getElementById('start-run-status');
   const setStatus = (text, isError) => {
     if (!status) return;
@@ -485,16 +493,23 @@ function _renderRuns(rows, total) {
     <tbody>${body}</tbody></table>`;
 }
 
-// Top-bar scan switcher: one option per scan, newest first.
+// Runs we treat as live (mirror of orchestrator._ACTIVE_STATUSES).
+const _ACTIVE_RUN_STATUSES = new Set(['running', 'starting', 'intervention_required']);
+function _isActiveRun(r) { return _ACTIVE_RUN_STATUSES.has(_runStatus(r)); }
+
+// Top-bar scan switcher (#3): only ACTIVE scans, newest first — plus whatever run
+// is currently open, so the control always matches the view. Finished/stopped scans
+// are reachable from the Scans page, not from this quick switcher.
 function _renderScanSwitcher(rows) {
   const sel = document.getElementById('scan-switcher');
   if (!sel) return;
   if (document.activeElement === sel) return;      // don't rebuild under an open menu
   const selected = _selectedRunId();
-  const sorted = rows.slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const active = rows.filter(r => _isActiveRun(r) || r.run_id === selected);
+  const sorted = active.slice().sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
   const known = sorted.some(r => r.run_id === selected);
   const opts = [];
-  if (!known) opts.push(`<option value="">${rows.length ? 'Select a scan…' : 'No scans yet'}</option>`);
+  if (!known) opts.push(`<option value="">${active.length ? 'Select a scan…' : 'No active scans'}</option>`);
   for (const r of sorted) {
     const label = `${r.target || '—'}  ·  ${_runStatus(r)}  ·  ${r.run_id}`;
     opts.push(`<option value="${_sessEsc(r.run_id)}"${r.run_id === selected ? ' selected' : ''}>${_sessEsc(label)}</option>`);
@@ -502,7 +517,8 @@ function _renderScanSwitcher(rows) {
   const html = opts.join('');
   if (sel.dataset.rendered !== html) { sel.innerHTML = html; sel.dataset.rendered = html; }
   const count = document.getElementById('scan-switcher-count');
-  if (count) count.textContent = rows.length > 1 ? `${rows.length} scans` : '';
+  const activeCount = rows.filter(_isActiveRun).length;
+  if (count) count.textContent = activeCount > 1 ? `${activeCount} active` : '';
   // The rail names the open scan above its pages.
   const name = document.getElementById('rail-scan-name');
   if (name) {
@@ -627,6 +643,47 @@ async function _loadSources() {
   if (hint) hint.textContent = sources.length ? '' : 'No Sources are registered yet. Add one to sources.yaml to use this.';
 }
 
+// Fill the Platform + Model pickers (step 3) from GET /api/agents. Cached after
+// the first successful load; a failed load leaves the defaults and retries on the
+// next dialog open (the operator token may not have been present yet).
+let _agentChoices = null;
+async function _loadAgentChoices() {
+  const clientSel = document.getElementById('start-run-client');
+  if (!clientSel) return;
+  if (!_agentChoices) {
+    let data = null;
+    try {
+      const r = await fetch('/api/agents', { headers: _headersFor(_operatorToken()) });
+      if (r.ok) data = await r.json();
+    } catch (e) { data = null; }
+    if (!data || !Array.isArray(data.clients)) return;
+    _agentChoices = data;
+  }
+  const keep = clientSel.value;
+  clientSel.innerHTML = '<option value="">Default</option>' + _agentChoices.clients.map(c =>
+    `<option value="${_sessEsc(c.id)}">` +
+    `${_sessEsc(c.label)}${c.installed ? '' : ' (not installed)'}</option>`).join('');
+  const wanted = keep || _agentChoices.default_client || '';
+  if (_agentChoices.clients.some(c => c.id === wanted && c.installed)) clientSel.value = wanted;
+  _populateModelOptions(clientSel.value);
+}
+
+function _populateModelOptions(clientId) {
+  const modelSel = document.getElementById('start-run-model');
+  if (!modelSel || !_agentChoices) return;
+  const keep = modelSel.value;
+  const client = (_agentChoices.clients || []).find(c => c.id === clientId);
+  const groups = { local: [], remote: [] };
+  ((client && client.models) || []).forEach(m => { (groups[m.group] || groups.remote).push(m); });
+  const optgroup = (label, list) => list.length
+    ? `<optgroup label="${label}">` + list.map(m =>
+        `<option value="${_sessEsc(m.id)}">${_sessEsc(m.label)}</option>`).join('') + '</optgroup>'
+    : '';
+  modelSel.innerHTML = '<option value="">Platform default</option>' +
+    optgroup('Local', groups.local) + optgroup('Remote', groups.remote);
+  if (Array.from(modelSel.options).some(o => o.value === keep)) modelSel.value = keep;
+}
+
 function _initScansTab() {
   const form = document.getElementById('start-run-form');
   if (form) form.addEventListener('submit', startRunFromForm);
@@ -669,7 +726,10 @@ function _initScansTab() {
     if (row) selectRun(row.getAttribute('data-run-id'), { tab: 'findings' });
   });
 
-  _initControlPlane().then(() => { if (_isOperator()) _loadSources(); });
+  const clientSel = document.getElementById('start-run-client');
+  if (clientSel) clientSel.addEventListener('change', () => _populateModelOptions(clientSel.value));
+
+  _initControlPlane().then(() => { if (_isOperator()) { _loadSources(); _loadAgentChoices(); } });
 }
 
 // Avoid a flash of the (empty) Findings tab on the landing page: if this browser

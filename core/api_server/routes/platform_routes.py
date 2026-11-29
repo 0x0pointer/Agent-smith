@@ -85,8 +85,16 @@ def _coverage_progress(coverage: dict | None) -> dict:
 
 
 def _needs_you(status: str, session: dict, wishlist: dict | None) -> list[str]:
-    """Plain-language reasons this scan is waiting for the operator."""
+    """Plain-language reasons this scan is waiting for the operator.
+
+    Only a LIVE run (active, or idle = agent stopped mid-scan) can need you. A
+    terminated run (completed / stopped / failed) often still carries a stale
+    ``intervention`` dict or open wishlist items from when it was live; without
+    this guard those showed on the home "Needs you" panel forever (#4).
+    """
     reasons: list[str] = []
+    if status not in _ACTIVE and status != "idle":
+        return reasons
     if status == "intervention_required" or isinstance(session.get("intervention"), dict):
         reasons.append("Paused: Smith is waiting for your answer")
     if status == "idle":

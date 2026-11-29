@@ -1,6 +1,7 @@
 """Read APIs + finding mutation routes."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import Request
@@ -117,19 +118,18 @@ def _refresh_single_run_triage_session(data: dict) -> dict:
 @router.get("/api/findings")
 async def api_findings(request: Request) -> JSONResponse:
     data = _scoped_data(request, "findings", _api._FINDINGS_FILE)
-    # Render diagram + exploit-chain SVGs server-side so the topology tab matches
-    # the threat-model theme.
+    # IMPORTANT: do NOT pre-render diagram/chain SVGs here. The findings LIST does not
+    # display them anymore (Topology is built from /api/graph, and the finding-detail
+    # page renders its own chains client-side). A single run can accrue hundreds of
+    # diagrams + chains, and rendering each via headless-Chrome mmdc made this endpoint
+    # take MINUTES — so the Findings tab for a big run "never loaded" while a smaller run
+    # loaded slowly (#findings-slow / scan dropdown only one loads). Diagrams are still
+    # sanitized so any client-side render stays safe; the SVGs are produced lazily, per
+    # finding, by /api/findings/{id}.
     from ..mermaid import sanitize_mermaid
     for d in [*data.get("diagrams", []), *data.get("chains", [])]:
         if d.get("mermaid"):
-            # Escape label-breakers (';', '<', '>') so BOTH the server SVG render AND the
-            # client-side mermaid fallback stop throwing "Syntax error in text" on
-            # model-authored diagrams that put payloads/values in labels.
             d["mermaid"] = sanitize_mermaid(d["mermaid"])
-            if "svg" not in d:
-                wrapped = f"```mermaid\n{d['mermaid']}\n```"
-                svgs = _api._render_mermaid_svgs(wrapped)
-                d["svg"] = svgs.get("0", "")
     return JSONResponse(data)
 
 
@@ -148,6 +148,16 @@ async def api_finding(finding_id: str, request: Request) -> JSONResponse:
     if finding is None:
         return JSONResponse({"error": "not found"}, status_code=404)
 
+    # Only the chains touching THIS finding. Instead of a Mermaid flowchart (a
+    # 1-node "graph LR" for a single-step chain says nothing the chain name doesn't),
+    # resolve each step's finding ids -> {title, severity} so the detail page can draw
+    # a compact linear kill-chain: entry finding → (MITRE) → … → 🎯 terminal impact.
+    by_id = {f.get("id"): f for f in [*data.get("findings", []), *data.get("archived", [])]}
+
+    def _node(fid: str) -> dict:
+        f = by_id.get(fid) or {}
+        return {"id": fid, "title": f.get("title") or fid, "severity": (f.get("severity") or "info").lower()}
+
     related = []
     for c in data.get("chains", []):
         steps = c.get("steps", []) or []
@@ -157,13 +167,14 @@ async def api_finding(finding_id: str, request: Request) -> JSONResponse:
         )
         if not touches:
             continue
-        if c.get("mermaid"):
-            from ..mermaid import sanitize_mermaid
-            c["mermaid"] = sanitize_mermaid(c["mermaid"])
-        if c.get("mermaid") and "svg" not in c:
-            wrapped = f"```mermaid\n{c['mermaid']}\n```"
-            svgs = _api._render_mermaid_svgs(wrapped)
-            c = {**c, "svg": svgs.get("0", "")}
+        # Drop the (now unused) mermaid/svg — the detail page draws the linear chain
+        # from pretty_steps, not a flowchart.
+        c = {k: v for k, v in c.items() if k not in ("mermaid", "svg")}
+        c["pretty_steps"] = [
+            {"from": _node(s.get("from_finding_id")), "to": _node(s.get("to_finding_id")),
+             "mitre": s.get("mitre_technique") or ""}
+            for s in steps
+        ]
         related.append(c)
 
     return JSONResponse(
@@ -215,9 +226,21 @@ async def api_graph(request: Request) -> JSONResponse:
         from core import session as scan_session
         from core.graph import build_graph, candidate_chains, next_targets, rank_findings, render_view
         from core.graph import model as gm
-        if scan_session.get() is None:
-            scan_session.load_from_disk()
-        g = build_graph()
+        _state = getattr(request, "state", None)
+        run_id = getattr(_state, "run_id", None) if _state is not None else None
+        if run_id:
+            # Scoped World Model: build from the SELECTED control-plane run's DB
+            # snapshots, not this dashboard process's global on-disk stores — which
+            # hold stale/empty single-run data for a control-plane run (#8).
+            from core import db as _db
+            sess = _db.load_snapshot("session", run_id=run_id) or {}
+            cov_snap = _db.load_snapshot("coverage", run_id=run_id) or {"endpoints": [], "matrix": []}
+            fnd_snap = _db.load_snapshot("findings", run_id=run_id) or {}
+            g = build_graph(session=sess, matrix=cov_snap, findings=(fnd_snap.get("findings") or []))
+        else:
+            if scan_session.get() is None:
+                scan_session.load_from_disk()
+            g = build_graph()
         qp = request.query_params
         show_untested = qp.get("show_untested") in ("1", "true", "yes")
         prov_filter = qp.get("discovered_by") or None
@@ -349,7 +372,7 @@ async def api_get_threat_model(file: str = "") -> JSONResponse:
 
     svgs = {}
     if content:
-        svgs = _api._render_mermaid_svgs(content)
+        svgs = await asyncio.to_thread(_api._render_mermaid_svgs, content)
 
     return JSONResponse({"files": files, "file": file, "content": content, "svgs": svgs})
 

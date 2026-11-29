@@ -53,8 +53,8 @@
     updateFreshness();
     renderStats(findings);
     renderFindingsTable(findings);
-    if (_activeTab === 'topology')   renderTopology(allData.diagrams || []);
-    if (_activeTab === 'components') renderComponentMap(findings);
+    // Topology (#5) self-fetches from /api/graph via its own poller; no longer
+    // rendered from findings' diagrams here.
   }
 
   const VS_ORDER = {
@@ -507,13 +507,6 @@
         renderStats([]);
         document.getElementById('findings-wrap').innerHTML =
           '<div class="empty-placeholder">No findings yet. They appear here as soon as Smith confirms one.</div>';
-
-        // ── Topology tab ──────────────────────────────────────────────────
-        document.getElementById('diagrams-wrap').innerHTML =
-          '<div class="empty-placeholder">No diagrams yet. Smith draws the attack surface as it learns it. <button type="button" class="empty-action" onclick="askSmith(\'Draw a diagram of what you have mapped so far\')">Ask for one now</button></div>';
-
-        // ── Components tab ────────────────────────────────────────────────
-        document.getElementById('components-wrap').innerHTML = '';
 
         // ── Coverage tab ──────────────────────────────────────────────────
         document.getElementById('coverage-summary').innerHTML = '';

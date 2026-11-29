@@ -488,3 +488,16 @@ def test_overview_marks_white_box_scans(platform):
 
     assert runs["run-wb"]["whitebox"] is True and runs["run-bb"]["whitebox"] is False
     assert str(platform["tmp"]) not in json.dumps(runs)          # the flag, not the path
+
+
+def test_needs_you_is_empty_for_a_terminated_run():
+    """#4: a finished run (completed/stopped/failed) never 'needs you', even if its
+    session still carries a stale intervention dict or open wishlist items."""
+    stale_session = {"intervention": {"code": "AUTH"}}
+    open_wl = {"items": [{"status": "open", "need": "creds"}]}
+    for terminal in ("completed", "stopped", "failed", "ended"):
+        assert platform_routes._needs_you(terminal, stale_session, open_wl) == []
+    # a live (active / idle) run still surfaces its reasons
+    assert platform_routes._needs_you("intervention_required", stale_session, None)
+    assert platform_routes._needs_you("idle", {}, None)
+    assert platform_routes._needs_you("running", {}, open_wl)

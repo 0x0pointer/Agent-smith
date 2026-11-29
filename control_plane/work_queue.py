@@ -138,8 +138,11 @@ def poll_sources() -> int:
 
 def work_prompt(item: dict) -> str:
     """The agent's instructions for one work item."""
+    from core.engagement import AUTHORIZED_ENGAGEMENT_PREAMBLE
+
     payload = item.get("payload") or {}
     head = (
+        AUTHORIZED_ENGAGEMENT_PREAMBLE +
         "Resume the agent-smith pentest run you are attached to. Call session(action='recovery') "
         "first to recover your position and your scope.\n\n"
         f"WORK ITEM #{item.get('id')} — {item.get('title')}\n"

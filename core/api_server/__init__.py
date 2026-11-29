@@ -112,7 +112,16 @@ def _authenticate_api_request(request: Request) -> JSONResponse | None:
 
 
 async def _work_queue_loop() -> None:
-    """Poll bound Sources and dispatch queued work to idle runs, forever."""
+    """Poll bound Sources, dispatch queued work to idle runs, and supervise runs, forever.
+
+    Two passes per tick, SEQUENTIALLY so they never race on the same run:
+      1. work_queue.tick() — turn Source updates into queued work and hand the next
+         item to an idle run that has one.
+      2. supervisor.tick() — recover a run that died / wedged / refused with work left
+         (the control-plane equivalent of the single-run watchdog; work_queue only
+         resumes runs that have QUEUED work, so without this a one-shot scan that dies
+         mid-run is never restarted).
+    """
     try:
         interval = max(10, int(os.environ.get("SMITH_WORK_POLL_SECONDS", "30")))
     except ValueError:
@@ -123,8 +132,9 @@ async def _work_queue_loop() -> None:
             from core import db as _db
             if not _db.database_enabled():
                 continue
-            from control_plane import work_queue
+            from control_plane import supervisor, work_queue
             await asyncio.to_thread(work_queue.tick)
+            await asyncio.to_thread(supervisor.tick)
         except asyncio.CancelledError:
             raise
         except Exception:

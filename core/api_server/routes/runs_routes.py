@@ -59,6 +59,20 @@ async def api_sources() -> JSONResponse:
     return JSONResponse({"sources": sources})
 
 
+@router.get("/api/agents")
+async def api_agents(request: Request) -> JSONResponse:
+    """The agent CLIs + models a new scan can pick (operator only).
+
+    Shape: ``{default_client, clients:[{id,label,installed,models:[{id,label,group}]}]}``
+    — the wizard fills the Platform dropdown and, per platform, the Model dropdown.
+    """
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    from control_plane import agents
+
+    return JSONResponse(agents.list_agents())
+
+
 @router.get("/api/runs")
 async def api_runs(request: Request) -> JSONResponse:
     if not _is_operator(request):

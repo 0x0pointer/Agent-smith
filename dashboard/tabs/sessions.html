@@ -113,6 +113,25 @@
     <!-- Step 3 — Details. Everything here is optional. -->
     <section class="wiz-step" data-step="3" hidden>
       <h4>Anything Smith should know? <em>all optional</em></h4>
+      <!-- AI platform + model for THIS scan (filled from GET /api/agents in
+           sessions.js). The default platform is preselected; its models fill the
+           Model list, grouped Local / Remote. Leaving both as Default uses the
+           server's configured agent and the client's own default model. -->
+      <div class="wiz-two">
+        <label class="scan-field">
+          <span>AI platform</span>
+          <select id="start-run-client" name="client">
+            <option value="">Default</option>
+          </select>
+        </label>
+        <label class="scan-field">
+          <span>Model <em>local or remote</em></span>
+          <select id="start-run-model" name="model">
+            <option value="">Platform default</option>
+          </select>
+        </label>
+      </div>
+      <p class="scan-field-hint">Which agent drives this scan and which model it uses. opencode models run on your own machines (local); Claude and Codex are remote APIs.</p>
       <!-- White-box: a folder ON THE MACHINE RUNNING THE PLATFORM. A web page
            cannot read a folder's path from the browser's own picker, so Browse
            walks folders through GET /api/fs/folders (platform.js). -->
@@ -166,13 +185,35 @@
             <option value="240">4 hours</option>
             <option value="480">8 hours</option>
             <option value="1440">24 hours</option>
+            <option value="1920">32 hours</option>
+            <option value="2400">40 hours</option>
+            <option value="2880">48 hours</option>
+            <option value="0">Unlimited</option>
           </select>
         </label>
         <label class="scan-field">
           <span>Cost limit (USD)</span>
-          <input id="start-run-cost-limit" name="max_cost_usd" type="number" min="0.1" max="10000" step="0.1" placeholder="The depth's default">
+          <select id="start-run-cost-limit" name="max_cost_usd">
+            <option value="">The depth's default</option>
+            <option value="100">$100</option>
+            <option value="200">$200</option>
+            <option value="500">$500</option>
+            <option value="800">$800</option>
+            <option value="1500">$1500</option>
+            <option value="0">Unlimited</option>
+          </select>
         </label>
       </div>
+      <!-- #1 Autonomous (benchmark) mode: no human-in-the-loop. Every would-be
+           operator pause (HIR) is auto-resolved into a non-blocking steering note
+           so the run never waits. Pairs with Danger for a hands-off deep test. -->
+      <label class="scan-field wiz-autonomous">
+        <span class="wiz-autonomous-row">
+          <input id="start-run-autonomous" name="autonomous" type="checkbox">
+          <span class="wiz-autonomous-label">Run fully autonomously — never pause for a human</span>
+        </span>
+        <span class="scan-field-hint">Benchmark mode: Smith auto-resolves anything it would otherwise pause and ask you about, and keeps going. Best with the Danger depth. Leave off to be asked at key decision points.</span>
+      </label>
       <div class="scan-field">
         <span class="scan-field-label">
           <label for="start-run-source">Knowledge vault</label>

@@ -107,6 +107,28 @@ def _validate(payload: object) -> tuple[str, str, list[str], list[str]]:
     return target, depth, scope, out_of_scope
 
 
+_MODEL_MAX_LENGTH = 200
+
+
+def _validate_agent(payload: object) -> tuple[str, str]:
+    """Optional per-scan agent choice: which client CLI and which model.
+
+    ``client`` must be one of the known agent CLIs; empty/absent falls back to the
+    server default (``SMITH_WORKER_CLIENT``), resolved at spawn time. ``model`` is a
+    free string the chosen client understands (``provider/model`` for opencode, a
+    model id for claude/codex); empty means the client's own default.
+    """
+    if not isinstance(payload, dict):
+        return "", ""
+    client = str(payload.get("client") or "").strip().lower()
+    if client and client not in _KNOWN_AGENT_CLIENTS:
+        raise ValueError("invalid client")
+    model = str(payload.get("model") or "").strip()
+    if len(model) > _MODEL_MAX_LENGTH:
+        raise ValueError("model too long")
+    return client, model
+
+
 def _workdir_for(run_id: str) -> Path:
     path = _contained_workdir(run_id)
     path.mkdir(parents=True, exist_ok=True)
@@ -147,6 +169,8 @@ PUBLIC_VALIDATION_ERRORS = (
     "target required",
     "target too long",
     "invalid depth",
+    "invalid client",
+    "model too long",
     "scope must be a list",
     "out_of_scope must be a list",
     "scope entry too long",
@@ -262,10 +286,23 @@ def _validate_extras(payload: object) -> dict:
             value = float(raw)
         except (TypeError, ValueError):
             raise ValueError("invalid limit") from None
-        if not low <= value <= high:               # also false for NaN
+        if value == 0:                              # the dashboard's "Unlimited" option
+            extras[key] = 0                         # compute_limits maps 0 -> uncapped
+            continue
+        if not low <= value <= high:                # also false for NaN
             raise ValueError("invalid limit")
         extras[key] = int(value) if key == "max_time_minutes" else round(value, 2)
     return extras
+
+
+def _validate_scan_mode(payload: object) -> str:
+    """'benchmark' when the operator ticked 'Run fully autonomously', else 'pentest'.
+
+    Benchmark mode is fully hands-off: the worker auto-resolves every would-be
+    human-intervention pause (core.qa_agent.hir) instead of waiting for the operator.
+    """
+    autonomous = isinstance(payload, dict) and bool(payload.get("autonomous"))
+    return "benchmark" if autonomous else "pentest"
 
 
 def _write_run_start_options(
@@ -276,6 +313,7 @@ def _write_run_start_options(
     out_of_scope: list[str],
     source: str = "",
     extras: dict | None = None,
+    scan_mode: str = "pentest",
 ) -> Path:
     options_path = workdir / _RUN_START_OPTIONS_FILENAME
     options = {
@@ -284,6 +322,11 @@ def _write_run_start_options(
         "scope": scope,
         "out_of_scope": out_of_scope,
     }
+    if scan_mode and scan_mode != "pentest":
+        # Autonomous (benchmark) mode: the worker's session(start) reads this and
+        # runs fully hands-off (HIR auto-resolved). Omitted for the default pentest
+        # mode so a normal run's options file is unchanged.
+        options["scan_mode"] = scan_mode
     if source:
         # session(action="start") binds this Source to the engagement.
         options["source"] = source
@@ -330,7 +373,14 @@ def run_codebase(workdir: str | os.PathLike[str] | None) -> str:
 
 def _initial_run_prompt(options_path: Path, notes_path: Path | None = None,
                         codebase_file: Path | None = None) -> str:
+    from core.engagement import AUTHORIZED_ENGAGEMENT_PREAMBLE
+
+    # The preamble establishes the authorized-engagement context so a capable model
+    # (local or cloud) does not refuse the target as "an external system". Without
+    # it, a fresh control-plane worker refuses before any tool runs (the live bug:
+    # a local model answered an external target with "I can't verify authorization").
     prompt = (
+        AUTHORIZED_ENGAGEMENT_PREAMBLE +
         "Start a new agent-smith pentest run from the dashboard control plane. "
         f"Read the JSON start options from {options_path} and call "
         "session(action='start', options=<that JSON object>). "
@@ -359,33 +409,39 @@ def _agent_client() -> str:
     return client if client in _KNOWN_AGENT_CLIENTS else "claude"
 
 
-def _agent_spawn_args(client: str, prompt: str) -> list[str]:
+def _agent_spawn_args(client: str, prompt: str, model: str = "") -> list[str]:
     from core.api_server.smith.spawn import _build_spawn_args
 
     # Resolve the client to its full path. On Windows the npm-installed clients
     # are ``.cmd`` shims (claude.CMD), and a bare name is not found by
     # subprocess: every scan started from the dashboard failed at launch.
     binary = shutil.which(client) or client
-    return _build_spawn_args(binary, client, None, prompt)
+    return _build_spawn_args(binary, client, None, prompt, model=model or None)
 
 
 _RUN_MCP_CONFIG_FILENAME = "mcp.json"
 _MCP_SERVER_NAME = "pentest-agent"
 
 
-def _write_run_mcp_config(run_id: str, workdir: Path) -> Path:
-    """Write the MCP config that gives THIS run its own tool-server process.
+def _write_owner_only_json(path: Path, config: dict) -> Path:
+    """Write ``config`` as owner-only JSON (the per-run configs hold the database URL)."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(config, fh, indent=2, sort_keys=True)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+    return path
 
-    A run's identity is process-wide: ``core.run_context`` reads ``SMITH_RUN_ID``
-    and ``core.paths`` freezes ``RUNTIME_ROOT`` from ``SMITH_WORKDIR`` at import.
-    The installers register one long-lived, shared ``pentest-agent`` server (SSE
-    on :7778) that has neither, so a worker using it would write its session,
-    findings, coverage and every log into the shared repo-root state — two runs
-    would interleave in the same files and the dashboard's per-run view would stay
-    empty. Each worker is therefore pointed at a private stdio server (same server
-    name, so tool names are unchanged) started with the run's environment.
 
-    The file holds the database URL, so it is created owner-only.
+def _run_mcp_env(run_id: str, workdir: Path) -> dict:
+    """Environment that scopes a per-run tool server to THIS run.
+
+    ``core.run_context`` reads ``SMITH_RUN_ID`` and ``core.paths`` freezes
+    ``RUNTIME_ROOT`` from ``SMITH_WORKDIR`` at import, so a server started with this
+    environment writes the run's session, findings, coverage and logs into the run's
+    own workdir and database rows — never the shared repo-root state.
     """
     env = {
         "SMITH_RUN_ID": run_id,
@@ -399,42 +455,191 @@ def _write_run_mcp_config(run_id: str, workdir: Path) -> Path:
     # the scanners must stay on PATH.
     if os.environ.get("PATH"):
         env["PATH"] = os.environ["PATH"]
-    config = {
-        "mcpServers": {
-            _MCP_SERVER_NAME: {
-                "command": sys.executable,
-                "args": ["-m", "mcp_server", "--transport", "stdio"],
-                "env": env,
-            }
-        }
-    }
-    path = workdir / _RUN_MCP_CONFIG_FILENAME
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(config, fh, indent=2, sort_keys=True)
+    return env
+
+
+def _stdio_server_argv() -> list[str]:
+    return ["-m", "mcp_server", "--transport", "stdio"]
+
+
+def _global_opencode_config_path() -> Path:
+    return Path(os.path.expanduser("~/.config/opencode/opencode.json"))
+
+
+def _write_claude_mcp_config(workdir: Path, run_env: dict) -> Path:
+    """Claude's ``--mcp-config`` file: the run's private stdio ``pentest-agent`` server."""
+    config = {"mcpServers": {_MCP_SERVER_NAME: {
+        "command": sys.executable,
+        "args": _stdio_server_argv(),
+        "env": run_env,
+    }}}
+    return _write_owner_only_json(workdir / _RUN_MCP_CONFIG_FILENAME, config)
+
+
+def _write_opencode_mcp_config(workdir: Path, port: int) -> Path:
+    """A per-run opencode config: the operator's global config with ``pentest-agent``
+    overridden to this run's OWN SSE server on ``127.0.0.1:<port>``.
+
+    opencode wedges on a ``stdio`` MCP server — a large tool response fills the OS
+    pipe buffer and both ends block — so each opencode run points at a private SSE
+    server instead (framed HTTP, no shared pipe; the transport opencode is proven on,
+    e.g. the installed :7778 server). Written as a FULL config (the global copied,
+    one key replaced) so the model providers survive whether ``OPENCODE_CONFIG``
+    merges or replaces.
+    """
     try:
-        os.chmod(str(path), 0o600)
+        base = json.loads(_global_opencode_config_path().read_text(encoding="utf-8"))
+        if not isinstance(base, dict):
+            base = {}
+    except (OSError, ValueError):
+        base = {}
+    mcp = dict(base.get("mcp") or {})
+    mcp[_MCP_SERVER_NAME] = {
+        "type": "remote",
+        "url": f"http://127.0.0.1:{port}/sse",
+        "enabled": True,
+    }
+    base["mcp"] = mcp
+    return _write_owner_only_json(workdir / "opencode.json", base)
+
+
+# Per-run SSE MCP servers (opencode), by run id. Orchestrator-owned, long-lived for
+# the run's lifetime, torn down in _stop_run_tooling. A pid file in the run workdir
+# lets a restarted dashboard still find and stop one.
+_RUN_MCP_SERVERS: dict[str, subprocess.Popen] = {}
+_RUN_SSE_PID_FILE = "mcp_sse.pid"
+_RUN_SSE_LOG = "mcp_sse.log"
+
+
+def _free_port() -> int:
+    """A currently-free localhost TCP port (small bind/close race, fine on loopback)."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def _wait_for_sse(port: int, timeout_s: float = 20.0) -> bool:
+    """True once this run's SSE server is accepting connections on ``port``."""
+    import socket
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def _start_run_sse_server(run_id: str, workdir: Path, run_env: dict) -> int:
+    """Start (or restart) this run's private SSE MCP tool server; return its port.
+
+    The server carries the run's ``SMITH_RUN_ID``/``SMITH_WORKDIR`` so its tools write
+    into the run's own workdir and database rows. The orchestrator owns the process.
+    """
+    _stop_run_sse_server(run_id)        # never leave an orphan behind on a resume
+    port = _free_port()
+    env = {**os.environ, **run_env}
+    logs_dir = workdir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    args = [sys.executable, "-m", "mcp_server", "--transport", "sse",
+            "--host", "127.0.0.1", "--port", str(port)]
+    spawn_kwargs = {"cwd": str(_paths.REPO_ROOT), "env": env,
+                    "start_new_session": sys.platform != "win32"}
+    if sys.platform == "win32":
+        spawn_kwargs.pop("start_new_session", None)
+    with (logs_dir / _RUN_SSE_LOG).open("a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(args, stdout=log_fh, stderr=log_fh,
+                                stdin=subprocess.DEVNULL, **spawn_kwargs)
+    _RUN_MCP_SERVERS[run_id] = proc
+    try:
+        (workdir / _RUN_SSE_PID_FILE).write_text(
+            f"{int(getattr(proc, 'pid', 0) or 0)}:{port}", encoding="utf-8")
     except OSError:
         pass
-    return path
+    _wait_for_sse(port)
+    return port
 
 
-def _with_run_mcp_server(args: list[str], client: str, config_path: Path) -> list[str]:
-    """Make the worker use ONLY its private tool server.
+def _stop_run_sse_server(run_id: str) -> None:
+    """Terminate this run's SSE MCP server (best-effort) — from the tracked handle, or
+    the workdir pid file when a dashboard restart lost the handle."""
+    proc = _RUN_MCP_SERVERS.pop(run_id, None)
+    pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
+    if not pid:
+        try:
+            txt = (_contained_workdir(run_id) / _RUN_SSE_PID_FILE).read_text(encoding="utf-8")
+            pid = int(txt.strip().split(":", 1)[0])
+        except (OSError, ValueError, UnsafeRunPath):
+            pid = 0
+    if pid:
+        _terminate_pid(pid)
 
-    Implemented for the ``claude`` client (``--mcp-config`` +
-    ``--strict-mcp-config``, so the shared user-scope server is ignored). Other
-    clients read their MCP servers from their own config files and are returned
-    unchanged: they still share the installed server, so run them one scan at a
-    time until they get the same treatment.
+
+def _write_codex_mcp_config(workdir: Path, run_env: dict) -> Path:
+    """A per-run ``CODEX_HOME`` holding the operator's codex setup (auth copied, if
+    any) plus a ``pentest-agent`` MCP server. UNTESTED — codex is not installed on
+    the dev box; the TOML shape follows the documented ``[mcp_servers.<name>]``.
     """
-    if client != "claude":
+    home = workdir / ".codex"
+    home.mkdir(parents=True, exist_ok=True)
+    src = Path(os.path.expanduser("~/.codex"))
+    if src.is_dir():
+        for name in ("auth.json", "config.toml"):
+            if (src / name).is_file():
+                shutil.copy2(src / name, home / name)
+    lines = [
+        "",
+        f"[mcp_servers.{_MCP_SERVER_NAME}]",
+        f"command = {json.dumps(sys.executable)}",
+        f"args = {json.dumps(_stdio_server_argv())}",
+        f"[mcp_servers.{_MCP_SERVER_NAME}.env]",
+        *[f"{key} = {json.dumps(value)}" for key, value in run_env.items()],
+    ]
+    with (home / "config.toml").open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    try:
+        os.chmod(str(home / "config.toml"), 0o600)
+    except OSError:
+        pass
+    return home
+
+
+def _run_agent_mcp(client: str, run_id: str, workdir: Path) -> tuple[dict, list[str]]:
+    """Point the chosen client at ITS OWN per-run tool server.
+
+    Returns ``(extra_env, extra_args)`` to apply to the worker's environment and
+    argv. Each client gets a private ``pentest-agent`` server carrying the run's id
+    and workdir, so concurrent runs never interleave their state and the per-run
+    dashboard view is populated. Transport differs by client: claude/codex use a
+    ``stdio`` server (robust in those clients), opencode a per-run ``SSE`` server
+    (opencode deadlocks on a stdio pipe when a tool response is large).
+    """
+    run_env = _run_mcp_env(run_id, workdir)
+    if client == "opencode":
+        port = _start_run_sse_server(run_id, workdir, run_env)
+        path = _write_opencode_mcp_config(workdir, port)
+        return {"OPENCODE_CONFIG": str(path)}, []
+    if client == "codex":
+        home = _write_codex_mcp_config(workdir, run_env)
+        return {"CODEX_HOME": str(home)}, []
+    # claude (and any other client that honours --mcp-config): strict private server.
+    path = _write_claude_mcp_config(workdir, run_env)
+    return {}, ["--mcp-config", str(path), "--strict-mcp-config"]
+
+
+def _apply_mcp_args(args: list[str], extra_args: list[str]) -> list[str]:
+    """Splice a client's MCP flags into its argv before the prompt flag (``-p``)."""
+    if not extra_args:
         return args
-    flags = ["--mcp-config", str(config_path), "--strict-mcp-config"]
     if "-p" in args:
         i = args.index("-p")
-        return args[:i] + flags + args[i:]
-    return args + flags
+        return args[:i] + extra_args + args[i:]
+    return args + extra_args
 
 
 def _spawn_worker(
@@ -447,6 +652,9 @@ def _spawn_worker(
     prompt: str | None = None,
     source: str = "",
     extras: dict | None = None,
+    client: str = "",
+    model: str = "",
+    scan_mode: str = "pentest",
 ) -> int:
     env = os.environ.copy()
     env["SMITH_RUN_ID"] = run_id
@@ -460,14 +668,14 @@ def _spawn_worker(
     logs_dir.mkdir(parents=True, exist_ok=True)
     if prompt is None:
         prompt = _initial_run_prompt(
-            _write_run_start_options(workdir, target, depth, scope, out_of_scope, source, extras),
+            _write_run_start_options(workdir, target, depth, scope, out_of_scope, source, extras, scan_mode),
             _write_run_notes(workdir, str((extras or {}).get("notes") or "")),
             _write_run_codebase(workdir, str((extras or {}).get("codebase") or "")),
         )
-    client = _agent_client()
-    args = _with_run_mcp_server(
-        _agent_spawn_args(client, prompt), client, _write_run_mcp_config(run_id, workdir)
-    )
+    client = (client or "").strip().lower() or _agent_client()
+    extra_env, extra_args = _run_agent_mcp(client, run_id, workdir)
+    env.update(extra_env)
+    args = _apply_mcp_args(_agent_spawn_args(client, prompt, model), extra_args)
     spawn_kwargs = {
         "cwd": str(_paths.REPO_ROOT),
         "env": env,
@@ -509,7 +717,7 @@ def _exit_code(proc: object, wait_s: float) -> int | None:
     return code if isinstance(code, int) and not isinstance(code, bool) else None
 
 
-def _worker_startup_problem(run_id: str, pid: int, workdir: Path) -> str | None:
+def _worker_startup_problem(run_id: str, pid: int, workdir: Path, client: str = "") -> str | None:
     """Why the worker died right after starting, in plain words; None if it is running.
 
     A healthy agent runs for minutes. One that exits within the grace period
@@ -525,7 +733,7 @@ def _worker_startup_problem(run_id: str, pid: int, workdir: Path) -> str | None:
         tail = (workdir / "logs" / _WORKER_LOG).read_text(encoding="utf-8", errors="replace")[-4000:].lower()
     except OSError:
         tail = ""
-    client = _agent_client()
+    client = (client or "").strip().lower() or _agent_client()
     if "authenticat" in tail or "oauth" in tail or "/login" in tail or "api key" in tail:
         return (f"The {client} command is not signed in. Run it in a terminal, sign in, "
                 "then start the scan again.")
@@ -599,7 +807,10 @@ def run_agent_state(run_id: str) -> dict:
 
 
 def _resume_prompt() -> str:
+    from core.engagement import AUTHORIZED_ENGAGEMENT_PREAMBLE
+
     return (
+        AUTHORIZED_ENGAGEMENT_PREAMBLE +
         "Resume the agent-smith pentest run you are attached to. Call "
         "session(action='recovery') to recover your position, apply any pending operator "
         "instructions it reports FIRST, then continue with the next recommended tool call "
@@ -633,10 +844,16 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
     except (OSError, ValueError):
         opts = {}
     target = str(opts.get("target") or row.get("target") or "")
+    try:
+        stored = json.loads(row.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        stored = {}
     pid = _spawn_worker(
         run_id, workdir, target, str(opts.get("depth") or row.get("depth") or "standard"),
         list(opts.get("scope") or [target]), list(opts.get("out_of_scope") or []),
         prompt=prompt or _resume_prompt(),
+        client=str(stored.get("client") or ""),
+        model=str(stored.get("model") or ""),
     )
     _save_worker(repo, run_id, pid)
     return {"run_id": run_id, "resumed": True, "pid": pid}
@@ -825,6 +1042,18 @@ def create_run(payload: object) -> dict:
     target, depth, scope, out_of_scope = _validate(payload)
     source = _validate_source(payload)
     extras = _validate_extras(payload)
+    client, model = _validate_agent(payload)
+    scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
+    # Seed the run's session with a limits block up front: the worker is supposed to
+    # call session(action="start") (which sets limits), but a weak model may run a tool
+    # first — and the limit check hard-reads session["limits"]. danger/thorough (and
+    # benchmark) seed as unlimited; the worker's later start() recomputes identically.
+    from core.session import compute_limits, seed_session_doc
+    seed_limits, _ = compute_limits(
+        depth, scan_mode,
+        extras.get("max_cost_usd"), extras.get("max_time_minutes"), extras.get("max_tool_calls"),
+    )
+    seed_started = datetime.now(timezone.utc).isoformat()
     repo = _db.get_repository()
     if repo is None:
         raise RuntimeError("database unavailable")
@@ -835,15 +1064,11 @@ def create_run(payload: object) -> dict:
     for _ in range(_RUN_ID_ATTEMPTS):
         candidate = _new_run_id()
         candidate_workdir = _workdir_path_for(candidate)
-        candidate_doc = {
-            "run_id": candidate,
-            "target": target,
-            "depth": depth,
-            "scope": scope or [target],
-            "out_of_scope": out_of_scope,
-            "status": "starting",
-            "workdir": str(candidate_workdir),
-        }
+        candidate_doc = seed_session_doc(
+            candidate, target, depth, scope or [target], out_of_scope,
+            limits=seed_limits, scan_mode=scan_mode, client=client, model=model,
+            workdir=str(candidate_workdir), status="starting", started=seed_started,
+        )
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
             run_id = candidate
             workdir = _workdir_for(run_id)
@@ -865,6 +1090,9 @@ def create_run(payload: object) -> dict:
             out_of_scope,
             source=source,
             extras=extras,
+            client=client,
+            model=model,
+            scan_mode=scan_mode,
         )
         session_doc["worker_pid"] = worker_pid
         repo.upsert_run(run_id, session_doc, str(workdir))
@@ -877,7 +1105,7 @@ def create_run(payload: object) -> dict:
         _stop_run_tooling(run_id)
         shutil.rmtree(workdir, ignore_errors=True)
         raise
-    problem = _worker_startup_problem(run_id, worker_pid, workdir)
+    problem = _worker_startup_problem(run_id, worker_pid, workdir, client=client)
     if problem:
         # Keep the workdir: its worker.log is the evidence of what went wrong.
         session_doc["status"] = "failed"
@@ -907,6 +1135,12 @@ def list_runs() -> list[dict]:
                 return "idle"
         return status
 
+    def _agent(row: dict) -> dict:
+        try:
+            return json.loads(row.get("payload_json") or "{}")
+        except (TypeError, ValueError):
+            return {}
+
     return [
         {
             "run_id": row.get("run_id"),
@@ -916,6 +1150,8 @@ def list_runs() -> list[dict]:
             "workdir": row.get("workdir"),
             "created_at": row.get("created_at"),
             "updated_at": row.get("updated_at"),
+            "client": _agent(row).get("client") or "",
+            "model": _agent(row).get("model") or "",
         }
         for row in rows
     ]
@@ -974,6 +1210,7 @@ def _worker_children(pid: int) -> list[int]:
 
 def _stop_run_tooling(run_id: str) -> list[str]:
     errors: list[str] = []
+    _stop_run_sse_server(run_id)        # the per-run SSE MCP server (opencode runs)
     containers = [
         _run_container_name(run_id, "kali"),
         _run_container_name(run_id, "metasploit"),

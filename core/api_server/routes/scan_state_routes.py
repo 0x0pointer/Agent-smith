@@ -1,6 +1,7 @@
 """Scan-state mutation routes: clear, tunnels, intervention, steering, phase advance."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -240,7 +241,11 @@ async def api_steer(request: Request) -> JSONResponse:
         if run_id:
             try:
                 from control_plane import orchestrator
-                resumed = bool(orchestrator.resume_run(run_id).get("resumed"))
+                # Off the event loop: resuming an IDLE run spawns a worker and waits a
+                # few seconds to confirm it stays up. Done inline that blocks the whole
+                # dashboard, so "Instruct Smith" appears to hang on send (#steer-hang).
+                res = await asyncio.to_thread(orchestrator.resume_run, run_id)
+                resumed = bool(res.get("resumed"))
             except Exception:
                 _log.exception("api_steer: could not resume run %s", run_id)
         else:

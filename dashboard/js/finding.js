@@ -130,17 +130,40 @@
     }).join('')}</ul>`;
   }
 
+  // Exploit chain = a compact LINEAR kill-chain (not a Mermaid flowchart): the entry
+  // finding → (MITRE technique) → … → 🎯 terminal impact. Each finding node links to
+  // its own dossier. Reads `pretty_steps` (resolved server-side to {title,severity}).
+  function _chainNode(n) {
+    const sev = esc((n && n.severity) || 'info');
+    const title = esc((n && n.title) || (n && n.id) || '?');
+    return `<a class="chain-node sev-${sev}" href="/finding/${encodeURIComponent((n && n.id) || '')}" title="${title}">${title}</a>`;
+  }
   function chainsHtml(chains) {
     if (!Array.isArray(chains) || !chains.length) return '';
-    return chains.map(c => `
-      <div class="dossier-chain">
+    return chains.map(c => {
+      const steps = Array.isArray(c.pretty_steps) ? c.pretty_steps : [];
+      let flow = '';
+      if (steps.length) {
+        // Linear path: first step's `from`, then each step's `to`.
+        const seq = [steps[0].from].concat(steps.map(s => s.to));
+        flow = seq.map((n, i) => {
+          const mitre = (i < steps.length && steps[i] && steps[i].mitre)
+            ? `<span class="chain-mitre" title="MITRE ATT&CK technique">${esc(steps[i].mitre)}</span>` : '';
+          const arrow = i < seq.length - 1 ? `<span class="chain-arrow">${mitre}<span class="chain-arrow-glyph">→</span></span>` : '';
+          return _chainNode(n) + arrow;
+        }).join('');
+      }
+      const terminal = c.terminal_impact
+        ? `<span class="chain-arrow"><span class="chain-arrow-glyph">→</span></span><span class="chain-terminal">🎯 ${esc(c.terminal_impact)}</span>`
+        : '';
+      return `<div class="dossier-chain">
         <div class="dossier-chain-head">
           <span class="dossier-chain-name">${esc(c.name || 'Exploit chain')}</span>
           ${c.combined_severity ? `<span class="badge badge-${esc(c.combined_severity)}">${esc(c.combined_severity)}</span>` : ''}
         </div>
-        ${c.terminal_impact ? `<div class="dossier-text">${esc(c.terminal_impact)}</div>` : ''}
-        <div class="tm-mermaid-wrap">${c.svg || `<pre class="mermaid">${esc(c.mermaid || '')}</pre>`}</div>
-      </div>`).join('');
+        <div class="chain-flow">${flow || '<span class="chain-terminal">(no steps recorded)</span>'}${terminal}</div>
+      </div>`;
+    }).join('');
   }
 
   // Upgrade raw <pre class="mermaid"> fallbacks (emitted when the server SVG is empty)
@@ -172,9 +195,37 @@
     }
   }
 
+  // #9: a Threat Model informational finding carries the threat-model markdown
+  // (STRIDE tables, RTM, Mermaid component/data-flow/attack-tree diagrams) as its
+  // body. Render it the SAME safe way the Threat Model page does —
+  // sanitizeHtml(marked.parse(...)) (shared.js allow-list sanitizer, AS-07) — so
+  // the finding reuses the threat-model rendering. Mermaid blocks become
+  // <pre class="mermaid"> and are upgraded to SVG by renderPendingMermaid().
+  function _isThreatModelFinding(f) {
+    return String(f.tool_used || '').toLowerCase() === 'threat-modeling'
+        || /^threat[\s-]*model\b/i.test(f.title || '');
+  }
+  function threatModelHtml(md) {
+    if (!md) return '';
+    let html;
+    if (typeof marked !== 'undefined' && typeof sanitizeHtml === 'function') {
+      try { html = sanitizeHtml(marked.parse(md)); }
+      catch (e) { html = `<pre class="evidence">${esc(md)}</pre>`; }
+    } else {
+      html = `<pre class="evidence" style="white-space:pre-wrap">${esc(md)}</pre>`;
+    }
+    // Wrap each table in a scroll container so a WIDE table (the 8-column RTM) can
+    // scroll horizontally while the table itself stays `display:table` — otherwise
+    // `display:block` on the table de-syncs the header row from the value rows.
+    html = html.replace(/<table/g, '<div class="tm-table-wrap"><table')
+               .replace(/<\/table>/g, '</table></div>');
+    return `<div class="dossier-text tm-doc">${html}</div>`;
+  }
+
   // ── main render ──────────────────────────────────────────────────────────────
   function render(data) {
     const f = data.finding || {};
+    const isThreatModel = _isThreatModelFinding(f);
     const sev = (f.severity || 'info').toLowerCase();
     const vs  = f.verification_status || 'unverified';
 
@@ -206,9 +257,15 @@
            <span class="finding-impact-text">${esc(f.business_impact)}</span>
          </div>`
       : '';
-    const desc = f.description ? `<div class="dossier-text">${esc(f.description)}</div>` : '';
+    const desc = f.description
+      ? (isThreatModel ? threatModelHtml(f.description) : `<div class="dossier-text">${esc(f.description)}</div>`)
+      : '';
+    // For a threat-model finding the full model may ride in evidence — render it the
+    // same safe markdown+mermaid way rather than as an escaped <pre>.
     const evidence = f.evidence
-      ? `<div class="dossier-copy-row">${copyBtn(f.evidence, '⧉ Copy evidence')}</div><pre class="evidence dossier-evidence">${esc(f.evidence)}</pre>`
+      ? (isThreatModel
+          ? threatModelHtml(f.evidence)
+          : `<div class="dossier-copy-row">${copyBtn(f.evidence, '⧉ Copy evidence')}</div><pre class="evidence dossier-evidence">${esc(f.evidence)}</pre>`)
       : '';
     const repro = f.reproduction?.command
       ? `<div class="dossier-copy-row">${copyBtn(f.reproduction.command, '▶ Copy command')}</div><pre class="evidence dossier-evidence">${esc(f.reproduction.command)}</pre>`
@@ -259,7 +316,17 @@
         ${railCol}
       </div>`;
 
-    // Render any Mermaid fallbacks (exploit-chain kill-chains) client-side.
+    // marked emits ```mermaid as <pre><code class="language-mermaid">; convert to
+    // <pre class="mermaid"> (the shape renderPendingMermaid upgrades) so a threat
+    // model's diagrams render the same as on the Threat Model page (#9).
+    root.querySelectorAll('pre code.language-mermaid').forEach(code => {
+      const pre = code.parentElement;
+      const m = document.createElement('pre');
+      m.className = 'mermaid';
+      m.textContent = code.textContent;
+      if (pre && pre.parentNode) pre.replaceWith(m);
+    });
+    // Render any Mermaid fallbacks (exploit-chain kill-chains + threat-model diagrams) client-side.
     renderPendingMermaid(root).catch(() => {});
   }
 

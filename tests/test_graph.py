@@ -374,3 +374,26 @@ class TestGraphCache:
         assert gb._cache_key() == k1                 # stable when nothing changes
         sess.write_text('{"status": "running"}')     # bigger content → new size
         assert gb._cache_key() != k1
+
+
+def test_build_graph_accepts_injected_scoped_data(monkeypatch):
+    """#8: build_graph(session=, matrix=, findings=) builds from EXPLICIT data (a
+    control-plane run's DB snapshots), ignoring the global on-disk stores — so the
+    dashboard can serve a per-run World Model."""
+    from core.graph import build_graph
+    # Point the global stores at EMPTY so we prove the injected data is what's used.
+    monkeypatch.setattr("core.findings._load", lambda: {"findings": []})
+    monkeypatch.setattr("core.coverage.get_matrix", lambda: {"endpoints": [], "matrix": []})
+    import core.session as scan_session
+    monkeypatch.setattr(scan_session, "get", lambda: {})
+
+    sess = {"target": "http://scoped.test", "known_assets": {}}
+    matrix = {"endpoints": [{"id": "e1", "path": "/login", "method": "POST",
+                             "host": "scoped.test", "params": []}], "matrix": []}
+    findings = [{"id": "f1", "title": "SQLi", "severity": "high", "target": "http://scoped.test/login"}]
+    g = build_graph(session=sess, matrix=matrix, findings=findings)
+    by_kind = g.stats().get("by_kind", {})
+    assert by_kind.get("finding") and by_kind.get("endpoint")   # built from the injected data
+    assert g.stats()["nodes"] >= 2
+    # the global (no-arg) build sees the empty stores
+    assert build_graph().stats()["nodes"] == 0
