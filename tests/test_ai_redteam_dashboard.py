@@ -95,14 +95,18 @@ def test_api_ai_redteam_route():
     assert set(data) >= {"garak", "filter", "calibration", "attacks"}
 
 
-def test_dashboard_has_ai_redteam_tab():
-    """The shell must include the AI Red Team tab partial + nav button + script."""
+def test_dashboard_has_no_ai_redteam_tab():
+    """#7: the standalone AI Red Team tab is removed — its elements fold into the
+    Findings page as a panel shown only when AI findings exist (ai-panel.js)."""
     html = client.get("/").text
-    assert "tab-btn-ai-redteam" in html
-    assert "switchTab('ai-redteam')" in html
-    assert "/static/js/ai-redteam.js" in html
-    # the partial must be included (its container div id)
-    assert 'id="tab-ai-redteam"' in html
+    # the old tab / nav button / script must be GONE
+    assert "tab-btn-ai-redteam" not in html
+    assert "switchTab('ai-redteam')" not in html
+    assert "/static/js/ai-redteam.js" not in html
+    assert 'id="tab-ai-redteam"' not in html
+    # No bespoke AI UI at all — AI/LLM findings just appear as normal findings.
+    assert 'id="findings-ai-panel"' not in html
+    assert "/static/js/ai-panel.js" not in html
 
 
 def test_parse_garak_eval_fallbacks(store):
@@ -223,15 +227,6 @@ def test_registered_mcp_tools_unreadable_log_is_failsoft(store, tmp_path, monkey
     monkeypatch.setattr(store._paths, "LOGS_DIR", tmp_path)
     (tmp_path / "tools_registered.log").mkdir()   # exists() True but read_text() raises
     assert store._registered_mcp_tools() == set()
-
-
-def test_overview_surfaces_garak_and_subtab_badges():
-    """UX: the Overview surfaces top garak results (air-garak-lite) so output isn't
-    hidden behind a sub-tab, and the ai-redteam.js cache version is bumped."""
-    tab = open("dashboard/tabs/ai-redteam.html").read()
-    assert 'id="air-garak-lite"' in tab
-    shell = client.get("/").text
-    assert "ai-redteam.js?v=25" in shell
 
 
 def test_record_garak_status(store):

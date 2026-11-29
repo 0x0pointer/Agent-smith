@@ -1081,8 +1081,7 @@ class TestDoComplete:
     def test_no_blockers_standard_depth_marks_complete(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch, depth="standard")
         with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._record_metrics"):
+             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
             result = _do_complete()
         # With no blockers the scan passes all quality gates and is HELD for
         # human sign-off via the dashboard (finding-adjudication flow), rather
@@ -1103,8 +1102,7 @@ class TestDoComplete:
         monkeypatch.setattr("mcp_server.session_tools.complete._schedule_digest_writeback_best_effort",
                             lambda: seen.append("scheduled"))
         with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._record_metrics"):
+             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
             _do_complete()
         assert seen == ["scheduled"]
 

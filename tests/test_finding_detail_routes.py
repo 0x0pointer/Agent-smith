@@ -76,22 +76,34 @@ def test_api_finding_falls_back_to_archived(tmp_path, monkeypatch):
     assert body["archived"] is True
 
 
-def test_api_finding_attaches_related_chain_and_renders_svg(tmp_path, monkeypatch):
+def test_api_finding_attaches_related_chain_as_linear_steps(tmp_path, monkeypatch):
+    # The detail endpoint resolves each chain step's finding ids -> {title, severity}
+    # (pretty_steps) so the page draws a compact LINEAR kill-chain instead of a Mermaid
+    # flowchart. No SVG/mermaid is rendered server-side (#findings-slow / chain redesign).
     _write_findings(tmp_path, monkeypatch, {
-        "findings": [{"id": "f1", "title": "Prompt injection"}],
+        "findings": [
+            {"id": "f1", "title": "Prompt injection", "severity": "high"},
+            {"id": "f2", "title": "PII exfiltration", "severity": "critical"},
+        ],
         "chains": [{
             "name": "PI to PII exfil",
             "combined_severity": "critical",
             "mermaid": "graph TD\n  A-->B",
-            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}],
+            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2",
+                       "mitre_technique": "T1190"}],
         }],
     })
-    with patch("core.api_server._render_mermaid_svgs", return_value={"0": "<svg>chain</svg>"}):
+    with patch("core.api_server._render_mermaid_svgs") as mock_render:
         resp = client.get("/api/findings/f1")
     assert resp.status_code == 200
     chains = resp.json()["chains"]
     assert len(chains) == 1
-    assert chains[0]["svg"] == "<svg>chain</svg>"
+    assert "mermaid" not in chains[0] and "svg" not in chains[0]   # flowchart dropped
+    step = chains[0]["pretty_steps"][0]
+    assert step["from"]["title"] == "Prompt injection" and step["from"]["severity"] == "high"
+    assert step["to"]["title"] == "PII exfiltration" and step["to"]["severity"] == "critical"
+    assert step["mitre"] == "T1190"
+    mock_render.assert_not_called()
 
 
 def test_api_finding_skips_unrelated_chain(tmp_path, monkeypatch):
@@ -110,9 +122,11 @@ def test_api_finding_skips_unrelated_chain(tmp_path, monkeypatch):
     mock_render.assert_not_called()
 
 
-def test_api_finding_keeps_prerendered_chain_svg(tmp_path, monkeypatch):
+def test_api_finding_drops_chain_flowchart_fields(tmp_path, monkeypatch):
+    # The linear-chain redesign drops the Mermaid/SVG flowchart entirely — even a
+    # pre-rendered svg is not passed through; the page draws from pretty_steps.
     _write_findings(tmp_path, monkeypatch, {
-        "findings": [{"id": "f1"}],
+        "findings": [{"id": "f1", "title": "Entry", "severity": "high"}],
         "chains": [{
             "name": "cached",
             "mermaid": "graph TD\n  A-->B",
@@ -123,5 +137,7 @@ def test_api_finding_keeps_prerendered_chain_svg(tmp_path, monkeypatch):
     with patch("core.api_server._render_mermaid_svgs") as mock_render:
         resp = client.get("/api/findings/f1")
     assert resp.status_code == 200
-    assert resp.json()["chains"][0]["svg"] == "<svg>cached</svg>"
+    chain = resp.json()["chains"][0]
+    assert "svg" not in chain and "mermaid" not in chain
+    assert chain["pretty_steps"][0]["to"]["title"] == "Entry"
     mock_render.assert_not_called()

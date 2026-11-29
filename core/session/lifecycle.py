@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 import core.session as _sess
 from core import cost as cost_tracker
+from core import run_context
 
 
 def _parse_lhost(raw: str) -> tuple[str, int]:
@@ -127,26 +128,16 @@ def start(
     # operator deliberately sets force_limits=True; record what was dropped so the
     # start message can warn. Explicit caps are still honoured on recon/standard, and
     # on any depth when force_limits is set (an operator intentionally bounding a run).
-    from core.session import is_thorough_like
-    _ignored_limits: dict[str, object] = {}
-    if is_thorough_like(depth) and not force_limits:
-        for _name, _val in (
-            ("max_cost_usd", max_cost_usd),
-            ("max_time_minutes", max_time_minutes),
-            ("max_tool_calls", max_tool_calls),
-        ):
-            if _val is not None:
-                _ignored_limits[_name] = _val
-        max_cost_usd = max_time_minutes = max_tool_calls = None
-
-    limits = {
-        "max_cost_usd":     max_cost_usd     if max_cost_usd     is not None else preset["max_cost_usd"],
-        "max_time_minutes": max_time_minutes  if max_time_minutes is not None else preset["max_time_minutes"],
-        "max_tool_calls":   max_tool_calls    if max_tool_calls   is not None else preset["max_tool_calls"],
-    }
+    # thorough/danger depths AND benchmark scan_mode run uncapped unless force_limits
+    # (benchmark now gets the same no-ceiling treatment as the thorough-like depths).
+    from core.session import compute_limits
+    limits, _ignored_limits = compute_limits(
+        depth, scan_mode, max_cost_usd, max_time_minutes, max_tool_calls, force_limits,
+    )
 
     _sess._current = {
         "id":           str(uuid.uuid4()),
+        "run_id":       run_context.run_id(),
         "target":       target,
         "depth":        depth,
         "depth_label":  preset["label"],
@@ -212,6 +203,12 @@ def start(
         "context_chars_sent": _sess._fixed_context_overhead_chars(),
         "complete_attempts":  0,        # incremented each time session(complete) is called
     }
+    # Single-init-path: when the control plane seeded this run's document before the
+    # worker called start(), ADOPT it (keep its id + any pre-start accumulation) rather
+    # than orphaning it under a brand-new document. No-op in single-run mode / no seed.
+    _seed = _adoptable_control_plane_seed(target)
+    if _seed:
+        _adopt_seed_into_current(_seed)
     # Operator-provided reverse-shell listener (SMITH_LHOST="host[:port]") — a routable attacker
     # endpoint the target can call back to. Stored as a known asset so /reverse-shell uses a REAL
     # LHOST instead of a placeholder; when unset, the skill falls back to the OOB collaborator as
@@ -252,12 +249,10 @@ def stop_pentest_containers() -> None:
     try:
         import subprocess
         from tools.docker_cli import docker_executable
-        from tools.kali_runner import KALI_CONTAINER
-        from tools.metasploit_runner import MSF_CONTAINER
-        from tools.mobsf_runner import MOBSF_CONTAINER
+        from tools import kali_runner, metasploit_runner, mobsf_runner
         subprocess.run(
             [docker_executable(), "stop", "-t", "3",
-             KALI_CONTAINER, MSF_CONTAINER, MOBSF_CONTAINER],
+             kali_runner.container_name(), metasploit_runner.container_name(), mobsf_runner.container_name()],
             capture_output=True, timeout=40, check=False,
         )
     except Exception:
@@ -428,6 +423,110 @@ def get() -> dict | None:
     return _sess._current
 
 
+def _load_session_file() -> dict | None:
+    try:
+        return json.loads(_sess._SESSION_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _load_db_session() -> dict | None:
+    try:
+        from core import db as _db
+
+        return _db.load_snapshot("session")
+    except Exception:
+        return None
+
+
+def _adoptable_control_plane_seed(target: str) -> dict | None:
+    """The control-plane SEED document for THIS run, when start() should adopt it.
+
+    PR #305's control plane writes a COMPLETE session document up front (so any tool
+    a weak model runs before session(start) works), then the worker calls
+    session(start). Without adoption those are TWO init paths: start() builds a fresh
+    document with a NEW id over the seed, orphaning it (and any pre-start assets the
+    worker already gathered). Adoption makes them ONE path — start() keeps the seed's
+    id and accumulated state and just refreshes the config fields it owns.
+
+    Returns the seed ONLY in multi-run mode, when a control-plane seed exists for the
+    CURRENT run_id and its target matches — never another run's state. None otherwise
+    (single-run, no seed, already-started, or a run/target mismatch). Fail-soft → None.
+    """
+    try:
+        if not run_context.multi_run_mode():
+            return None
+        rid = run_context.run_id()
+        cand = _sess._current if isinstance(_sess._current, dict) else None
+        if not (cand and cand.get("control_plane_seed")):
+            cand = _load_db_session() or _load_session_file()
+        if not isinstance(cand, dict) or not cand.get("control_plane_seed"):
+            return None
+        if str(cand.get("run_id") or "") != rid:
+            return None
+        if _norm_target(cand.get("target")) != _norm_target(target):
+            return None
+        return cand
+    except Exception:
+        return None
+
+
+def _adopt_seed_into_current(seed: dict) -> None:
+    """Fold a control-plane seed's identity + pre-start accumulation into the freshly
+    built ``_sess._current`` so the two init paths converge on ONE document.
+
+    start() stays the authority on run CONFIG (limits, depth, scope, model profile —
+    it recomputes these correctly); the seed contributes only its stable ``id``, any
+    state a tool accumulated before start() ran, and the control-plane run metadata
+    (workdir/client/model) that a single-run session document does not carry.
+    """
+    cur = _sess._current
+    if not isinstance(cur, dict) or not isinstance(seed, dict):
+        return
+    if seed.get("id"):
+        cur["id"] = seed["id"]
+    # Pre-start accumulation (a weak model may run a tool before calling start()).
+    for key in ("tools_called", "tool_invocations"):
+        if seed.get(key):
+            cur[key] = seed[key]
+    seed_assets = seed.get("known_assets")
+    if isinstance(seed_assets, dict) and any(seed_assets.get(k) for k in seed_assets):
+        cur["known_assets"] = seed_assets
+    if seed.get("skill_history"):
+        cur["skill_history"] = list(seed["skill_history"]) + list(cur.get("skill_history") or [])
+    # Carry the control-plane run metadata forward (absent from a single-run doc).
+    for key in ("workdir", "client", "model"):
+        if seed.get(key):
+            cur[key] = seed[key]
+    cur.pop("control_plane_seed", None)   # the seed has been adopted; it is a live doc now
+
+
+def _force_load_from_disk() -> dict | None:
+    if _sess._SESSION_FILE.exists():
+        loaded = _load_session_file()
+        if loaded is not None:
+            _sess._current = loaded
+        return _sess._current
+    if _sess._last_local_write_mtime > 0:
+        _sess._current = None
+        return None
+    if _sess._current is None:
+        _sess._current = _load_db_session()
+    return _sess._current
+
+
+def _load_when_empty() -> dict | None:
+    if _sess._current is not None:
+        return _sess._current
+    if _sess._SESSION_FILE.exists():
+        loaded = _load_session_file()
+        if loaded is not None:
+            _sess._current = loaded
+            return _sess._current
+    _sess._current = _load_db_session()
+    return _sess._current
+
+
 def load_from_disk(force: bool = False) -> dict | None:
     """Populate _current from session.json.
 
@@ -447,17 +546,5 @@ def load_from_disk(force: bool = False) -> dict | None:
         # monkeypatch _current without ever flushing don't get
         # clobbered: in those tests we never saw disk, so its absence
         # isn't a deletion to mirror.
-        if _sess._SESSION_FILE.exists():
-            try:
-                _sess._current = json.loads(_sess._SESSION_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                pass
-        elif _sess._last_local_write_mtime > 0:
-            _sess._current = None
-        return _sess._current
-    if _sess._current is None and _sess._SESSION_FILE.exists():
-        try:
-            _sess._current = json.loads(_sess._SESSION_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return _sess._current
+        return _force_load_from_disk()
+    return _load_when_empty()

@@ -72,7 +72,7 @@
     // post-processing below still works.
     const html = (typeof marked !== 'undefined')
       ? sanitizeHtml(marked.parse(content))
-      : `<pre style="white-space:pre-wrap;word-break:break-all;font-size:.82rem;color:#c9d1d9">${esc(content)}</pre>`;
+      : `<pre style="white-space:pre-wrap;word-break:break-all;font-size:var(--fs-sm);color:var(--text)">${esc(content)}</pre>`;
     wrap.innerHTML = `<div id="tm-content">${html}</div>`;
 
     // Replace mermaid code blocks with server-rendered SVGs when available,
@@ -104,11 +104,11 @@
           const { svg } = await mermaid.render(renderId, _remapMermaidColors(block.textContent));
           mermaidEl.innerHTML = svg;
         } catch (err) {
-          mermaidEl.innerHTML = `<div style="color:#ff4d4f;font-size:.8rem;margin-bottom:.5rem">
+          mermaidEl.innerHTML = `<div style="color:var(--danger);font-size:var(--fs-sm);margin-bottom:.5rem">
             ⚠ Mermaid render error: ${esc(String(err?.message||err))}</div>
-            <pre style="background:#010409;color:#7ee787;padding:.6rem;border-radius:4px;
-                        font-size:.75rem;white-space:pre-wrap;word-break:break-all;
-                        border:1px solid #21262d;max-height:400px;overflow-y:auto">${esc(block.textContent)}</pre>`;
+            <pre style="background:#010409;color:#7ee787;padding:.6rem;border-radius:var(--r-sm);
+                        font-size:var(--fs-xs);white-space:pre-wrap;word-break:break-all;
+                        border:1px solid var(--border-subtle);max-height:400px;overflow-y:auto">${esc(block.textContent)}</pre>`;
         }
         zoomInner.appendChild(mermaidEl);
       }
@@ -123,6 +123,45 @@
       pre.replaceWith(div);
       idx++;
     }
+  }
+
+  // ── Diagram pan/zoom ─────────────────────────────────────────────────────
+  // The Threat Model page's only use of these — moved here when the Topology tab
+  // (their former home) was removed. Pan/zoom for the mermaid diagrams above.
+  function initDiagramPanZoom(wrap) {
+    let scale = 1, tx = 0, ty = 0, dragging = false, sx = 0, sy = 0;
+    const inner = wrap.querySelector('.diagram-zoom-inner');
+    const apply = () => { inner.style.transform = `translate(${tx}px,${ty}px) scale(${scale})`; };
+
+    wrap.addEventListener('wheel', e => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 0.87;
+      scale = Math.max(0.1, Math.min(10, scale * factor));
+      apply();
+    }, { passive: false });
+
+    wrap.addEventListener('mousedown', e => {
+      if (e.target.closest('.diagram-zoom-controls')) return;
+      dragging = true; sx = e.clientX - tx; sy = e.clientY - ty;
+    });
+    wrap.addEventListener('mousemove', e => {
+      if (!dragging) return;
+      tx = e.clientX - sx; ty = e.clientY - sy; apply();
+    });
+    wrap.addEventListener('mouseup', () => { dragging = false; });
+    wrap.addEventListener('mouseleave', () => { dragging = false; });
+
+    wrap._pz = { reset() { scale = 1; tx = 0; ty = 0; apply(); }, zoom(f) { scale = Math.max(0.1, Math.min(10, scale * f)); apply(); } };
+  }
+
+  function diagramZoom(btn, factor) {
+    const wrap = btn.closest('.diagram-zoom-wrap');
+    if (wrap?._pz) wrap._pz.zoom(factor);
+  }
+
+  function diagramReset(btn) {
+    const wrap = btn.closest('.diagram-zoom-wrap');
+    if (wrap?._pz) wrap._pz.reset();
   }
 
   // ── Logs tab ──────────────────────────────────────────────────────────────

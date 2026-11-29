@@ -63,6 +63,9 @@ itself, so every name stays patchable and no import cycle forms.
 """
 from __future__ import annotations
 
+import uuid
+from datetime import datetime, timezone
+
 from core import paths as _paths
 
 # ── Depth presets ─────────────────────────────────────────────────────────────
@@ -112,6 +115,140 @@ THOROUGH_LIKE: frozenset[str] = frozenset({"thorough", "danger"})
 def is_thorough_like(depth: str | None) -> bool:
     """True when `depth` should behave like ``thorough`` (incl. ``danger``)."""
     return (depth or "") in THOROUGH_LIKE
+
+
+#: The limits of an uncapped run: no cost ceiling, no time ceiling, and
+#: ``max_tool_calls == 0`` — the "no call cap" sentinel the limit checks read as
+#: unlimited. It is 0, never None: the comparisons are ``max_tool_calls > 0`` and
+#: ``None > 0`` would TypeError.
+UNLIMITED_LIMITS: dict[str, object] = {
+    "max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0,
+}
+
+
+def is_uncapped(depth: str | None, scan_mode: str = "pentest",
+                force_limits: bool = False) -> bool:
+    """True when a run has NO cost/time/call limit by contract.
+
+    thorough and danger depths AND ``benchmark`` scan_mode run until the operator
+    stops them — unless the operator deliberately bounds the run with
+    ``force_limits``. Keyed in one place so every caller agrees.
+    """
+    if force_limits:
+        return False
+    return is_thorough_like(depth) or str(scan_mode or "").lower() == "benchmark"
+
+
+def compute_limits(depth: str | None, scan_mode: str = "pentest",
+                   max_cost_usd: float | None = None,
+                   max_time_minutes: int | None = None,
+                   max_tool_calls: int | None = None,
+                   force_limits: bool = False) -> tuple[dict, dict]:
+    """The limits dict for a run, plus any caller-supplied caps that were dropped.
+
+    For an uncapped run (thorough/danger depth or benchmark mode, not force_limits)
+    the limits are forced to :data:`UNLIMITED_LIMITS` and any caller ``max_*`` is
+    dropped (recorded in the returned ``ignored`` so the start message can say the
+    run is uncapped) — a weak model composing start() tends to populate those caps
+    with plausible-but-wrong numbers that silently throttle a run meant to run to
+    completion. Otherwise explicit caps are honoured, falling back to the depth preset.
+    """
+    preset = PRESETS.get(depth or "", PRESETS["standard"])
+    ignored: dict[str, object] = {}
+    if is_uncapped(depth, scan_mode, force_limits):
+        for name, val in (("max_cost_usd", max_cost_usd),
+                          ("max_time_minutes", max_time_minutes),
+                          ("max_tool_calls", max_tool_calls)):
+            if val is not None:
+                ignored[name] = val
+        return dict(UNLIMITED_LIMITS), ignored
+    # Resolve each cap: None -> the depth preset; 0 -> explicit "Unlimited"
+    # (uncapped for THIS field, on ANY depth — the dashboard's Unlimited option
+    # sends 0); any positive value -> that explicit cap. Mapping 0 to the field's
+    # uncapped value also avoids a nonsensical "limit 0" that would lock a run at
+    # once (check_limits treats None cost/time and 0 tool_calls as uncapped).
+    def _cap(value: float | int | None, preset_val: object, uncapped_val: object) -> object:
+        if value is None:
+            return preset_val
+        if value == 0:
+            return uncapped_val
+        return value
+    limits = {
+        "max_cost_usd":     _cap(max_cost_usd,     preset["max_cost_usd"],     None),
+        "max_time_minutes": _cap(max_time_minutes, preset["max_time_minutes"], None),
+        "max_tool_calls":   _cap(max_tool_calls,   preset["max_tool_calls"],   0),
+    }
+    return limits, ignored
+
+
+def seed_session_doc(run_id: str, target: str, depth: str = "standard",
+                     scope: list[str] | None = None, out_of_scope: list[str] | None = None,
+                     *, limits: dict | None = None, scan_mode: str = "pentest",
+                     client: str = "", model: str = "", workdir: str = "",
+                     status: str = "starting", started: str | None = None) -> dict:
+    """A COMPLETE session document for a control-plane run, seeded BEFORE the worker
+    calls ``session(action="start")``.
+
+    The control plane creates a run's session row up front and the worker is then
+    meant to call session(start) (which fully initialises the session). But a weak
+    model may run a tool first, and several tools hard-read session fields
+    (``limits``, ``skill_history``, …) — a partial doc KeyErrors. This seeds every
+    field session(start) would, with safe empty defaults, so any tool works before
+    start(); the worker's later start() replaces the whole document. Keep the field
+    set in sync with ``lifecycle.start``'s ``_sess._current``.
+    """
+    preset = PRESETS.get(depth or "", PRESETS["standard"])
+    now = started or datetime.now(timezone.utc).isoformat()
+    if limits is None:
+        limits, _ = compute_limits(depth, scan_mode)
+    return {
+        "id":            str(uuid.uuid4()),
+        "run_id":        run_id,
+        "target":        target,
+        "depth":         depth,
+        "depth_label":   preset["label"],
+        "description":   preset["description"],
+        "scope":         scope or [target],
+        "out_of_scope":  out_of_scope or [],
+        "started":       now,
+        "finished":      None,
+        "status":        status,
+        "stop_reason":   None,
+        "limits":        limits,
+        "ignored_limits": None,
+        "skill":         None,
+        "skill_history": [],
+        "tools_called":  [],
+        "current_step":  None,
+        "scan_phase":    "exploit",
+        "gates":         [],
+        "surface_coverage": {},
+        "deferred_gates": [],
+        "setup_gates":   [],
+        "spider_failures": {},
+        "model_profile": None,
+        "model_profile_reason": "",
+        "scan_mode":     scan_mode,
+        "source_instance": None,
+        "tool_invocations": [],
+        "known_assets": {
+            "domains": [], "ips": [], "ports": [], "technologies": [], "endpoints": [],
+            "credentials": [], "auth_tokens": [], "auth_endpoints": [],
+            "oob_interactions": [], "devices": [],
+        },
+        "context_chars_sent": 0,
+        "complete_attempts":  0,
+        # Control-plane run metadata (absent from a single-run session.json).
+        "workdir": workdir,
+        "client":  client,
+        "model":   model,
+        # Marks this as a control-plane SEED written before the worker called
+        # session(action="start"). lifecycle.start ADOPTS a seed (keeps its id +
+        # accumulated known_assets/skill_history/tools_called) instead of building a
+        # fresh document over it, so the control plane and the worker converge on ONE
+        # session document — the single-init-path guarantee. Cleared by start().
+        "control_plane_seed": True,
+    }
 
 
 def deep_pivot_enabled(session: dict | None) -> bool:

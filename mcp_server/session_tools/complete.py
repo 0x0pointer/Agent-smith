@@ -328,21 +328,3 @@ def _schedule_digest_writeback_best_effort() -> None:
         pass
 
 
-def _record_metrics(findings_data: dict, completion_blockers: list[str], force_completed: bool) -> None:
-    try:
-        import core.metrics as metrics_mod
-        from core.quick_log import quick_log
-        from core.steering import steering_queue
-        from core.coverage import get_matrix
-        metrics_mod.record(
-            session=scan_session.get() or {},
-            cost_summary=cost_tracker.get_summary(),
-            findings_data=findings_data,
-            coverage=get_matrix(),
-            force_completed=force_completed,
-            completion_blockers=completion_blockers,
-            quick_log_entries=quick_log.read_all(),
-            steering_history=steering_queue.get_history(),
-        )
-    except Exception:
-        pass

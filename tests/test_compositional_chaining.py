@@ -8,7 +8,6 @@ import pytest
 from core.graph import primitives as P
 from core.graph import model as m, chains, build
 from core.qa_agent import checks_depth as cd
-from core import metrics
 
 
 # ── Primitive taxonomy ───────────────────────────────────────────────────────
@@ -213,24 +212,6 @@ class TestCompositionObligation:
     def test_no_bridge_no_alert(self, monkeypatch):
         self._patch_bridge(monkeypatch, [])
         assert cd._check_composition_obligation({"findings": [], "chains": []}) is None
-
-
-# ── VERIFY metric ────────────────────────────────────────────────────────────
-
-class TestCompositionMetric:
-    def test_empty_is_safe(self):
-        assert metrics._compute_composition({}) == {
-            "proven_chains_total": 0, "multi_finding_chains": 0, "blocked_then_bridged_rate_pct": None}
-
-    def test_blocked_then_bridged_rate(self):
-        fd = {"findings": [{"id": "A", "requires": ["file_read"]}, {"id": "B"}],
-              "chains": [{"steps": [{"from_finding_id": "B", "to_finding_id": "A"}]}]}
-        r = metrics._compute_composition(fd)
-        assert r["multi_finding_chains"] == 1 and r["blocked_then_bridged_rate_pct"] == 100.0
-
-    def test_blocked_but_not_bridged_is_zero(self):
-        fd = {"findings": [{"id": "A", "requires": ["file_read"]}], "chains": []}
-        assert metrics._compute_composition(fd)["blocked_then_bridged_rate_pct"] == 0.0
 
 
 # ── report boundary + SURFACE push ───────────────────────────────────────────

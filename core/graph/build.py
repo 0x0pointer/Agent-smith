@@ -261,13 +261,17 @@ def _add_escalation_edges(g, fid, f) -> None:
             g.add_edge(fid, fid, m.ESCALATES_TO, lead=lead.get("lead", ""))
 
 
-def _add_finding_nodes(g, root_host, ep_by_path, fid_to_ep, fid_to_param) -> None:
+def _add_finding_nodes(g, root_host, ep_by_path, fid_to_ep, fid_to_param, findings=None) -> None:
     """Findings → FOUND_ON the exact PARAM they closed (deepest; else endpoint, else
     host), LEAKS the specific credential/token they exposed (else host), ESCALATES_TO,
     and PROVIDES/REQUIRES primitive edges. Anchoring down to the param/component is what
-    makes a finding read as belonging where it was found, not piled on the host."""
+    makes a finding read as belonging where it was found, not piled on the host.
+
+    ``findings`` (a list of finding dicts) scopes the build to explicit data — a
+    control-plane run's DB snapshot; None falls back to the global on-disk store."""
     from core import findings as findings_store
-    for f in findings_store._load().get("findings", []):
+    rows = findings if findings is not None else findings_store._load().get("findings", [])
+    for f in rows:
         fid = f"finding:{f.get('id','')}"
         g.add_node(fid, m.FINDING, f.get("title", ""),
                    severity=(f.get("severity") or "").lower(), target=f.get("target", ""),
@@ -410,17 +414,18 @@ def _link_finding_discovered_hosts(g, f, asset_hosts, existing, discovered) -> N
         g.add_edge(fid, hn, m.REACHES, via=via)   # one edge per discovering finding
 
 
-def _add_discovered_hosts(g, root_host, ka) -> None:
+def _add_discovered_hosts(g, root_host, ka, findings=None) -> None:
     """Link hosts discovered THROUGH a finding to that finding (generic pivot model —
     see the comment above). Only NEW hosts (not already real target nodes) are
     materialized, so separate in-scope machines remain separate circles; each
     discovering finding contributes its own REACHES edge so multiple paths to the same
-    pivot are all visible."""
+    pivot are all visible. ``findings`` scopes to explicit data (else the on-disk store)."""
     from core import findings as findings_store
     existing = _existing_host_labels(g, root_host)
     asset_hosts = _asset_host_values(ka)
     discovered: dict = {}   # bare host -> node id, so bare+port forms across findings reuse ONE node
-    for f in findings_store._load().get("findings", []):
+    rows = findings if findings is not None else findings_store._load().get("findings", [])
+    for f in rows:
         _link_finding_discovered_hosts(g, f, asset_hosts, existing, discovered)
 
 
@@ -457,9 +462,16 @@ def invalidate_graph_cache() -> None:
     _GRAPH_CACHE = None
 
 
-def build_graph() -> m.Graph:
+def build_graph(session=None, matrix=None, findings=None) -> m.Graph:
     """Assemble the world-model graph, memoized on the (mtime, size) of
-    session.json / findings.json / coverage_matrix.json (see _cache_key)."""
+    session.json / findings.json / coverage_matrix.json (see _cache_key).
+
+    Pass explicit ``session`` / ``matrix`` / ``findings`` to build from SCOPED data
+    (a control-plane run's DB snapshots) instead of the global on-disk stores —
+    the dashboard serves per-run World Models this way (#8). A scoped build skips
+    the repo-root file cache (that key is meaningless for injected data)."""
+    if session is not None or matrix is not None or findings is not None:
+        return _assemble(session=session, matrix=matrix, findings=findings)
     global _GRAPH_CACHE
     key = _cache_key()
     if _GRAPH_CACHE is not None and _GRAPH_CACHE[0] == key:
@@ -469,17 +481,19 @@ def build_graph() -> m.Graph:
     return g
 
 
-def _assemble() -> m.Graph:
-    """Project the world-model graph from everything learned so far."""
+def _assemble(session=None, matrix=None, findings=None) -> m.Graph:
+    """Project the world-model graph from everything learned so far (or from the
+    explicit session/matrix/findings passed for a scoped build)."""
     from core import session as scan_session
-    try:
-        from core import coverage as cov
-        matrix = cov.get_matrix()
-    except Exception:
-        matrix = {"endpoints": [], "matrix": []}
+    if matrix is None:
+        try:
+            from core import coverage as cov
+            matrix = cov.get_matrix()
+        except Exception:
+            matrix = {"endpoints": [], "matrix": []}
 
     g = m.Graph()
-    sess = scan_session.get() or {}
+    sess = session if session is not None else (scan_session.get() or {})
     ka = sess.get("known_assets") or {}
     target = sess.get("target", "") or ""
     root_host = _host_of(target) if target else ""
@@ -491,8 +505,8 @@ def _assemble() -> m.Graph:
     fid_to_ep, fid_to_param = _add_cell_edges(g, matrix, ep_by_id)
     _add_credential_nodes(g, ka, root_host)
     _add_auth_flow(g, ep_by_id, root_host)
-    _add_finding_nodes(g, root_host, ep_by_path, fid_to_ep, fid_to_param)
-    _add_discovered_hosts(g, root_host, ka)
+    _add_finding_nodes(g, root_host, ep_by_path, fid_to_ep, fid_to_param, findings=findings)
+    _add_discovered_hosts(g, root_host, ka, findings=findings)
 
     # Fix 5 (opt-in, SMITH_GRAPH_CROSSRUN=1): merge a prior run's recon asset map
     # for this target as carried CONTEXT (tagged prior_run + candidate). Default

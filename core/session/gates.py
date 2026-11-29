@@ -225,12 +225,12 @@ def set_skill(
     silently skipped so re-invoking the same skill mid-session is idempotent.
     """
     _sess._reconcile_if_external_write()
-    if _sess._current is None or _sess._current["status"] != "running":
+    if _sess._current is None or _sess._current.get("status") != "running":
         return None
     _sess._current["skill"] = skill_name
-    existing_skills = [e["skill"] for e in _sess._current["skill_history"]]
+    existing_skills = [e["skill"] for e in (_sess._current.get("skill_history") or [])]
     if skill_name not in existing_skills:
-        _sess._current["skill_history"].append({
+        _sess._current.setdefault("skill_history", []).append({
             "skill":        skill_name,
             "reason":       reason,
             "chained_from": chained_from or None,

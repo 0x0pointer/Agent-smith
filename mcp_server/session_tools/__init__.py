@@ -105,7 +105,6 @@ from .complete import (
     _thorough_gate,
     _autoclose_crosscutting_best_effort,
     _do_complete,
-    _record_metrics,
 )
 from .hir import _do_qa_reply, _do_resume, _do_intervene
 from .oob_actions import _oob_config, _oob_module, _do_oob_start, _do_oob_mint, _do_oob_poll

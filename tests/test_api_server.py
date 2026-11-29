@@ -261,7 +261,10 @@ def test_render_mermaid_svgs_handles_mmdc_failure(monkeypatch):
 
 # ── GET /api/findings with diagrams ──────────────────────────────────────────
 
-def test_api_findings_renders_diagram_svgs(tmp_path, monkeypatch):
+def test_api_findings_does_not_render_diagram_svgs(tmp_path, monkeypatch):
+    # The findings LIST must NOT render diagram/chain SVGs server-side — a run can
+    # have hundreds, and headless-Chrome rendering made the tab take minutes to load
+    # (#findings-slow). Diagrams are sanitized and returned for the client to render.
     import core.api_server as srv
     f = tmp_path / "findings.json"
     f.write_text(json.dumps({
@@ -269,10 +272,11 @@ def test_api_findings_renders_diagram_svgs(tmp_path, monkeypatch):
         "diagrams": [{"id": "d1", "title": "Topology", "mermaid": "graph TD\n  A-->B"}]
     }))
     monkeypatch.setattr(srv, "_FINDINGS_FILE", f)
-    with patch("core.api_server._render_mermaid_svgs", return_value={"0": "<svg>ok</svg>"}):
+    with patch("core.api_server._render_mermaid_svgs") as mock_render:
         response = client.get("/api/findings")
     assert response.status_code == 200
-    assert response.json()["diagrams"][0]["svg"] == "<svg>ok</svg>"
+    assert "svg" not in response.json()["diagrams"][0]
+    mock_render.assert_not_called()
 
 def test_api_findings_skips_diagram_with_existing_svg(tmp_path, monkeypatch):
     import core.api_server as srv

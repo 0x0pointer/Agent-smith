@@ -22,10 +22,14 @@ def check_limits(cost_summary: dict) -> str | None:
     Returns a stop-message if any limit is exceeded (return this directly
     to Claude as the tool result); returns None if the scan can continue.
     """
-    if _sess._current is None or _sess._current["status"] != "running":
+    if _sess._current is None or _sess._current.get("status") != "running":
         return None
 
-    lim = _sess._current["limits"]
+    lim = _sess._current.get("limits")
+    if not lim:
+        # A control-plane run whose session has not been fully started yet carries no
+        # limits block — there is nothing to enforce, so never crash the tool here.
+        return None
 
     # ── Cost ──────────────────────────────────────────────────────────────────
     spent = cost_summary.get("est_cost_usd", 0)
@@ -134,7 +138,9 @@ def remaining(cost_summary: dict) -> dict:
     """Return how much budget/time/calls are left (for dashboard display)."""
     if _sess._current is None:
         return {}
-    lim     = _sess._current["limits"]
+    lim     = _sess._current.get("limits")
+    if not lim or not _sess._current.get("started"):
+        return {}
     elapsed = (
         datetime.now(timezone.utc) - datetime.fromisoformat(_sess._current["started"])
     ).total_seconds() / 60

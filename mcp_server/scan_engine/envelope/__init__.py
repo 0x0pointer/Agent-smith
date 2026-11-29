@@ -227,6 +227,16 @@ def wrap(tool: str, raw_output: str, context: dict | None = None,
 
     ctx = context or {}
 
+    # Control-plane progress heartbeat (multi-run only): a tool just completed, so
+    # clear the in-flight flag and advance the sequence. This is the forward-progress
+    # signal the supervisor keys off to distinguish a working run from a wedged one.
+    # Fail-soft; no-op in single-run mode.
+    try:
+        from core import run_heartbeat
+        run_heartbeat.beat("tool_end", tool)
+    except Exception:
+        pass
+
     # 1. Store raw output as artifact + remember it as the session's most-recent
     #    proof, so a finding filed right after auto-links it (adjudication can
     #    then reuse it instead of forcing a re-run). artifact_raw (when set) is

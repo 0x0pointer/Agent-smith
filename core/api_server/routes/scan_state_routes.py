@@ -1,6 +1,7 @@
 """Scan-state mutation routes: clear, tunnels, intervention, steering, phase advance."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 import core.api_server as _api
 
-from ._common import router
+from ._common import router, _wake_smith_if_idle
 
 _log = logging.getLogger(__name__)
 
@@ -213,10 +214,17 @@ async def api_steer(request: Request) -> JSONResponse:
         message = str(body.get("message", "")).strip()
         if not message:
             return JSONResponse({"ok": False, "error": "message required"}, status_code=400)
+        run_id = getattr(request.state, "run_id", None) or None
         # Operator phase-advance via typed steer ("advance to phase B", "next phase") — handle it
         # deterministically server-side (don't route it through the model) so the phase moves NOW.
         is_phase, target = _parse_phase_steer(message)
         if is_phase:
+            if run_id:                     # control-plane run: advance ITS phase
+                resp = _advance_run_phase(run_id, target)
+                import json as _json
+                body = _json.loads(bytes(resp.body))
+                return JSONResponse({"phase_advanced": bool(body.get("ok")), **body},
+                                    status_code=resp.status_code)
             from core import session as scan_session
             scan_session.load_from_disk(force=True)
             res = scan_session.advance_phase(target)
@@ -231,21 +239,49 @@ async def api_steer(request: Request) -> JSONResponse:
             skill=None,
             trigger="HUMAN_STEER",
             force=True,  # human instructions always go through — never deduped
+            run_id=run_id,
         )
-        return JSONResponse({"ok": True})
+        # A queued instruction only reaches Smith on its next tool call. If Smith
+        # is not running (the scan is idle), the instruction is what resumes it.
+        resumed = False
+        if run_id:
+            try:
+                from control_plane import orchestrator
+                # Off the event loop: resuming an IDLE run spawns a worker and waits a
+                # few seconds to confirm it stays up. Done inline that blocks the whole
+                # dashboard, so "Instruct Smith" appears to hang on send (#steer-hang).
+                res = await asyncio.to_thread(orchestrator.resume_run, run_id)
+                resumed = bool(res.get("resumed"))
+            except Exception:
+                _log.exception("api_steer: could not resume run %s", run_id)
+        else:
+            resumed = await _wake_smith_if_idle()
+        return JSONResponse({"ok": True, "resumed": resumed})
     except Exception:
         _log.exception("api_steer failed")
         return JSONResponse({"ok": False, "error": _api._ERR_REQUEST_FAILED}, status_code=500)
 
 
+def _phase_session(request: Request) -> dict:
+    """The session to read the phase from: the SELECTED control-plane run's DB
+    snapshot when one is open, else the global on-disk session. Without this the
+    phase control read the single-run session for a control-plane run, so
+    ``running``/``next`` were wrong and the Advance button never appeared (#phase)."""
+    run_id = getattr(getattr(request, "state", None), "run_id", None)
+    if run_id:
+        from core import db as _db
+        return _db.load_snapshot("session", run_id=run_id) or {}
+    from core import session as scan_session
+    scan_session.load_from_disk(force=True)
+    return scan_session.get() or {}
+
+
 @router.get("/api/phase")
-async def api_phase() -> JSONResponse:
+async def api_phase(request: Request) -> JSONResponse:
     """Current scan phase + advisory hint, for the dashboard's phase control."""
     try:
-        from core import session as scan_session
         from core.session import phases as _phases
-        scan_session.load_from_disk(force=True)
-        cur = scan_session.get() or {}
+        cur = _phase_session(request)
         phase = _phases.current_phase(cur)
         return JSONResponse({
             "phase": phase,
@@ -261,6 +297,50 @@ async def api_phase() -> JSONResponse:
                              "phases": ["exploit", "coverage", "synthesis"], "running": False})
 
 
+_PHASE_ALIAS = {"a": "exploit", "b": "coverage", "c": "synthesis",
+                "exploit": "exploit", "coverage": "coverage", "synthesis": "synthesis"}
+
+
+def _advance_run_phase(run_id: str, target) -> JSONResponse:
+    """Advance a control-plane RUN's phase forward. The worker owns its session, so
+    we write the phase into its workdir session.json (the worker reconciles it on its
+    next tool call, exactly like single-run), mirror it into the DB snapshot for the
+    dashboard, and queue a steering directive so the agent actually transitions."""
+    import json
+    import os
+    from core import db as _db
+    from core.session import phases as _phases
+    from core.steering import steering_queue, RESUME_REQUIRED
+    snap = _db.load_snapshot("session", run_id=run_id) or {}
+    cur = _phases.current_phase(snap)
+    tgt = _PHASE_ALIAS.get(str(target or "").strip().lower()) if target else _phases.forced_next(cur)
+    if not tgt or tgt not in _phases.PHASES:
+        return JSONResponse({"ok": False, "error": "unknown phase"}, status_code=400)
+    if _phases.PHASES.index(tgt) <= _phases.PHASES.index(cur):
+        return JSONResponse({"ok": False, "error": "phase only moves forward"}, status_code=400)
+    label = _phases.phase_label(tgt)
+    repo = _db.get_repository()
+    row = repo.get_run(run_id) if repo else None
+    wd = (row or {}).get("workdir") or os.path.join("runs", run_id)
+    try:                                   # the worker's own source of truth -> it reconciles
+        sp = os.path.join(wd, "session.json")
+        doc = json.load(open(sp)) if os.path.exists(sp) else {}
+        doc["scan_phase"] = tgt
+        with open(sp, "w") as fh:
+            json.dump(doc, fh)
+    except Exception:
+        _log.exception("phase advance: could not write run session.json for %s", run_id)
+    snap["scan_phase"] = tgt               # immediate dashboard reflection
+    if repo is not None:
+        repo.save_snapshot(run_id, "session", snap)
+    steering_queue.add_directive(          # reliable cross-process transition signal
+        code=RESUME_REQUIRED,
+        message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "
+                f"phase and begin {label} now.",
+        priority="high", skill=None, trigger="PHASE_ADVANCE", force=True, run_id=run_id)
+    return JSONResponse({"ok": True, "phase": tgt, "label": label})
+
+
 @router.post("/api/phase/advance")
 async def api_phase_advance(request: Request) -> JSONResponse:
     """Operator advances the scan phase FORWARD (dashboard button). Phases never auto-advance —
@@ -273,6 +353,9 @@ async def api_phase_advance(request: Request) -> JSONResponse:
         except Exception:
             body = {}
         target = body.get("target") if isinstance(body, dict) else None
+        run_id = getattr(getattr(request, "state", None), "run_id", None)
+        if run_id:
+            return _advance_run_phase(run_id, target)
         from core import session as scan_session
         # Force-reload before mutating — the MCP process owns session.json; the dashboard's cached
         # _current would otherwise be stale (same pattern as api_intervention_respond). The MCP
