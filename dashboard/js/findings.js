@@ -233,7 +233,7 @@
             <span class="fx-head-count">${items.length}</span>
             <span class="fx-head-mix">${esc(mix)}</span>
           </div>
-          <div class="fx-grid">${items.map(tileHTML).join('')}</div>
+          ${_fxTable(items)}
         </section>`;
       }).join('');
       return;
@@ -250,7 +250,7 @@
           <span class="fx-head-name">${s}</span>
           <span class="fx-head-count">${items.length}</span>
         </div>
-        <div class="fx-grid">${items.map(tileHTML).join('')}</div>
+        ${_fxTable(items)}
       </section>`;
     }).join('');
     wrap.innerHTML = html;
@@ -281,6 +281,39 @@
       ${line ? `<div class="fx-tile-line">${esc(line)}</div>` : ''}
       <div class="fx-tile-foot">${foot}<span class="fx-grow"></span><span class="fx-time">${ts}</span></div>
     </a>`;
+  }
+
+  // ── Concept-E dense findings TABLE ─────────────────────────────────────────
+  // Replaces the tile grid: same grouping/sorting/filtering, rendered as a dense
+  // sortable-style table. The whole row opens the dossier; the title is the
+  // keyboard-focusable link, so the row stays accessible.
+  function _fxTable(items) {
+    return `<div class="fx-table-wrap"><table class="fx-table">
+      <thead><tr>
+        <th class="fxc-sev">Sev</th><th class="fxc-title">Title</th><th class="fxc-ep">Endpoint</th>
+        <th class="fxc-tool">Tool</th><th class="fxc-ver">Verification</th><th class="fxc-cwe">CWE</th><th class="fxc-time">Time</th>
+      </tr></thead>
+      <tbody>${items.map(tableRowHTML).join('')}</tbody>
+    </table></div>`;
+  }
+  function tableRowHTML(f) {
+    const isNew = freshIds.has(f.id);
+    const vs    = f.verification_status || 'unverified';
+    const ts    = new Date(f.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const ep    = findingEndpoint(f);
+    const newBadge = isNew ? '<span class="new-badge">NEW</span>' : '';
+    const fpBadge  = f.status === 'false_positive'
+      ? '<span class="badge" style="background:rgba(107,104,144,.2);color:var(--text-dim)">FP</span>' : '';
+    const triaged  = f.adjudication?.rationale ? '<span class="fx-triaged" title="Senior-reviewed">⚖</span>' : '';
+    return `<tr class="fx-row sev-${f.severity}" onclick="openFinding(event,'${esc(f.id)}')" title="Open finding detail">
+      <td class="fxc-sev"><span class="badge badge-${f.severity}"><span class="sev-dot"></span>${f.severity}</span></td>
+      <td class="fxc-title"><a class="fx-row-title" href="/finding/${encodeURIComponent(f.id)}">${esc(f.title)}</a>${newBadge}${fpBadge}${triaged}</td>
+      <td class="fxc-ep">${esc(ep)}</td>
+      <td class="fxc-tool">${f.tool_used ? `<span class="meta-chip chip-tool">${esc(f.tool_used)}</span>` : ''}</td>
+      <td class="fxc-ver"><span class="vbadge vbadge-${vs}" title="${esc(VS_HELP[vs] || vs.replace(/_/g, ' '))}">${VS_LABELS[vs] || vs}</span></td>
+      <td class="fxc-cwe"${f.cve ? ` title="${esc(f.cve)}"` : ''}>${f.cve ? esc(f.cve) : '—'}</td>
+      <td class="fxc-time">${ts}</td>
+    </tr>`;
   }
 
   const SEV_RANK = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };

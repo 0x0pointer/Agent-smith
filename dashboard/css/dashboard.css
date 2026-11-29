@@ -1744,6 +1744,32 @@
     .fx-tile.sev-low      { border-left-color: var(--sev-low);      background: color-mix(in srgb, var(--sev-low)      5%, var(--surface)); }
     .fx-tile.sev-info     { border-left-color: var(--sev-info);     background: color-mix(in srgb, var(--sev-info)     5%, var(--surface)); }
 
+    /* ── Concept-E dense findings table (replaces the tile grid) ── */
+    .fx-table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
+    .fx-table { width: 100%; border-collapse: collapse; font-size: var(--fs-xs); }
+    .fx-table thead th { position: sticky; top: 0; z-index: 1; text-align: left; font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: .04em; text-transform: uppercase; color: var(--text-dim); font-weight: 600; padding: 8px 12px; background: var(--surface-2, var(--bg-raised)); border-bottom: 1px solid var(--border); white-space: nowrap; }
+    .fx-table td { padding: 9px 12px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+    .fx-table tbody tr:last-child td { border-bottom: 0; }
+    .fx-row { cursor: pointer; }
+    .fx-row:hover td { background: var(--bg-raised); }
+    .fx-row.sev-critical td.fxc-sev { box-shadow: inset 3px 0 0 var(--sev-critical); }
+    .fx-row.sev-high     td.fxc-sev { box-shadow: inset 3px 0 0 var(--sev-high); }
+    .fx-row.sev-medium   td.fxc-sev { box-shadow: inset 3px 0 0 var(--sev-medium); }
+    .fx-row.sev-low      td.fxc-sev { box-shadow: inset 3px 0 0 var(--sev-low); }
+    .fx-row.sev-info     td.fxc-sev { box-shadow: inset 3px 0 0 var(--sev-info); }
+    .fxc-sev { width: 1%; white-space: nowrap; }
+    .fxc-title { font-weight: 600; min-width: 240px; }
+    .fx-row-title { color: var(--text); text-decoration: none; }
+    .fx-row:hover .fx-row-title { color: var(--green); text-decoration: underline; }
+    .fxc-ep, .fxc-cwe, .fxc-time { font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; }
+    .fxc-ep  { color: var(--text-muted); max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
+    .fxc-cwe { color: var(--text-muted); max-width: 118px; overflow: hidden; text-overflow: ellipsis; }
+    .fxc-time { color: var(--text-dim); }
+    .fx-triaged { color: var(--sev-medium); margin-left: 6px; cursor: help; }
+    .fx-table .new-badge { margin-left: 6px; }
+    /* mobile: lead with severity + title + tool + time; drop the secondary columns */
+    @media (max-width: 760px) { .fxc-ep, .fxc-cwe, .fxc-ver { display: none; } .fxc-title { max-width: none; } }
+
     .fx-tile-top { display: flex; align-items: center; gap: 0.4rem; }
     .fx-grow { flex: 1; }
     .fx-tile-top .vbadge { margin-left: 0; }
