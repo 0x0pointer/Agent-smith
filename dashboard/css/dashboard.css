@@ -3312,3 +3312,60 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
 }
 .wiz-authorize input { width: 18px; height: 18px; accent-color: var(--green); }
 .wiz-actions [hidden] { display: none; }
+
+    /* ══════════════════════════════════════════════════════════════════════════
+       Concept E — light mode. Light workspace, AA-safe; the navigation rail stays
+       on the dark NullPointer brand (anchors the logo + identity). Toggled by
+       html[data-theme="light"] (persisted; see common.js). The dashboard is
+       token-driven, so most of the UI flips here; a few hardcoded colours remain
+       tuned for dark and are tracked as follow-ups.
+       ══════════════════════════════════════════════════════════════════════════ */
+    html[data-theme="light"] {
+      --bg:            #f4f3fb;
+      --bg-card:       #ffffff;
+      --bg-raised:     #e9e7f5;
+      --bg-deep:       #eeedf6;
+      --surface:       #ffffff;
+      --surface-2:     #f1f0f9;
+      --border:        rgba(90,82,214,0.20);
+      --border-subtle: rgba(90,82,214,0.11);
+      --green-dim:     rgba(11,122,68,0.12);
+      --purple-dim:    rgba(90,82,214,0.12);
+      --green-glow:    transparent;
+      --text:          #1b1838;
+      --text-muted:    #4a4670;
+      --text-dim:      #5f5b8e;
+      --green:         #0b7a44;
+      --purple:        #5a52d6;
+      --sev-critical:  #c21f28;
+      --sev-high:      #a85600;
+      --sev-medium:    #8a6d05;
+      --sev-low:       #276f82;
+      --sev-info:      #5a52d6;
+      --danger:        #c21f28;
+      --warn:          #a85600;
+      --muted:         var(--text-muted);
+    }
+    /* the rail keeps the dark NullPointer brand in light mode */
+    html[data-theme="light"] .rail {
+      --bg-card: #1a1840; --bg-deep: #0d0b20; --bg-raised: #2d2b55;
+      --surface: #1a1840; --surface-2: #232052;
+      --text: #e8e6f0; --text-muted: #c1bee3; --text-dim: #a4a0cf;
+      --green: #5bf29b; --purple: #a9a6ff;
+      --border: rgba(123,120,255,0.24); --border-subtle: rgba(123,120,255,0.12);
+    }
+    html[data-theme="light"] body {
+      background:
+        radial-gradient(1000px 520px at 50% -12%, rgba(123,120,255,0.10), transparent 62%),
+        linear-gradient(180deg, #f8f7fe 0%, #efedf8 55%, #e6e4f2 100%) var(--bg) fixed;
+    }
+
+    /* Theme toggle button (rail footer) */
+    .theme-toggle-btn { display:inline-flex; align-items:center; gap:6px; justify-content:center; width:100%;
+      margin-top:4px; padding:0.45rem 0.7rem; background:none; border:1px solid var(--border);
+      border-radius:var(--r-md); color:var(--text-muted); font-family:var(--font-body); font-size:var(--fs-sm);
+      cursor:pointer; transition:background var(--dur),color var(--dur),border-color var(--dur); }
+    .theme-toggle-btn:hover { background:var(--bg-raised); color:var(--text); border-color:var(--green); }
+    .theme-toggle-btn .tt-ico { font-size:1rem; line-height:1; }
+    @media (max-width:1100px){ .theme-toggle-btn { font-size:0; gap:0; padding:0.45rem 0; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
+    @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:1rem; } }

@@ -181,6 +181,16 @@
   window.closeRailDrawer = closeRailDrawer;
   // Esc closes the drawer
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeRailDrawer(); });
+
+  // ── Light / dark theme toggle (persisted; restored flash-free in <head>) ──
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem('smith-theme', cur); } catch (e) {}
+    const bt = document.getElementById('theme-toggle');
+    if (bt) bt.setAttribute('aria-pressed', cur === 'light' ? 'true' : 'false');
+  }
+  window.toggleTheme = toggleTheme;
   window._initRailGroups = _initRailGroups;
 
   // ── HIR panel ────────────────────────────────────────────────────────────
