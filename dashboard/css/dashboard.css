@@ -156,15 +156,15 @@
     }
     .hir-badge {
       font-family: var(--font-display); font-size: var(--fs-2xs); font-weight: 700;
-      letter-spacing: 0.1em; color: var(--warn); background: rgba(249,115,22,0.15);
+      letter-spacing: 0.1em; color: #ffe3ca; background: rgba(249,115,22,0.32);
       border: 1px solid var(--warn); border-radius: var(--r-sm); padding: 0.1rem 0.4rem;
     }
     .hir-code { font-family: var(--font-mono); font-size: var(--fs-sm); color: #fed7aa; font-weight: 600; }
-    .hir-dismiss { margin-left: auto; font-size: var(--fs-2xs); color: var(--text-dim); cursor: pointer; }
+    .hir-dismiss { margin-left: auto; font-size: var(--fs-2xs); color: #d7bda9; cursor: pointer; }
     .hir-dismiss:hover { color: var(--text); }
     .hir-body { padding: 0.75rem 1rem 0.9rem; }
     .hir-situation { font-size: var(--fs-sm); color: #fed7aa; margin-bottom: 0.6rem; line-height: 1.5; }
-    .hir-section-label { font-size: var(--fs-2xs); font-family: var(--font-mono); color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 0.3rem; margin-top: 0.55rem; }
+    .hir-section-label { font-size: var(--fs-2xs); font-family: var(--font-mono); color: #e8ccb4; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 0.3rem; margin-top: 0.55rem; }
     .hir-options { display: flex; flex-wrap: wrap; gap: 0.45rem; margin-bottom: 0.75rem; }
     .hir-opt-btn {
       background: rgba(249,115,22,0.1); border: 1px solid rgba(249,115,22,0.45);
