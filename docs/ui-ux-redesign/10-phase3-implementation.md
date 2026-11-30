@@ -175,6 +175,12 @@ From operator review of the running branch:
     type-coloured when active) so one click pulls the reasoning (notes/decisions/findings) up out of the
     floor. Client-side over the already-loaded events; the session-picker dropdown ("replay a past
     session") was already present.
+17. **Session Log "Copy" (replay by hand).** Per operator choice (a safe, zero-execution option over a
+    server-side HTTP repeater), each action row gets a hover-revealed **Copy** button that puts a
+    runnable command on the clipboard — `curl -i 'url'` / `curl -i -X <method> 'url'` for HTTP actions,
+    the exact shell `command` for kali/sqlmap — to rerun or modify in the operator's own tool
+    (Burp/terminal). No new endpoint, no SSRF surface; the events only record method+url for HTTP, so
+    the curl is a faithful starting point (body/headers aren't captured and are added by hand).
 
 ## Not merged
 

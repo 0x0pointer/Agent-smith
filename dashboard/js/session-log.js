@@ -118,6 +118,43 @@ function _slFlat(ev) {
   }
 }
 
+// A runnable command the operator can paste into their own tool (Burp/terminal)
+// to rerun or modify an action. kali → the exact command; http → a curl; other
+// url-bearing tools → a curl of the url. '' when there's nothing useful to copy.
+function _slCopyText(ev) {
+  if (ev.event_type !== 'action') return '';
+  const p = ev.payload || {};
+  const params = p.params || {};
+  if (params.command) return String(params.command);          // kali / sqlmap — exact
+  const url = params.url || params.target || '';
+  if (!url) return '';
+  const m = String(params.method || 'GET').toUpperCase();
+  return m === 'GET' ? `curl -i '${url}'` : `curl -i -X ${m} '${url}'`;
+}
+
+function _slCopyFallback(text, done) {
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    document.execCommand('copy'); ta.remove(); done();
+  } catch (e) { /* clipboard unavailable — nothing more we can do */ }
+}
+
+function slCopyEvent(btn) {
+  const text = btn.getAttribute('data-copy') || '';
+  if (!text) return;
+  const done = () => {
+    btn.textContent = 'Copied'; btn.classList.add('copied');
+    setTimeout(() => { btn.textContent = 'Copy'; btn.classList.remove('copied'); }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done, () => _slCopyFallback(text, done));
+  } else {
+    _slCopyFallback(text, done);
+  }
+}
+
 function renderSessionLog() {
   const out = document.getElementById('session-log-output');
   if (!out) return;
@@ -139,10 +176,15 @@ function renderSessionLog() {
     const ts  = ev.occurred_at ? new Date(ev.occurred_at).toLocaleTimeString('en-GB') : '--:--:--';
     const seq = ev.sequence != null ? String(ev.sequence).padStart(3, '0') : '···';
     const cls = 'sl-' + (ev.event_type || 'unknown').replace(/_/g, '-');
+    const copy = _slCopyText(ev);
+    const copyBtn = copy
+      ? `<button type="button" class="sl-copy" data-copy="${esc(copy)}" onclick="slCopyEvent(this)" title="Copy a runnable command to the clipboard">Copy</button>`
+      : '';
     return `<div class="sl-row ${cls}">` +
              `<span class="sl-badge">${esc(t.label)}</span>` +
              `<span class="sl-meta">${esc(ts)} · ${esc(seq)}</span>` +
              `<span class="sl-body">${esc(_slFlat(ev))}</span>` +
+             copyBtn +
            `</div>`;
   }).join('');
 }
@@ -151,3 +193,4 @@ window.pollSessionLog   = pollSessionLog;
 window.onSessionLogChange = onSessionLogChange;
 window.renderSessionLog = renderSessionLog;
 window.setSessionLogType = setSessionLogType;
+window.slCopyEvent = slCopyEvent;

@@ -1137,9 +1137,16 @@
     html[data-theme="light"] .sl-chip-decision.active { border-color: #2563b8; }
     /* Styled reasoning rows (replaces the raw console dump): a type badge, a mono
        time·seq gutter, and the flattened reasoning text. Theme-aware. */
-    .sl-row { display: grid; grid-template-columns: 84px 112px minmax(0,1fr); gap: 0 0.85rem;
+    .sl-row { display: grid; grid-template-columns: 84px 112px minmax(0,1fr) auto; gap: 0 0.85rem;
       align-items: baseline; padding: 0.45rem 0.85rem; border-bottom: 1px solid var(--border-subtle);
       font-size: var(--fs-sm); }
+    .sl-copy { justify-self: end; align-self: start; opacity: 0; background: none; border: 1px solid var(--border);
+      border-radius: var(--r-sm); color: var(--text-dim); font-family: var(--font-mono); font-size: var(--fs-2xs);
+      padding: 1px 8px; cursor: pointer; transition: opacity var(--dur), color var(--dur), border-color var(--dur); }
+    .sl-row:hover .sl-copy, .sl-copy:focus-visible { opacity: 1; }
+    .sl-copy:hover { color: var(--green); border-color: var(--green); }
+    .sl-copy.copied { opacity: 1; color: var(--green); border-color: var(--green); }
+    @media (hover: none) { .sl-copy { opacity: 1; } }
     .sl-row:last-child { border-bottom: none; }
     .sl-row:hover { background: var(--bg-card); }
     .sl-badge { justify-self: start; font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700;
