@@ -72,3 +72,6 @@ kb/
 
 # Cross-run graph snapshots (generated per target)
 graph-snapshots/
+
+# Impeccable design-review tool: local per-machine cache/config
+.impeccable/
