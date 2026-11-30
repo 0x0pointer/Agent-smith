@@ -1,7 +1,11 @@
 # Installation & Setup
 
-Full setup guide for every supported client, self-hosted local models, Windows, and the
-optional Docker images. For a one-line quick start see the [README](../README.md#quick-start).
+Full setup guide for every supported client, the `smith` command that starts the platform,
+reaching Smith on another machine, self-hosted local models, Windows, and the optional Docker
+images. For the short version see the [README](../README.md#quick-start).
+
+The order is always the same: **run an installer once**, **`smith start`**, then start scans from
+the platform in your browser.
 
 ---
 
@@ -9,7 +13,7 @@ optional Docker images. For a one-line quick start see the [README](../README.md
 
 | Dependency | Notes |
 |---|---|
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Must be running. All scanners are sandboxed. |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Must be running. All scanners are sandboxed, and the platform's Postgres database runs in Docker. |
 | [Poetry](https://python-poetry.org) | `curl -sSL https://install.python-poetry.org \| python3 -` |
 | **One LLM client** (pick one) | See below ↓ |
 | [Node.js](https://nodejs.org) v18+ | Optional — enables server-side Mermaid pre-rendering. |
@@ -22,7 +26,10 @@ optional Docker images. For a one-line quick start see the [README](../README.md
 
 ## Pick your LLM client
 
-agent-smith ships an MCP server. Anything that speaks MCP can drive it.
+The client is the agent that drives a scan. The platform starts it for you, once per scan; install
+at least one. With several installed, the New scan wizard lets you pick the client and model per
+scan, and `SMITH_WORKER_CLIENT` sets the default. A custom MCP client can drive the tool server
+from a terminal, but the platform can only launch Claude Code, Codex and OpenCode.
 
 <table>
   <tr>
@@ -65,6 +72,9 @@ poetry run python -m mcp_server</code></pre>
 > 🧠 **The LLM is your choice.** agent-smith doesn't care if it's Claude Opus 4.6, GPT-5, Gemini 2.5, Llama-4, or a local Qwen3 — anything strong enough to follow tool-use instructions will work. Bigger / smarter models find more interesting attack paths. On a small / local model Smith auto-scales to a tighter `small` profile so it doesn't overflow a 16–32K context; force it with `SMITH_MODEL_PROFILE=small` in `.env` (the one knob works identically across Claude Code, Codex, and opencode — handy because those clients don't pass their model name to the server).
 
 > ⚠️ **After install, fully restart your client.** The MCP server connects at startup.
+
+Each installer also puts the `smith` command on your PATH; `install.sh` and `install.ps1` offer to
+start the platform at the end. Next step: [`smith start`](#control-plane-smith).
 
 ---
 
@@ -150,9 +160,13 @@ Things that bite on a slow local model:
 
 ## Control plane (`smith`)
 
-The control plane is optional. Driving a single scan from your client needs nothing beyond the
-installer. Start the control plane when you want the dashboard to launch and track several runs,
-each with its own working directory, containers and Docker network.
+The control plane is the platform: a Postgres database plus the dashboard and orchestrator. It is
+how Smith is normally started. From its **New scan** wizard it launches one agent per scan, each
+with its own tool server, working directory, containers and Docker network, and it supervises them.
+
+It does not start on its own: run `smith start` after every reboot. Driving a single scan from your
+client in a terminal (`claude`, then `/pentester scan …`) still works without it; that scan gets a
+single-scan dashboard and none of the per-scan isolation.
 
 Every bash installer (`install.sh`, `install_codex.sh`, `install_opencode.sh`, `install_pi.sh`)
 installs a `smith` launcher at `~/.local/bin/smith` (override the directory with `SMITH_BIN_DIR`).
@@ -165,12 +179,14 @@ smith stop      # stop the dashboard and the Postgres container (data volume is 
 ```
 
 `smith start` prints a `dashboard_url` and an `operator_token`; open `<dashboard_url>/#k=<operator_token>`.
+Running it again while the platform is up leaves the platform running and prints a new token.
 
 | What | Where | Notes |
 |---|---|---|
 | Postgres | `127.0.0.1:55432` | `postgres:16-alpine` from `docker-compose.yml`; data in the `smith-postgres-data` volume. The port is fixed, so free it first if something else holds it. |
-| Dashboard + orchestrator | `127.0.0.1:7777` | Same dashboard the MCP server opens; `/api/runs` is the control-plane API. |
+| Dashboard + orchestrator | `127.0.0.1:7777` | Always loopback. `/api/runs` is the control-plane API. A scan's tool server never starts or replaces this dashboard. |
 | Per-run state | `runs/<run-id>/` in the checkout | Session files, logs and artifacts for each run. |
+| Per-run tool server | a private process per scan | Claude Code and Codex get a stdio server, OpenCode an SSE server on a free port. The shared server on `127.0.0.1:7778` serves terminal-driven scans only. |
 
 Troubleshooting:
 
@@ -192,9 +208,90 @@ Troubleshooting:
 
 ---
 
+## Reaching Smith on another machine (production)
+
+For a real engagement Smith runs on a dedicated machine or VM (see
+[production-isolation.md](production-isolation.md)), and you work from your laptop. The platform
+listens on `127.0.0.1:7777` only, and that does not change in production. You reach it with two
+things, and you need both:
+
+| Layer | What it is | What it decides |
+|---|---|---|
+| **Tailscale** | A private network between your laptop and the Smith machine | Who can reach the machine at all |
+| **Operator token** | The shared password `smith start` prints as `operator_token` | Who may use the platform once they reach it |
+
+### Set it up
+
+1. **Put both machines on your tailnet.** Install [Tailscale](https://tailscale.com/download) on
+   the Smith machine and on your laptop, and run `tailscale up` on each, signed in to the same
+   tailnet.
+
+2. **Start the platform on the Smith machine** and keep the token it prints:
+
+   ```bash
+   smith start
+   # {"status": "started", ..., "dashboard_url": "http://127.0.0.1:7777", "operator_token": "AbC123…"}
+   ```
+
+3. **Publish the platform to the tailnet**, still on the Smith machine:
+
+   ```bash
+   tailscale serve --bg 7777        # https://<machine>.<tailnet>.ts.net  →  127.0.0.1:7777
+   tailscale serve status           # shows the address
+   ```
+
+   `tailscale serve` is reachable only from devices on your tailnet, and gives the page HTTPS.
+   The exact flags differ between Tailscale versions; `tailscale serve --help` shows yours.
+
+4. **Open it from your laptop**, with the token after `#k=`:
+
+   ```
+   https://<machine>.<tailnet>.ts.net/#k=<operator_token>
+   ```
+
+   The browser keeps the token for that tab and removes it from the address bar. If you open the
+   address without it, the page asks for the key: paste the token there.
+
+Prefer not to publish anything? An SSH tunnel over the tailnet works the same way:
+
+```bash
+ssh -N -L 7777:127.0.0.1:7777 smith@<machine>     # then open http://localhost:7777/#k=<operator_token>
+```
+
+### Rules for the token
+
+- **Treat it as a password.** Anyone on the tailnet who has it can start, steer and stop scans and
+  read every finding, including the credentials Smith harvested. Hand it to teammates over a
+  private channel, never in a ticket or a chat room.
+- **It is shown once.** Only a hash is stored, so a lost token cannot be read back. Run
+  `smith start` again to get a new one; that does not interrupt running scans.
+- **Tokens do not expire, and a new one does not cancel the old ones.** To lock everyone out, for
+  example when someone leaves the engagement, delete the operator tokens and mint a fresh one:
+
+  ```bash
+  docker compose exec postgres psql -U smith -d agent_smith \
+    -c "DELETE FROM dashboard_tokens WHERE role = 'operator';"
+  smith start
+  ```
+
+### What not to do
+
+- **Do not use `tailscale funnel`.** Funnel publishes to the whole internet; `serve` stays inside
+  your tailnet.
+- **Do not publish anything but 7777.** The tool server (`7778`), the Kali and Metasploit command
+  ports (`5001`, `5002`) and Postgres (`55432`) run commands or hold scan data. They stay on
+  loopback.
+- **Do not open the port on the LAN or a public IP**, and do not put it behind a plain reverse
+  proxy "just for the team". The token is the only login there is.
+- **Limit who is on the tailnet.** Use Tailscale ACLs so only the testers' devices can reach the
+  Smith machine, and remove the machine from the tailnet when the engagement ends.
+
+---
+
 ## Source updates and the work queue
 
-A scan started from the dashboard can be bound to a **Source** (Advanced options → Source): a
+A scan started from the dashboard can be bound to a **Source** (the **Knowledge vault** field in the
+wizard's Details step): a
 knowledge base running on this machine, registered in `sources.yaml`. While that scan is open,
 agent-smith watches the Source. When notes are added or edited — for example what a PR scanner
 learned about a pull request — the change becomes an item in the scan's **work queue**, and an
@@ -230,11 +327,14 @@ required — every one has a working default.
 | `SMITH_SOURCE_DIR` | unset | Where [Source](https://github.com/0x0pointer/Source) is installed, so the Knowledge page can create and start notes vaults. Unset, a `Source` folder next to the agent-smith folder is used. |
 | `SMITH_VAULTS_DIR` | `~/smith-vaults` | The folder new notes vaults are created in (**New vault** on the Knowledge page). |
 | `SMITH_CODE_ROOTS` | unset | Folders a white-box scan's source-code folder must sit inside, separated like `PATH` (`;` on Windows, `:` elsewhere). Unset, a scan started from the dashboard may use any folder on the machine. Set it on a shared install, e.g. `SMITH_CODE_ROOTS=/srv/code`. |
-| `SMITH_WATCHDOG_DISABLED` | unset (watchdog **on**) | Set (`1`) to disable the dashboard auto-respawn watchdog. The watchdog is meant for headless runs; **disable it for interactive-terminal runs** so it doesn't ghost-spawn a second Smith when you're driving `claude` yourself. |
+| `SMITH_WATCHDOG_DISABLED` | unset (watchdog **on**) | Set (`1`) to disable the watchdog of the terminal-driven scan. The watchdog is meant for headless runs; **disable it for interactive-terminal runs** so it doesn't ghost-spawn a second Smith when you're driving `claude` yourself. Platform scans are watched by the supervisor instead. |
 | `SMITH_DATABASE_URL` | `postgresql+psycopg://smith:smith@127.0.0.1:55432/agent_smith` when started via `smith start`; otherwise unset (database **off**) | SQLAlchemy URL for the control-plane database. A `sqlite:///…` URL skips the Docker Postgres entirely. |
 | `SMITH_SINGLE_RUN` | unset | Set (`1`) to force classic single-run mode: the database and per-run isolation are ignored even if the variables above are set. |
-| `SMITH_WORKER_CLIENT` | `claude` | Which client the control plane spawns for a dashboard-launched run (`claude` \| `opencode` \| `codex`). |
-| `SMITH_AUTO_RESUME` | unset (**idle** on stop) | By default, when Smith stops on its own (its turn ended, it exited, or it hung and was shut down) the scan goes **idle** and waits for you: nothing is respawned. Send an instruction or press **Resume** in the dashboard to continue. Set (`1`) to restore automatic respawn for unattended runs. |
+| `SMITH_WORKER_CLIENT` | `claude` | The default client the control plane spawns for a dashboard-launched run (`claude` \| `opencode` \| `codex`). The wizard's **AI platform** field overrides it per scan. |
+| `SMITH_SUPERVISOR_DISABLED` | unset (supervisor **on**) | Scans started from the platform are supervised: an agent that died or is stuck with work left is restarted, and one that refused the target is re-prompted once. Set (`1`) to turn that off, so a stopped scan stays idle until you press **Resume scan**. Scans bound to a Source are not restarted when they simply stop; they rest between work-queue items. |
+| `SMITH_SUPERVISOR_MAX_RESTARTS` | `12` | Restarts in a row without any progress before the supervisor gives up on a scan and notifies you. Progress resets the count. |
+| `SMITH_SUPERVISOR_WEDGE_SECONDS` / `SMITH_SUPERVISOR_MAX_TOOL_SECONDS` | `3000` each | How long a live agent may make no progress outside a tool, and how long one tool may run, before the scan counts as stuck (50 minutes, above the longest crawl). |
+| `SMITH_AUTO_RESUME` | unset (**idle** on stop) | For the scan driven from your **terminal** (not platform scans, see the supervisor above): when Smith stops on its own the scan goes **idle** and waits for you. Send an instruction or press **Resume scan** to continue. Set (`1`) to restore automatic respawn for unattended runs. |
 | `SMITH_WORK_QUEUE_DISABLED` | unset (queue **on**) | Set (`1`) to stop turning Source updates into queued work for dashboard-started scans (see [Source updates](#source-updates-and-the-work-queue)). |
 | `SMITH_WORK_POLL_SECONDS` | `30` | How often bound Sources are checked for new or changed notes, and queued work is handed to idle scans (minimum 10). |
 | `SMITH_KEEP_CONTAINERS` | unset (teardown **on**) | Set (`1`) to opt out of the automatic Kali / Metasploit / MobSF container teardown at scan end — e.g. to inspect a container after the scan finishes. |

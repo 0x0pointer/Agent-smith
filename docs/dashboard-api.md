@@ -1,21 +1,40 @@
 # Dashboard API Reference
 
-The FastAPI server (the `core/api_server/` package — routes live in `core/api_server/routes/*.py`) starts when Claude calls `report(action="dashboard", ...)`. It serves both the dashboard UI and a REST API used by the frontend.
+The FastAPI server (the `core/api_server/` package — routes live in `core/api_server/routes/*.py`) serves both the dashboard UI and the REST API the frontend uses.
 
-**Default URL:** `http://localhost:7777`
+**Default URL:** `http://127.0.0.1:7777`
 
 ---
 
 ## Starting the dashboard
 
-Claude calls `report(action="dashboard")` automatically at the start of a pentest. You can also call it manually:
+**As the platform (normal use).** `smith start` brings up Postgres and the dashboard with its
+orchestrator, and prints a `dashboard_url` and an `operator_token`. Open
+`<dashboard_url>/#k=<operator_token>`. See [installation.md](installation.md#control-plane-smith).
+
+**As a single-scan dashboard.** Without the platform, a scan driven from a terminal client starts
+the dashboard itself: the agent calls `report(action="dashboard")` at the start of a pentest.
 
 ```
 report(action="dashboard", data={"port": 7777})  # default port
-report(action="dashboard", data={"port": 8888})  # custom port
 ```
 
-The call is idempotent — calling it again on the same port returns the existing URL without restarting.
+The call is idempotent. It never starts or replaces the platform: when the platform answers on the
+port, or the caller is the tool server of a platform scan, it returns the existing URL.
+
+## Authentication
+
+Every `/api/*` route needs `Authorization: Bearer <token>`. The page shell, static files and
+`/healthz` are open. The frontend takes the token from the `#k=` fragment, keeps it in
+`sessionStorage`, and removes it from the address bar.
+
+| Token | From | Reaches |
+|---|---|---|
+| **Operator** | `smith start` (`operator_token`) | Everything: the platform routes, every run. |
+| **Run** | `POST /api/runs` (in its `dashboard_url`), or `POST /api/runs/{run_id}/token` | That one run's scan routes. Send it to scope a scan route (`/api/findings`, `/api/session`, `/api/complete`, …) to that run. |
+
+Tokens are stored hashed and do not expire. In single-scan mode (no database) the token is the one
+minted per scan in `logs/dashboard.token`.
 
 ---
 
@@ -23,21 +42,31 @@ The call is idempotent — calling it again on the same port returns the existin
 
 ### `GET /`
 
-Returns `index.html` (a Jinja2 template that `{% include %}`s the per-tab partials; CSS/JS load from the `/static` mount) — a single-page app with these tabs:
+Returns `index.html` (a Jinja2 template that `{% include %}`s the per-page partials; CSS/JS load from the `/static` mount) — a single-page app. With an operator token it shows the platform pages; the scan pages appear once a scan is open.
 
-| Tab | Contents |
+| Platform page | Contents |
 |---|---|
-| **Findings** | All confirmed vulnerabilities, color-coded by severity, with expandable evidence. Findings with an exported GitHub issue show a clipboard button to copy the formatted issue block. |
-| **Topology** | Mermaid architecture diagrams produced by `report(action='diagram')` |
-| **Components** | Findings grouped by logical application component (Admin Panel, Database, FTP Server, etc.) |
-| **Coverage** | Live coverage matrix — endpoints × params × injection types. Cells colored by status: pending / in_progress / tested_clean / vulnerable / not_applicable / skipped. |
-| **Skills** | Skill-history timeline and chaining graph. |
-| **Activity** | Live feed: **Stuck Events** (HIR + stalls), **QA Alerts** (high-urgency only), **Steering Directives** (pending / injected / acknowledged), **Resource Wishlist** (agent→operator needs, with Fulfill/Dismiss buttons), **Tool Activity** (newest 500 quick-log entries), and the **Adjudication ↔ Smith** verdict log. Renders defensively — one failing renderer no longer blanks the whole tab. |
-| **Threat Model** | Threat model reports from `threat-model/*.md` — dropdown to switch between reports, Mermaid diagrams pre-rendered server-side |
-| **Metrics** | Per-scan metrics: tool counts, coverage rate, finding-rate-per-hour. |
-| **Logs** | Structured session log — tool calls, results, notes, findings in real time |
+| **Home** | Quick start field, counts, running scans, the **Needs you** list and the most serious findings across all scans. |
+| **Scans** | Active scans as live cards; the full history as a filterable table with AI platform, model and scan type. |
+| **All findings** | Every finding of every scan; filter, group, export CSV. |
+| **Apps** | Scans grouped by target host, with **Scan again**. |
+| **Knowledge** | Source notes vaults: notes, reader, link map and the Brain. |
 
-### Command center (top of every tab)
+| Scan page | Contents |
+|---|---|
+| **Findings** | All confirmed vulnerabilities by severity, with expandable evidence and Markdown / CSV / JSON export. AI/LLM findings and the threat model appear as normal findings. Findings with an exported GitHub issue show a clipboard button to copy the formatted issue block. |
+| **Coverage** | Live coverage matrix — endpoints × params × injection types. Cells colored by status: pending / in_progress / tested_clean / vulnerable / not_applicable / skipped. |
+| **Tool Results** | One card per tool: a headline, the de-duplicated results, every run and its raw output (secrets masked), from `/api/tool-results`. |
+| **Operator Actions** | The resource wishlist (agent→operator needs, with Fulfill / Dismiss) and manual setup gates. |
+| **Skills** | Which skills the agent has run. |
+| **World Model** | The knowledge graph of the open scan (`/api/graph`). |
+| **Timeline** | One feed of tool calls, instructions, QA alerts, adjudication verdicts and queued work. |
+| **Logs** | Structured session log — tool calls, results, notes, findings in real time. |
+| **Session Log** | The reasoning trail (notes, decisions) of this and past sessions, replayable. |
+
+The Topology, Components, AI Red Team, Metrics and Threat Model pages no longer exist.
+
+### Command center (top of every scan page)
 
 A persistent panel above the tab nav exposes operator actions:
 
@@ -46,8 +75,10 @@ A persistent panel above the tab nav exposes operator actions:
 | Scan status badge | `running` · `intervention_required` · `complete` · `incomplete_with_unresolved_blockers` · `limit_reached`. Refreshes off `/api/session` every 5 s. |
 | Smith status badge | `running` / `stopped` — independent of scan status. Driven by `/api/smith-status`. |
 | **Instruct Smith** textarea | Free-form steer that POSTs to `/api/steer`. Becomes a HUMAN_STEER directive nagged on every tool call until Smith acknowledges. |
-| **Complete Scan** button | POSTs to `/api/complete`. Marks the scan terminal AND triggers a SCAN_COMPLETED envelope on Smith's next tool call so the process exits cleanly. |
-| **Restart Smith** button | Appears when scan is `running` / `intervention_required` but Smith's process is stopped. Auto-detects whether to spawn `opencode run` or `claude -p`. POSTs to `/api/restart-smith`. |
+| **Complete Scan** button | POSTs to `/api/complete`. With a run token the orchestrator stops that run's agent and containers and marks it complete; otherwise it marks the single scan terminal AND triggers a SCAN_COMPLETED envelope on Smith's next tool call so the process exits cleanly. |
+| **Force stop** button | POSTs to `/api/force-stop`. Kills the agent now and ends the scan; run-scoped in the same way. |
+| **Advance** button | POSTs to `/api/phase/advance` to unlock the next phase of the open scan. |
+| **Resume scan** button | Appears when the scan is `running` / `intervention_required` but its agent is stopped. For a platform scan it POSTs to `/api/runs/{run_id}/resume` (same client and model as the scan was started with); for the single scan to `/api/restart-smith`, which auto-detects `opencode run` or `claude -p`. |
 | HIR panel | Appears when `/api/intervention` returns `active: true`. Renders one button per option in the HIR — clicking calls `/api/intervention/respond` with that choice. |
 
 ### Other UI / static routes
@@ -265,12 +296,6 @@ Full steering-queue dump — every directive ever injected with its status (`pen
 ### `GET /api/adjudication-log`
 
 The senior-review verdict log — the Adjudication ↔ Smith conversation feed. Returns an array of verdict entries (empty `[]` when nothing has been adjudicated yet).
-
----
-
-### `GET /api/metrics`
-
-Per-scan metrics for the Metrics tab (`pentest_metrics.jsonl`, loaded and aggregated): tool counts, coverage rate, finding-rate-per-hour.
 
 ---
 
@@ -529,15 +554,37 @@ across every run; the scan driven from the client without the control plane is i
 run_target, run_status, app}]}` — every finding of every scan, worst first. The full finding
 (evidence, reproduction) is read from `/api/findings/{id}` with that scan's token.
 
-### `POST /api/runs` — extra start options
+### Runs
 
-Besides `target`, `depth`, `scope`, `out_of_scope` and `source`:
+| Route | Who | What |
+|---|---|---|
+| `GET /api/control-plane` | any token | `{"enabled", "role", "run_id"}` — whether the database is up (platform mode) and what the caller's token is. |
+| `GET /api/agents` | operator | `{"default_client", "clients": [{id, label, installed, models: [{id, label, group}]}]}` — the clients and models the wizard offers. OpenCode models come from your OpenCode config, grouped `local` / `remote`. |
+| `GET /api/sources` | any token | `{"sources": [{name, url}]}` — Sources a scan can be bound to. |
+| `GET /api/runs` | operator | Every run, with target, status, depth, client, model and scan mode. |
+| `POST /api/runs` | operator | Start a scan. Returns `{"run_id", "status": "running", "dashboard_url", "token"}`. `400` invalid field, `409` no free run id, `502` the agent could not be started, `503` database unavailable. |
+| `POST /api/runs/{run_id}/token` | operator | Mint a new run token for an existing run. |
+| `POST /api/runs/{run_id}/resume` | operator or that run | Start the run's agent again. `{"run_id", "resumed", "pid"}`, or `"resumed": false` with `"reason"` (`already running` / `run is not active`). |
+| `POST /api/runs/{run_id}/stop` | operator or that run | Stop the run's agent and containers. `{"run_id", "status": "stopped"}`, plus `"cleanup_incomplete": true` when something could not be removed. |
+| `GET /api/runs/{run_id}/work` | operator or that run | The run's work queue: waiting, in progress, history. |
+| `POST /api/runs/{run_id}/work` | operator | Queue an item: `{"title", "text"}` → `{"queued", "id"}`. Handed to the run when it is idle. |
+
+### `POST /api/runs` — start options
+
+`target` is required. `depth` is `recon` \| `standard` \| `thorough` \| `danger` (default `standard`).
+`scope` and `out_of_scope` are lists of strings; `source` is a registered Source name.
+
+| Field | Meaning |
+|---|---|
+| `client` | `claude` \| `opencode` \| `codex`. Empty uses `SMITH_WORKER_CLIENT`. |
+| `model` | A model id the chosen client understands (`provider/model` for OpenCode). Empty uses the client's default. |
+| `autonomous` | `true` starts the scan in `benchmark` mode: no human-in-the-loop pauses. See [operating.md](operating.md#scan-modes). |
 
 | Field | Meaning |
 |---|---|
 | `notes` | Up to 4000 characters of context for the agent (a test account, what to focus on). Saved to `operator_notes.md` in the run's workdir; the start prompt points the agent at it. Never widens the scope. |
-| `max_time_minutes` | 5 – 10080. Passed to `session(action="start")`. |
-| `max_cost_usd` | 0.1 – 10000. Passed to `session(action="start")`. |
+| `max_time_minutes` | 5 – 10080, or `0` for unlimited. Passed to `session(action="start")`. |
+| `max_cost_usd` | 0.1 – 10000, or `0` for unlimited. Passed to `session(action="start")`. |
 | `codebase` | Full path of a source-code folder on the platform's machine: a white-box scan. Must be an existing folder and not a whole drive; when `SMITH_CODE_ROOTS` is set it must also sit inside one of those folders. Saved to `whitebox.json` in the run's workdir; the start prompt tells the agent to call `session(action="set_codebase")` with it and to review the code with `/codebase`. The path is never placed on the agent's command line. `GET /api/platform/overview` reports such a run with `"whitebox": true`. |
 
 ### `GET /api/fs/folders` — folder picker for the wizard
@@ -590,6 +637,5 @@ The dashboard polls in the background:
 - `/api/findings`, `/api/session`, `/api/coverage`, `/api/qa`, `/api/steering` — every 5 s
 - `/api/intervention` — every 3 s (HIR needs fast surface)
 - `/api/smith-status`, `/api/smith-clients` — every 10 s / 30 s
-- `/api/quicklog`, `/api/wishlist`, `/api/adjudication-log` — only while the Activity tab is the active tab
-- `/api/threat-model` — polled when the tab is open
+- `/api/quicklog`, `/api/wishlist`, `/api/adjudication-log` — only while a page that shows them is open
 - Logs (`/api/logs`) — every 3 s when the Logs tab is active

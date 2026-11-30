@@ -344,11 +344,25 @@ can steer or stop the agent. They must **never** be exposed on the network:
   reject any request that doesn't carry the session token (`core/dashboard_auth.py`, minted
   per scan). Leave `DASHBOARD_HOST` unset — do **not** set it to `0.0.0.0` unless the port is
   behind a trusted boundary.
-- **Reach the dashboard from your laptop via SSH tunnel**, not by opening the port:
+- **The platform (`smith start`) always binds `127.0.0.1`** and ignores `DASHBOARD_HOST`. Its login
+  is the `operator_token` that `smith start` prints; a token does not expire and a new one does not
+  cancel earlier ones.
+- **Reach the dashboard from your laptop over a private path**, not by opening the port. Either put
+  the VM and your laptop on one Tailscale tailnet and publish the port to the tailnet only:
 
   ```bash
-  ssh -N -L 7777:127.0.0.1:7777 smith@<vm>     # then browse http://localhost:7777
+  tailscale serve --bg 7777       # then browse https://<vm>.<tailnet>.ts.net/#k=<operator_token>
   ```
+
+  or use an SSH tunnel:
+
+  ```bash
+  ssh -N -L 7777:127.0.0.1:7777 smith@<vm>     # then browse http://localhost:7777/#k=<operator_token>
+  ```
+
+  Never `tailscale funnel` (that is the public internet), and never publish 7778, 5001, 5002 or
+  55432. Step by step, including how to revoke tokens:
+  [installation.md](installation.md#reaching-smith-on-another-machine-production).
 
 - If a tunnel isn't possible, put the port behind an authenticating reverse proxy (mTLS or a
   strong bearer token) and firewall it to your source IP. Do **not** rely on "it's only on the
