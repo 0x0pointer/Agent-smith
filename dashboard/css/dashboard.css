@@ -1890,8 +1890,21 @@
     .fxc-time { color: var(--text-dim); }
     .fx-triaged { color: var(--sev-medium); margin-left: 6px; cursor: help; }
     .fx-table .new-badge { margin-left: 6px; }
-    /* mobile: lead with severity + title + tool + time; drop the secondary columns */
-    @media (max-width: 760px) { .fxc-ep, .fxc-cwe, .fxc-ver { display: none; } .fxc-title { max-width: none; } }
+    /* mobile: lead with severity + title + tool + time; drop the secondary
+       columns, and make the remaining ones fit the viewport so the table never
+       needs a horizontal scrollbar (it overflowed inconsistently per severity
+       because the 240px title floor + non-wrapping title/tool summed wider than
+       the screen only when a row's content was long). */
+    @media (max-width: 760px) {
+      .fxc-ep, .fxc-cwe, .fxc-ver { display: none; }
+      .fxc-title { max-width: none; min-width: 0; }      /* drop the 240px floor */
+      .fx-row-title { overflow-wrap: anywhere; }         /* long titles wrap, not widen */
+      .fxc-tool { max-width: 96px; }
+      .fxc-tool .meta-chip {
+        display: inline-block; max-width: 100%; overflow: hidden;
+        text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
+      }
+    }
 
     .fx-tile-top { display: flex; align-items: center; gap: 0.4rem; }
     .fx-grow { flex: 1; }
@@ -2565,7 +2578,14 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
   #scan-bar #scan-switcher { min-height: 42px; font-size: var(--fs-md); }
   #scan-bar .needs-you { order: 4; }
   #scan-bar .scan-bar-count { order: 5; align-self: center; }
-  #scan-bar #status { order: 6; margin: 0 0 0 auto; }
+  /* #status carries the desktop standalone-sticky styling (.main #status:
+     solid --bg, position:sticky, its own border) which, inside the translucent
+     blurred header, renders as a mismatched opaque patch. Neutralise it so the
+     "Live · refreshes…" line blends into the header. */
+  #scan-bar #status {
+    order: 6; margin: 0 0 0 auto;
+    background: transparent; position: static; border: none; padding: 0;
+  }
   #scan-bar .scan-bar-link { display: none; }             /* the drawer already has "Scans" */
   body.rail-open { overflow: hidden; }                    /* lock page scroll while the drawer is open */
 }
@@ -2604,6 +2624,19 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
 /* ── Tables: one header treatment ── */
 .sessions-table th { font-size: var(--fs-2xs); letter-spacing: 0.06em; }
 .sessions-table td { font-size: var(--fs-sm); padding: 0.55rem 0.6rem; }
+
+/* Scans table on phones: it has 9 columns and no scroll container, so at full
+   width it overflowed .main and scrolled the whole PAGE sideways. Keep the
+   essentials (Target · Status · Findings · actions) and drop the secondary
+   columns (Platform/Model/Scan type/Started/Scan ID, cols 4-8); guard the
+   container too so an extreme target still scrolls itself, not the page. */
+@media (max-width: 760px) {
+  #runs-output, #sessions-output { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .sessions-table th:nth-child(n+4):nth-child(-n+8),
+  .sessions-table td:nth-child(n+4):nth-child(-n+8) { display: none; }
+  .sessions-table { font-size: var(--fs-xs); }
+  .sessions-table .runs-target { overflow-wrap: anywhere; }
+}
 
 /* ── Motion: honour the OS setting everywhere ── */
 @media (prefers-reduced-motion: reduce) {
