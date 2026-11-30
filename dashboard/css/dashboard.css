@@ -1920,7 +1920,10 @@
     .fx-row-title { color: var(--text); text-decoration: none; }
     .fx-row:hover .fx-row-title { color: var(--green); text-decoration: underline; }
     .fxc-ep, .fxc-cwe, .fxc-time { font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; }
-    .fxc-ep  { width: 214px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+    /* Endpoint is elastic (like Title): with table-layout:fixed the two auto
+       columns split the leftover space equally, so Endpoint gets far wider on real
+       desktops than a fixed ~210px while every table still lines up. */
+    .fxc-ep  { width: auto; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
     .fxc-tool { width: 114px; overflow: hidden; }
     .fxc-tool .meta-chip { display: inline-block; max-width: 100%; overflow: hidden;
       text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
@@ -2660,6 +2663,11 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
   #scan-bar #status {
     order: 6; margin: 0 0 0 auto;
     background: transparent; position: static; border: none; padding: 0;
+    /* The freshness line now carries the target URL ("Live · … · https://host"),
+       and .scan-bar #status is white-space:nowrap — on a phone that one long line
+       overflowed the viewport and gave the whole page a horizontal scrollbar.
+       Let it shrink and ellipsise instead of pushing the layout wide. */
+    min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis;
   }
   #scan-bar .scan-bar-link { display: none; }             /* the drawer already has "Scans" */
   body.rail-open { overflow: hidden; }                    /* lock page scroll while the drawer is open */
