@@ -1912,26 +1912,33 @@
     /* Fixed per-column widths (shared by every severity table). Only Title is
        elastic (width:auto) so it absorbs the leftover space; the rest are pinned so
        the columns align section-to-section. */
-    .fxc-sev { width: 92px; white-space: nowrap; }
+    /* Every fixed cell is overflow:hidden so content (a long verification badge, a
+       long endpoint) clips to its column instead of spilling and giving .fx-table-wrap
+       a stray horizontal scrollbar. */
+    .fxc-sev { width: 94px; white-space: nowrap; overflow: hidden; }
     .fxc-title { font-weight: 600; width: auto; overflow-wrap: anywhere; }
     .fx-row-title { color: var(--text); text-decoration: none; }
     .fx-row:hover .fx-row-title { color: var(--green); text-decoration: underline; }
     .fxc-ep, .fxc-cwe, .fxc-time { font-family: var(--font-mono); font-size: var(--fs-2xs); white-space: nowrap; }
-    .fxc-ep  { width: 190px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
-    .fxc-tool { width: 120px; overflow: hidden; }
+    .fxc-ep  { width: 214px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+    .fxc-tool { width: 114px; overflow: hidden; }
     .fxc-tool .meta-chip { display: inline-block; max-width: 100%; overflow: hidden;
       text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
-    .fxc-ver { width: 112px; }
-    .fxc-cwe { width: 92px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
-    .fxc-time { width: 64px; color: var(--text-dim); }
+    .fxc-ver { width: 158px; overflow: hidden; }
+    /* In the dense table the verification label is a plain string — let the longest
+       one ("· NOT YET RE-TESTED") ellipsise inside its column instead of being hard-
+       clipped mid-word. (Elsewhere the vbadge keeps its inline-flex pill style.) */
+    .fxc-ver .vbadge { display: inline-block; max-width: 100%; margin-left: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
+    .fxc-cwe { width: 86px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
+    .fxc-time { width: 62px; color: var(--text-dim); }
     .fx-triaged { color: var(--sev-medium); margin-left: 6px; cursor: help; }
     .fx-table .new-badge { margin-left: 6px; }
-    /* mobile: lead with severity + title + tool + time; drop the secondary
-       columns, and make the remaining ones fit the viewport so the table never
-       needs a horizontal scrollbar (it overflowed inconsistently per severity
-       because the 240px title floor + non-wrapping title/tool summed wider than
-       the screen only when a row's content was long). */
-    @media (max-width: 760px) {
+    /* Narrow/compact: lead with severity + title + tool + time; drop the secondary
+       columns. 7 fixed columns (sum ~726px) don't fit a sub-~960px content area, so
+       below that the table would overflow — switch to the compact 4-column layout
+       there instead of showing a stray horizontal scrollbar. */
+    @media (max-width: 960px) {
       .fxc-ep, .fxc-cwe, .fxc-ver { display: none; }
       .fxc-title { max-width: none; min-width: 0; }      /* drop the 240px floor */
       .fx-row-title { overflow-wrap: anywhere; }         /* long titles wrap, not widen */
