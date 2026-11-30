@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=67">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=68">
 </head>
 <body>
 <div class="app-shell">
@@ -71,8 +71,8 @@
         <button class="tab-btn" id="tab-btn-skills" onclick="switchTab('skills')">Skills</button>
         <button class="tab-btn" id="tab-btn-world-model" onclick="switchTab('world-model')">World Model</button>
         <button class="tab-btn" id="tab-btn-timeline" onclick="switchTab('timeline')">Timeline</button>
-        <button class="tab-btn" id="tab-btn-logs" onclick="switchTab('logs')">Logs</button>
         <button class="tab-btn" id="tab-btn-session-log" onclick="switchTab('session-log')">Session Log</button>
+        <button class="tab-btn" id="tab-btn-logs" onclick="switchTab('logs')">Raw Logs</button>
       </div>
     </div>
   </nav>
@@ -288,7 +288,7 @@
 <script src="/static/js/world-model.js?v=8"></script>
 <script src="/static/js/threat-model.js?v=3"></script>
 <script src="/static/js/logs.js"></script>
-<script src="/static/js/session-log.js?v=5"></script>
+<script src="/static/js/session-log.js?v=6"></script>
 <script src="/static/js/sessions.js?v=10"></script>
 <script src="/static/js/platform.js?v=5"></script>
 <script src="/static/js/knowledge.js?v=1"></script>

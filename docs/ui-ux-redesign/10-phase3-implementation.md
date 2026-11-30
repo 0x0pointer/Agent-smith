@@ -198,6 +198,14 @@ From operator review of the running branch:
     so they don't toggle the row. Had to beat a legacy global `summary::before { content: "▶ evidence" }`
     that leaked into the new rows (the same override `.act-row`/`.tr-runs` use). Frontend-only; the
     Request shows headers/body for scans recorded after #18, method+url for older ones.
+20. **Sharpen Session Log vs Timeline + rename Logs → Raw Logs.** The two read differently (Timeline =
+    synthesised live activity from quick_log/adjudication/work; Session Log = the raw per-session
+    reasoning events from the MCP boundary) but had drifted to look alike. Session Log now **defaults to
+    a "Signal" chip** (notes + decisions + findings) so it opens on the reasoning, not the 472-action
+    floor; "All" and per-type chips remain. Descriptions cross-reference (Session Log → "for the live
+    summary see Timeline"; Raw Logs → "for synthesised see Timeline, for reasoning see Session Log"). The
+    nav item **Logs → "Raw Logs"**, moved to the end of the sidebar, with a proper tab heading. Timeline
+    already embodies the narrative + "open now" role, so it was left unchanged.
 
 ## Not merged
 

@@ -18,7 +18,10 @@ const _SL_TYPE = {
 
 // Type filter: '' = all; else a single event_type. Chips surface the signal
 // (notes/decisions/findings) above the action+summary floor.
-let _slTypeFilter = '';
+// Default to the SIGNAL view (the reasoning) rather than the action+result
+// floor — the Session Log is for "what/why", not every raw http call.
+let _slTypeFilter = 'signal';
+const _SL_SIGNAL = ['note', 'decision', 'finding'];   // the "signal" bucket
 const _SL_CHIP_LABEL = { note: 'Notes', decision: 'Decisions', finding: 'Findings',
   coverage_transition: 'Coverage', action: 'Actions', result: 'Results' };
 const _SL_CHIP_ORDER = ['note', 'decision', 'finding', 'coverage_transition', 'action', 'result'];
@@ -31,7 +34,10 @@ function _slRenderChips() {
   const chip = (type, label, n) =>
     `<button type="button" class="sl-chip sl-chip-${type || 'all'}${_slTypeFilter === type ? ' active' : ''}" onclick="setSessionLogType('${type}')">` +
       `${esc(label)}<span class="sl-chip-n">${n}</span></button>`;
-  let html = chip('', 'All', _sessionLogEvents.length);
+  let html = '';
+  const signalCount = _SL_SIGNAL.reduce((s, t) => s + (counts[t] || 0), 0);
+  if (signalCount) html += chip('signal', 'Signal', signalCount);   // notes + decisions + findings
+  html += chip('', 'All', _sessionLogEvents.length);
   for (const t of _SL_CHIP_ORDER) {
     if (counts[t]) html += chip(t, _SL_CHIP_LABEL[t] || t, counts[t]);
   }
@@ -217,11 +223,13 @@ function renderSessionLog() {
   const q = (document.getElementById('session-log-filter')?.value || '').toLowerCase();
 
   let events = _sessionLogEvents;
-  if (_slTypeFilter) events = events.filter(ev => ev.event_type === _slTypeFilter);
+  if (_slTypeFilter === 'signal') events = events.filter(ev => _SL_SIGNAL.includes(ev.event_type));
+  else if (_slTypeFilter) events = events.filter(ev => ev.event_type === _slTypeFilter);
   if (q) events = events.filter(ev => (ev.event_type + ' ' + _slFlat(ev)).toLowerCase().includes(q));
   if (!events.length) {
-    const what = _slTypeFilter ? (_SL_CHIP_LABEL[_slTypeFilter] || _slTypeFilter).toLowerCase() + ' events' : 'reasoning';
-    out.innerHTML = `<div class="empty-placeholder">No ${what} for this session${q ? ' match that filter' : ''}.</div>`;
+    const what = _slTypeFilter === 'signal' ? 'notes, decisions or findings'
+      : (_slTypeFilter ? (_SL_CHIP_LABEL[_slTypeFilter] || _slTypeFilter).toLowerCase() + ' events' : 'reasoning');
+    out.innerHTML = `<div class="empty-placeholder">No ${what} for this session${q ? ' matching that filter' : ''}.</div>`;
     return;
   }
 

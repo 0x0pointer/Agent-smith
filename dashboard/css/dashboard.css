@@ -1134,6 +1134,7 @@
     .sl-chip-finding.active  { border-color: var(--sev-high); }
     .sl-chip-coverage_transition.active { border-color: var(--sev-medium); }
     .sl-chip-result.active   { border-color: var(--green); background: var(--green-dim); }
+    .sl-chip-signal.active   { border-color: var(--green); background: var(--green-dim); color: var(--text); }
     html[data-theme="light"] .sl-chip-decision.active { border-color: #2563b8; }
     /* Styled reasoning rows (replaces the raw console dump): a type badge, a mono
        time·seq gutter, and the flattened reasoning text. Theme-aware. */
