@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=55">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=57">
 </head>
 <body>
 <div class="app-shell">
@@ -262,6 +262,23 @@
   </div>
 </dialog>
 
+<!-- Shared prompt dialog (promptAction() in ux.js). Styled replacement for the
+     native prompt() box — used by Operator Actions Fulfil/Dismiss, etc. -->
+<dialog id="prompt-dialog" class="scan-dialog prompt-dialog" aria-labelledby="prompt-title">
+  <div class="scan-dialog-head">
+    <h3 id="prompt-title">Add a note</h3>
+    <button type="button" class="scan-dialog-close" onclick="document.getElementById('prompt-dialog').close()" aria-label="Close">✕</button>
+  </div>
+  <div class="confirm-body">
+    <p id="prompt-text" class="prompt-text"></p>
+    <textarea id="prompt-input" class="prompt-input" rows="3" spellcheck="false"></textarea>
+    <div class="scan-dialog-actions">
+      <button type="button" class="btn btn-secondary" id="prompt-cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="prompt-ok">Submit</button>
+    </div>
+  </div>
+</dialog>
+
 </main>
 </div>
 
@@ -279,9 +296,9 @@
 <script src="/static/js/knowledge.js?v=1"></script>
 <script src="/static/js/skills.js"></script>
 <script src="/static/js/activity.js"></script>
-<script src="/static/js/setup-gates.js?v=3"></script>
+<script src="/static/js/setup-gates.js?v=5"></script>
 <script src="/static/js/tool-results.js"></script>
-<script src="/static/js/ux.js?v=1"></script>
+<script src="/static/js/ux.js?v=2"></script>
 <script src="/static/js/main.js?v=2"></script>
 </body>
 </html>

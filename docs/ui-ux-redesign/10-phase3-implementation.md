@@ -117,6 +117,11 @@ From operator review of the running branch:
    set **`color-scheme`** theme-aware (`:root` dark, `[data-theme=light]` light) so native controls —
    unstyled selects, scrollbars, date pickers, autofill — follow the app theme instead of the OS. Dark
    mode unchanged except native selects now render dark consistently (previously OS-dependent).
+7. **Operator Actions Fulfil/Dismiss — styled dialog.** The buttons fired a native `prompt()` (and
+   `alert()` on error). Replaced with `promptAction()` — a styled in-page `<dialog>` (sibling of the
+   existing `confirmAction()`): title, context, a real textarea, Cancel + action buttons, theme-aware,
+   Esc/backdrop cancel, Cmd/Ctrl+Enter confirm. Errors now surface inline on the card. The two card
+   buttons were also upgraded from hardcoded-colour inline styles to `.btn` components.
 
 ## Not merged
 
