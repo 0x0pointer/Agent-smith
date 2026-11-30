@@ -1591,9 +1591,12 @@
       border-radius: var(--r-sm); padding: 1px 6px; white-space: nowrap; }
     .chain-kc-title { font-weight: 600; font-size: var(--fs-sm); color: var(--text); text-decoration: none; line-height: 1.35; }
     a.chain-kc-title:hover { color: var(--green); text-decoration: underline; }
-    .chain-kc-adv { margin-top: 5px; font-size: var(--fs-2xs); color: var(--text-dim); display: inline-flex; align-items: center; gap: 6px; }
+    /* flex-wrap + min-width:0 so a long MITRE technique chip drops to the next line
+       instead of running past the card and scrolling the whole page sideways. */
+    .chain-kc-adv { margin-top: 5px; font-size: var(--fs-2xs); color: var(--text-dim); display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
     .chain-mitre { font-size: var(--fs-2xs); font-family: var(--font-mono); color: var(--text-dim);
-      background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); padding: 0 4px; white-space: nowrap; }
+      background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); padding: 0 4px;
+      max-width: 100%; overflow-wrap: anywhere; }
     .chain-kc-impact .chain-kc-dot { border-radius: 2px; transform: rotate(45deg);
       border-color: var(--sev-critical); background: var(--sev-critical); box-shadow: 0 0 0 3px rgba(194,31,40,.16); }
     .chain-kc-impact .chain-kc-kind { color: var(--sev-critical); border-color: var(--sev-critical); }
