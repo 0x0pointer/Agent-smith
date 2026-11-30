@@ -113,3 +113,19 @@ The MCP server auto-extracts authentication context into `session.json → known
 **Missing-auth warning** — every `http_request` returning 401/403 with **no auth** in the request (no `Authorization`, no `Cookie`, no `X-Api-Key` / `X-Auth-*` / `X-Session-*` header, no `?token=`-style query parameter) gets an `AUTH_MISSING` envelope warning telling Smith exactly which JWT to attach on retry.
 
 > ⚠️ **Note:** `known_assets` stores harvested credentials and JWTs in cleartext in `session.json`, which the dashboard serves. Treat `session.json` — and the dashboard — as sensitive, and see [production-isolation.md](production-isolation.md) for how to contain that exposure.
+
+---
+
+## Resume & recall a prior engagement
+
+A stopped or finished scan is reusable work. Snapshot it into a durable **engagement store**, then pick up where you left off instead of re-testing from scratch:
+
+```bash
+python3 scripts/build_engagement_digest.py     # → engagements/<name>/ : digest.md + resume.json + assets/coverage/findings
+```
+
+- **Resume** — start a new scan and ingest the store: it merges the prior creds / tokens / endpoints, re-registers the endpoints, and **trust-skips the already-tested cells** so effort goes to what's left.
+  `/pentester scan target.com resume=engagements/<name>`  (or `resume=auto` to match the store by target)
+- **Recall** — `report(action="recall", data={query:"…"})` keyword-searches the prior corpus mid-scan: findings, saved PoCs, raw tool outputs, **and the agent's own prior notes and decisions** — *"have I reasoned about this endpoint / tech / error before?"* — each hit tagged with its source. Pass `path:"engagements/<name>"` to search one store.
+
+Trust-and-skip assumes an unchanged target; use `mode=context` to load prior results as advisory context without skipping. Both build on the per-engagement event stream (see [training-data.md](training-data.md)), so the more you scan, the more prior context each new engagement can draw on.
