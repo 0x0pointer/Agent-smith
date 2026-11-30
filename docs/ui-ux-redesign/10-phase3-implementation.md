@@ -127,6 +127,12 @@ From operator review of the running branch:
    element only had `id="skills-summary"` — so the gap never applied and the "active skill" ran into the
    "invoked" pill. Added the class; made "active skill" a proper chip (companion to the stat pills) with
    the skill name in brand green instead of a hardcoded `#f0f6fc` (which was invisible in light).
+9. **World Model — removed the Tree layout.** The graph had three layouts (Tree / Radial / Force); Tree
+   was not useful, so the button + its breadthfirst layout branch were removed. Force stays the default
+   and is now the fallback for any other value; Radial is kept.
+10. **Wishlist "Operator:" resolution note.** Hardcoded light-green (`#86efac` on a faint-green fill) →
+    invisible on the light workspace. Replaced with a neutral, theme-aware note box (`--bg-raised` /
+    `--text-muted`) and an "OPERATOR" mono label; reads for both fulfilled and dismissed.
 
 ## Not merged
 

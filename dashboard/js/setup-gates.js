@@ -144,7 +144,7 @@
       <div style="color:var(--text);font-size:var(--fs-sm);line-height:1.5;margin-bottom:0.2rem;overflow-wrap:anywhere;">${_sgEsc(it.need || '')}</div>`;
     if (it.rationale) html += `<div style="color:var(--text-dim);font-size:var(--fs-xs);margin-bottom:0.2rem;">${_sgEsc(it.rationale)}</div>`;
     if (cells.length) html += `<div style="color:var(--text-dim);font-size:var(--fs-2xs);font-family:var(--font-mono);">blocks ${cells.length} cell(s): ${_sgEsc(cells.slice(0, 6).join(', '))}${cells.length > 6 ? '…' : ''}</div>`;
-    if (it.resolution_note) html += `<div style="margin-top:0.3rem;padding:0.3rem 0.5rem;background:rgba(74,222,128,0.08);border-radius:var(--r-sm);color:#86efac;font-size:var(--fs-xs);">Operator: ${_sgEsc(it.resolution_note)}</div>`;
+    if (it.resolution_note) html += `<div class="wish-note"><span class="wish-note-by">Operator</span> ${_sgEsc(it.resolution_note)}</div>`;
     el.innerHTML = html;
     if (withActions) {
       const bar = document.createElement('div');

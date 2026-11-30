@@ -2616,6 +2616,13 @@ body.cp-platform .scan-bar-cp-block { display: block; }
 }
 .prompt-input:focus { outline: 1px solid var(--green); border-color: var(--green); }
 .wish-err { color: var(--sev-critical); font-size: var(--fs-2xs); align-self: center; margin-left: auto; }
+/* Operator resolution note on a wishlist card — neutral + theme-aware (was a
+   hardcoded light-green that vanished on the light workspace). */
+.wish-note { margin-top: 0.4rem; padding: 0.35rem 0.6rem; border-radius: var(--r-sm);
+  background: var(--bg-raised); border: 1px solid var(--border-subtle);
+  color: var(--text-muted); font-size: var(--fs-xs); line-height: 1.5; overflow-wrap: anywhere; }
+.wish-note-by { font-family: var(--font-mono); font-size: var(--fs-2xs); text-transform: uppercase;
+  letter-spacing: 0.05em; color: var(--text-dim); margin-right: 0.35rem; }
 
 /* ── Empty states: message + optional action ── */
 .empty-placeholder { font-size: var(--fs-sm); color: var(--text-muted); line-height: 1.6; }
