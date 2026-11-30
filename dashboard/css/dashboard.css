@@ -1934,7 +1934,9 @@
     .fxc-ver .vbadge { display: inline-block; max-width: 100%; margin-left: 0;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
     .fxc-cwe { width: 86px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; }
-    .fxc-time { width: 62px; color: var(--text-dim); }
+    /* 76px + overflow:hidden so the 12-hour time ("05:17 PM") fits instead of
+       spilling past the last column and giving every table a ~3px scrollbar. */
+    .fxc-time { width: 76px; color: var(--text-dim); overflow: hidden; }
     .fx-triaged { color: var(--sev-medium); margin-left: 6px; cursor: help; }
     .fx-table .new-badge { margin-left: 6px; }
     /* Narrow/compact: lead with severity + title + tool + time; drop the secondary
