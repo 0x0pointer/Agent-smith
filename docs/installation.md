@@ -2,7 +2,7 @@
 
 Full setup guide for every supported client, the `smith` command that starts the platform,
 reaching Smith on another machine, self-hosted local models, Windows, and the optional Docker
-images. For the short version see the [README](../README.md#quick-start).
+images. For the short version see the [README](../README.md#install).
 
 The order is always the same: **run an installer once**, **`smith start`**, then start scans from
 the platform in your browser.
@@ -311,6 +311,21 @@ and run the pentester workflow against them.
 
 Edited notes are detected through the `sha256` each note reports in the Source's `/list`. A Source
 that does not report it only gets new notes (and edits that change a note's section count) noticed.
+
+---
+
+## GitHub Codespaces
+
+No local Docker required. **Code → Codespaces → Create**, and the devcontainer provisions everything on create: the native harness (Poetry + MCP server, registered with Claude Code *and* OpenCode), all skills, the all-modules Kali tools image, Metasploit, and the recon scanner images. The MCP server is re-ensured on every container start, so a resumed Codespace comes up connected.
+
+| Codespaces secret | Purpose |
+|---|---|
+| `ANTHROPIC_API_KEY` **or** `CLAUDE_CODE_OAUTH_TOKEN` | Claude auth — API billing vs. subscription |
+| `TS_AUTH_KEY` | Tailscale — joins the Codespace to your lab so tools reach targets **and receive reverse-shell / OAST callbacks** |
+
+The harness runs natively; only the hacking tools are containerized. A Codespace has no public inbound IP, so callbacks ride the **tailnet** — `SMITH_LHOST` is auto-wired to the Codespace's Tailscale IP. Every port stays **private** by default (the dashboard is a control plane; the MCP and Kali ports are command-execution surfaces — never expose them publicly).
+
+More detail: [.devcontainer/README.md](../.devcontainer/README.md).
 
 ---
 
