@@ -130,38 +130,68 @@
     }).join('')}</ul>`;
   }
 
-  // Exploit chain = a compact LINEAR kill-chain (not a Mermaid flowchart): the entry
-  // finding → (MITRE technique) → … → 🎯 terminal impact. Each finding node links to
-  // its own dossier. Reads `pretty_steps` (resolved server-side to {title,severity}).
-  function _chainNode(n) {
+  // Exploit chain = a VERTICAL kill-chain timeline (not a Mermaid flowchart, not a
+  // horizontal pill row): Entry → step → … → 🔺 Impact, each finding on a
+  // severity-dot spine with the MITRE technique that advances it to the next step.
+  // Each finding node links to its own dossier. Reads `pretty_steps` (resolved
+  // server-side to {from,to:{title,severity,id}, mitre}).
+  function _kcStep(n, kind, mitre) {
     const sev = esc((n && n.severity) || 'info');
     const title = esc((n && n.title) || (n && n.id) || '?');
-    return `<a class="chain-node sev-${sev}" href="/finding/${encodeURIComponent((n && n.id) || '')}" title="${title}">${title}</a>`;
+    const id = (n && n.id) || '';
+    const titleEl = id
+      ? `<a class="chain-kc-title" href="/finding/${encodeURIComponent(id)}">${title}</a>`
+      : `<span class="chain-kc-title">${title}</span>`;
+    const adv = mitre
+      ? `<div class="chain-kc-adv"><span class="chain-kc-adv-ico" aria-hidden="true">&#8627;</span> advances via <span class="chain-mitre" title="MITRE ATT&CK technique">${esc(mitre)}</span></div>`
+      : '';
+    return `<li class="chain-kc-step sev-${sev}">
+        <span class="chain-kc-rail"><span class="chain-kc-dot"></span></span>
+        <div class="chain-kc-card">
+          <div class="chain-kc-row">
+            <span class="chain-kc-kind">${esc(kind)}</span>
+            ${titleEl}
+            <span class="badge badge-${sev}">${sev}</span>
+          </div>
+          ${adv}
+        </div>
+      </li>`;
   }
   function chainsHtml(chains) {
     if (!Array.isArray(chains) || !chains.length) return '';
     return chains.map(c => {
       const steps = Array.isArray(c.pretty_steps) ? c.pretty_steps : [];
-      let flow = '';
+      let items = '';
       if (steps.length) {
-        // Linear path: first step's `from`, then each step's `to`.
+        // Linear path: first step's `from`, then each step's `to`. Node i's outgoing
+        // MITRE technique (steps[i].mitre) is the one that advances it to node i+1.
         const seq = [steps[0].from].concat(steps.map(s => s.to));
-        flow = seq.map((n, i) => {
-          const mitre = (i < steps.length && steps[i] && steps[i].mitre)
-            ? `<span class="chain-mitre" title="MITRE ATT&CK technique">${esc(steps[i].mitre)}</span>` : '';
-          const arrow = i < seq.length - 1 ? `<span class="chain-arrow">${mitre}<span class="chain-arrow-glyph">→</span></span>` : '';
-          return _chainNode(n) + arrow;
+        items = seq.map((n, i) => {
+          const kind = i === 0 ? 'Entry' : 'Step ' + (i + 1);
+          const mitre = (i < steps.length && steps[i]) ? steps[i].mitre : '';
+          return _kcStep(n, kind, mitre);
         }).join('');
       }
-      const terminal = c.terminal_impact
-        ? `<span class="chain-arrow"><span class="chain-arrow-glyph">→</span></span><span class="chain-terminal">🎯 ${esc(c.terminal_impact)}</span>`
+      const impact = c.terminal_impact
+        ? `<li class="chain-kc-step chain-kc-impact">
+             <span class="chain-kc-rail"><span class="chain-kc-dot"></span></span>
+             <div class="chain-kc-card">
+               <div class="chain-kc-row">
+                 <span class="chain-kc-kind">Impact</span>
+                 <span class="chain-kc-title">${esc(c.terminal_impact)}</span>
+               </div>
+             </div>
+           </li>`
         : '';
+      const body = (items || impact)
+        ? `<ol class="chain-kc">${items}${impact}</ol>`
+        : '<div class="chain-kc-empty">(no steps recorded)</div>';
       return `<div class="dossier-chain">
         <div class="dossier-chain-head">
           <span class="dossier-chain-name">${esc(c.name || 'Exploit chain')}</span>
           ${c.combined_severity ? `<span class="badge badge-${esc(c.combined_severity)}">${esc(c.combined_severity)}</span>` : ''}
         </div>
-        <div class="chain-flow">${flow || '<span class="chain-terminal">(no steps recorded)</span>'}${terminal}</div>
+        ${body}
       </div>`;
     }).join('');
   }

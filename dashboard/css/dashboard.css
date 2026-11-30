@@ -1326,6 +1326,10 @@
       font-family: var(--font-display); font-weight: 600; font-size: var(--fs-lg); color: var(--text);
     }
     .dossier-logo { height: 34px; width: auto; filter: drop-shadow(0 0 6px var(--green-glow)); }
+    .dossier-theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px;
+      background: none; border: 1px solid var(--border); border-radius: var(--r-md); color: var(--text-muted);
+      font-size: 1.05rem; line-height: 1; cursor: pointer; transition: color var(--dur), border-color var(--dur), background var(--dur); }
+    .dossier-theme-btn:hover { color: var(--text); border-color: var(--green); background: var(--bg-raised); }
 
     .dossier-status {
       font-family: var(--font-mono); font-size: var(--fs-label);
@@ -1470,23 +1474,36 @@
       background: var(--bg-raised); padding: 0.75rem 0.9rem; }
     .dossier-chain-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.6rem; }
     .dossier-chain-name { font-family: var(--font-display); font-size: var(--fs-md); font-weight: 600; color: var(--text); }
-    /* Linear kill-chain: entry finding → (MITRE) → … → 🎯 terminal impact. */
-    .chain-flow { display: flex; align-items: center; flex-wrap: wrap; gap: 0.4rem 0.5rem; }
-    .chain-node { display: inline-flex; align-items: center; padding: 0.22rem 0.6rem; border-radius: var(--r-sm);
-      font-size: var(--fs-xs); font-weight: 600; text-decoration: none; border: 1px solid; max-width: 320px;
-      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .chain-node:hover { opacity: .82; }
-    .chain-node.sev-critical { background: rgba(255,77,79,.14);  border-color: var(--danger); color: var(--danger); }
-    .chain-node.sev-high     { background: rgba(250,140,22,.14); border-color: #fa8c16;       color: #fa8c16; }
-    .chain-node.sev-medium   { background: rgba(250,173,20,.14); border-color: #faad14;       color: #faad14; }
-    .chain-node.sev-low      { background: var(--green-dim);     border-color: var(--green);  color: var(--green); }
-    .chain-node.sev-info     { background: var(--purple-dim);    border-color: var(--purple); color: var(--purple); }
-    .chain-arrow { display: inline-flex; flex-direction: column; align-items: center; gap: 1px; color: var(--text-dim); }
-    .chain-arrow-glyph { font-size: var(--fs-md); line-height: 1; }
+    /* Exploit chain = a vertical kill-chain timeline: Entry → steps → Impact, each
+       node on a severity-dot spine with its MITRE advance technique. Theme-aware via
+       --sev-* tokens (no light-mode overrides needed). */
+    .chain-kc { list-style: none; margin: 0; padding: 0; }
+    .chain-kc-step { display: grid; grid-template-columns: 20px minmax(0,1fr); gap: 0 14px; }
+    .chain-kc-rail { position: relative; display: flex; justify-content: center; }
+    .chain-kc-dot { width: 12px; height: 12px; margin-top: 3px; border-radius: 50%;
+      border: 2px solid var(--text-dim); background: var(--bg-card); z-index: 1; }
+    .chain-kc-step:not(:last-child) .chain-kc-rail::before {
+      content: ""; position: absolute; left: 50%; transform: translateX(-50%);
+      top: 13px; bottom: -5px; width: 2px; background: var(--border); }
+    .chain-kc-step.sev-critical .chain-kc-dot { border-color: var(--sev-critical); background: var(--sev-critical); box-shadow: 0 0 0 3px rgba(194,31,40,.16); }
+    .chain-kc-step.sev-high     .chain-kc-dot { border-color: var(--sev-high);     background: var(--sev-high); }
+    .chain-kc-step.sev-medium   .chain-kc-dot { border-color: var(--sev-medium);   background: var(--sev-medium); }
+    .chain-kc-step.sev-low      .chain-kc-dot { border-color: var(--sev-low);      background: var(--sev-low); }
+    .chain-kc-step.sev-info     .chain-kc-dot { border-color: var(--purple);       background: var(--purple); }
+    .chain-kc-card { padding-bottom: 16px; min-width: 0; }
+    .chain-kc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .chain-kc-kind { font-family: var(--font-mono); font-size: var(--fs-2xs); text-transform: uppercase;
+      letter-spacing: .07em; color: var(--text-dim); border: 1px solid var(--border-subtle);
+      border-radius: var(--r-sm); padding: 1px 6px; white-space: nowrap; }
+    .chain-kc-title { font-weight: 600; font-size: var(--fs-sm); color: var(--text); text-decoration: none; line-height: 1.35; }
+    a.chain-kc-title:hover { color: var(--green); text-decoration: underline; }
+    .chain-kc-adv { margin-top: 5px; font-size: var(--fs-2xs); color: var(--text-dim); display: inline-flex; align-items: center; gap: 6px; }
     .chain-mitre { font-size: var(--fs-2xs); font-family: var(--font-mono); color: var(--text-dim);
       background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); padding: 0 4px; white-space: nowrap; }
-    .chain-terminal { display: inline-flex; align-items: center; padding: 0.22rem 0.6rem; border-radius: var(--r-sm);
-      font-size: var(--fs-xs); font-weight: 600; background: rgba(255,77,79,.12); border: 1px solid var(--danger); color: var(--danger); }
+    .chain-kc-impact .chain-kc-dot { border-radius: 2px; transform: rotate(45deg);
+      border-color: var(--sev-critical); background: var(--sev-critical); box-shadow: 0 0 0 3px rgba(194,31,40,.16); }
+    .chain-kc-impact .chain-kc-kind { color: var(--sev-critical); border-color: var(--sev-critical); }
+    .chain-kc-impact .chain-kc-title { color: var(--sev-critical); font-weight: 700; }
 
     @media (max-width: 860px) {
       .dossier-grid { grid-template-columns: 1fr; }
@@ -3379,7 +3396,6 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     html[data-theme="light"] .vbadge-not_confirmed,
     html[data-theme="light"] .badge-high,
     html[data-theme="light"] .log-line.finding,
-    html[data-theme="light"] .chain-node.sev-high,
     html[data-theme="light"] .sess-auto,
     html[data-theme="light"] .btn-warn,
     html[data-theme="light"] .btn-warn.cmd-smith-restart-btn,
@@ -3409,7 +3425,6 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     html[data-theme="light"] .qa-urgency.medium,
     html[data-theme="light"] .ql-type.COVERAGE,
     html[data-theme="light"] .log-line.warning,
-    html[data-theme="light"] .chain-node.sev-medium,
     html[data-theme="light"] .chip-cve,
     html[data-theme="light"] .fc-impact-tag,
     html[data-theme="light"] .fc-body-impact,
@@ -3432,6 +3447,15 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     html[data-theme="light"] .hir-opt-btn { color: #8a3f00; }
     html[data-theme="light"] .hir-situation { color: #6e3200; }
     html[data-theme="light"] .hir-dismiss { color: #94643c; }
+
+    /* Finding-page topbar: the brand lockup (logo-full.svg) is a WHITE wordmark, so
+       on the light topbar it needs a small dark brand chip to anchor it — the same
+       "white wordmark wants a dark anchor" rule as the rail. */
+    html[data-theme="light"] .dossier-logo {
+      background: linear-gradient(180deg, #1f1b4a, #15123a);
+      padding: 5px 11px; border-radius: 9px;
+      box-shadow: 0 1px 3px rgba(29,26,70,0.18);
+    }
 
     /* Theme toggle button (rail footer) */
     .theme-toggle-btn { display:inline-flex; align-items:center; gap:6px; justify-content:center; width:100%;

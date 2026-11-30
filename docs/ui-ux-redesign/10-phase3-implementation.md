@@ -85,6 +85,24 @@ Toggle **light/dark** with the **Theme** button in the rail footer. Re-verify re
   + screenshot review per milestone; a dedicated final polish pass + cross-engine check is recommended
   before merge.
 
+## Post-review refinements (2026-11-30)
+
+From operator review of the running branch:
+
+1. **Light-mode rail rendered as a brand panel** (indigo→ink gradient + purple top-glow + seam
+   shadow) so its darkness reads as deliberate NullPointer identity, not an unthemed slab.
+2. **Full hardcoded-colour light audit** (see above) — 48 `#fff` + ~50 accent colours.
+3. **Finding-detail page is now theme-aware.** `finding.html` is a *standalone* page (not part of the
+   SPA shell), so it had no theme restore and always rendered dark. Added the flash-free
+   `localStorage['smith-theme']` restore in `<head>`, its own topbar **theme toggle**, and a dark
+   brand chip behind the white wordmark logo in light mode (same anchor rule as the rail). Stale CSS
+   cache-buster `v36`→`v51` fixed (it had been serving an old stylesheet).
+4. **Exploit chain redesigned → vertical kill-chain timeline.** The old horizontal pill row truncated
+   long finding titles, floated MITRE labels in dead space, broke its arrows on wrap, and used a 🎯
+   emoji terminal. Replaced with a vertical timeline on a severity-dot spine: `Entry → Step N → Impact`,
+   full untruncated titles, each step's MITRE technique shown as "advances via Txxxx", and a red-diamond
+   Impact marker. Theme-aware via `--sev-*` tokens (identical structure in light and dark, no overrides).
+
 ## Not merged
 
 Per the brief, the branch is **not merged and not deployed**. Review the branch, then authorize merge.
