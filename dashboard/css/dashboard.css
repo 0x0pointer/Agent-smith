@@ -1286,11 +1286,13 @@
 
     /* ── Main column + sticky status ── */
     .main { min-width: 0; padding: 0 2rem 1.5rem; }
+    /* #status is a plain freshness line that lives inside the (gradient-backed)
+       scan bar. It must NOT paint a flat var(--bg) panel + border of its own —
+       that showed as a mismatched band over the gradient page background. Keep it
+       as inline text that blends; the mobile app-bar (#scan-bar #status) already
+       neutralises it too. */
     .main #status {
-      position: sticky; top: 0; z-index: 10;
-      background: var(--bg); margin-bottom: 0.4rem;
-      padding: 0.85rem 0 0.6rem;
-      border-bottom: 1px solid var(--border-subtle);
+      background: transparent; border: none; padding: 0; margin: 0;
     }
 
     /* ── Responsive: collapse rail to an icon rail, then a top strip ── */
@@ -1393,7 +1395,11 @@
     .dossier-topbar {
       display: flex; align-items: center; justify-content: space-between;
       padding: 1rem 0 0.85rem; margin-bottom: 0.4rem;
-      position: sticky; top: 0; z-index: 10; background: var(--bg);
+      position: sticky; top: 0; z-index: 10;
+      /* Frosted, not a flat var(--bg) slab — blends over the gradient page
+         background while still masking content that scrolls beneath it. */
+      background: color-mix(in srgb, var(--bg) 85%, transparent);
+      -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
       border-bottom: 1px solid var(--border-subtle);
     }
     .dossier-back {
@@ -1447,7 +1453,14 @@
     }
     .dossier-meta {
       display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; margin-top: 0.65rem;
+      min-width: 0;
     }
+    /* Long target URLs / CVEs must wrap inside the masthead instead of running past
+       its (overflow:hidden) right edge and getting clipped. */
+    .dossier-meta .target,
+    .dossier-meta .tool,
+    .dossier-meta .cve,
+    .dossier-meta .finding-ts-meta { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 
     /* ── Two-column grid ── */
     .dossier-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr); gap: 1.5rem; align-items: start; }
@@ -1590,6 +1603,15 @@
       .dossier-grid { grid-template-columns: 1fr; }
       .dossier-rail { position: static; }
       .dossier-shell { padding: 0 1.1rem 2.5rem; }
+    }
+    /* Phone top bar: keep "← All findings" on one line and shrink the wordmark so
+       the back link, logo and theme toggle sit on a single uncramped row. */
+    @media (max-width: 560px) {
+      .dossier-topbar { padding: 0.8rem 0 0.7rem; }
+      .dossier-back { white-space: nowrap; }
+      .dossier-brand { gap: 0.45rem; }
+      .dossier-logo { height: 26px; }
+      .dossier-theme-btn { width: 30px; height: 30px; }
     }
 
     /* ══════════════════════════════════════════════════════════════════════════
@@ -2025,7 +2047,15 @@
     .wm-btn:hover { border-color:var(--purple); color:var(--text); }
     .wm-btn-on { background:color-mix(in srgb, #ff5ccd 16%, var(--bg-deep)); border-color:#ff5ccd; color:#ff9ee6; }
     .wm-graph-stage { display:grid; grid-template-columns:minmax(0,1fr) 264px; gap:0.75rem; }
-    @media (max-width:900px){ .wm-graph-stage { grid-template-columns:minmax(0,1fr); } }
+    @media (max-width:900px){
+      .wm-graph-stage { grid-template-columns:minmax(0,1fr); }
+      /* Stacked under the graph, the inspector must size to what it loads — a fixed
+         540px box left a tall empty panel when nothing is selected. Scoped through
+         .wm-graph-stage so it out-specifies the base `.wm-inspector{height:540px}`
+         that follows it in source order. */
+      .wm-graph-stage .wm-inspector { height:auto; min-height:0; max-height:420px; }
+      .wm-graph-stage .wm-inspector-empty { padding:1rem; }
+    }
     .wm-graph { height:540px; border:1px solid var(--border); border-radius: var(--r-lg); overflow:auto;
                 background:radial-gradient(circle at 50% 38%, rgba(123,120,255,0.06), transparent 68%), var(--bg-deep); }
     .wm-graph .wm-empty { padding:2rem; text-align:center; }
@@ -2131,6 +2161,30 @@
     .cov-cell.not_applicable{ background: var(--text-dim); }
     .cov-cell.skipped       { background: var(--sev-medium); }
     .cov-col-header { color: var(--text-dim); }
+
+    /* ── Coverage matrix on a phone ──────────────────────────────────────────────
+       A matrix is endpoints × ~18 attack types, so some horizontal scroll is
+       inherent on a narrow screen — but two things made it far worse than it needs
+       to be: the sticky label column took the full endpoint path on one nowrap line
+       (eating the whole viewport so no cells showed), and the long word headers
+       ("security_headers", "mass_assignment") forced ~90px-wide columns. Cap the
+       label column and stand the headers up vertically so each column is only as
+       wide as its 18px cell — the grid collapses to a tight, mostly-visible scroll. */
+    @media (max-width: 720px) {
+      /* Label column: one tidy line capped to ~46vw, ellipsised if the path is long
+         — keeps the cell grid visible beside it instead of a char-stacked wall. */
+      .cov-matrix th:first-child,
+      .cov-matrix td:first-child {
+        max-width: 46vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      /* Stand the type headers up so each column is only as wide as its cell. */
+      .cov-matrix thead th.cov-col-header {
+        writing-mode: vertical-rl; transform: rotate(180deg);
+        white-space: nowrap; vertical-align: bottom; text-align: left;
+        height: 84px; padding: 0.4rem 0.15rem; line-height: 1;
+      }
+      .cov-matrix td { padding: 0.3rem 0.15rem; }
+    }
 
     /* ── Skills ── */
     .skills-summary { gap: 0.5rem; margin-bottom: 1.1rem; }
