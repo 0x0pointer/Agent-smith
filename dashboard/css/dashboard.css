@@ -1148,7 +1148,7 @@
     .sl-copy.copied { opacity: 1; color: var(--green); border-color: var(--green); }
     @media (hover: none) { .sl-copy { opacity: 1; } }
     .sl-row:last-child { border-bottom: none; }
-    .sl-row:hover { background: var(--bg-card); }
+    .sl-row:hover { background: var(--bg-raised); }
     .sl-badge { justify-self: start; font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700;
       letter-spacing: 0.04em; padding: 1px 7px; border-radius: var(--r-sm); border: 1px solid var(--border-subtle);
       color: var(--text-dim); white-space: nowrap; }
