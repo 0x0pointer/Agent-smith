@@ -169,6 +169,12 @@ From operator review of the running branch:
     token colours), a mono time·seq gutter, and the reasoning body in the body font, in a bordered card
     with per-row separators + hover. The data flow is unchanged (verified the renderer against the live
     run's 952 events); this was presentation only. Frontend-only — no restart.
+16. **Session Log type-filter chips.** The page promises "notes, decisions, and the action+summary
+    floor", but those were drowned in the 459 actions + 459 results and had no way to surface. Added
+    filter chips (All · Notes · Decisions · Findings · Coverage · Actions · Results, each with a count,
+    type-coloured when active) so one click pulls the reasoning (notes/decisions/findings) up out of the
+    floor. Client-side over the already-loaded events; the session-picker dropdown ("replay a past
+    session") was already present.
 
 ## Not merged
 

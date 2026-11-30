@@ -1120,6 +1120,21 @@
       max-height: 640px; overflow-y: auto; overflow-x: hidden;
     }
     #session-log-output .empty-placeholder { padding: 0.9rem; }
+    /* Type-filter chips: surface notes/decisions/findings above the action floor. */
+    .sl-chips { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.7rem; }
+    .sl-chip { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.22rem 0.65rem;
+      border: 1px solid var(--border); border-radius: var(--r-pill); background: none; color: var(--text-muted);
+      font-family: var(--font-mono); font-size: var(--fs-2xs); cursor: pointer;
+      transition: color var(--dur), border-color var(--dur), background var(--dur); }
+    .sl-chip:hover { color: var(--text); border-color: var(--text-dim); }
+    .sl-chip.active { color: var(--text); border-color: var(--text-dim); background: var(--bg-raised); }
+    .sl-chip-n { font-weight: 700; }
+    .sl-chip-note.active     { border-color: var(--purple);     background: var(--purple-dim); color: var(--text); }
+    .sl-chip-decision.active { border-color: #6ea8ff; }
+    .sl-chip-finding.active  { border-color: var(--sev-high); }
+    .sl-chip-coverage_transition.active { border-color: var(--sev-medium); }
+    .sl-chip-result.active   { border-color: var(--green); background: var(--green-dim); }
+    html[data-theme="light"] .sl-chip-decision.active { border-color: #2563b8; }
     /* Styled reasoning rows (replaces the raw console dump): a type badge, a mono
        time·seq gutter, and the flattened reasoning text. Theme-aware. */
     .sl-row { display: grid; grid-template-columns: 84px 112px minmax(0,1fr); gap: 0 0.85rem;

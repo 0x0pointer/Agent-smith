@@ -16,6 +16,30 @@ const _SL_TYPE = {
   coverage_transition: { label: 'COVERAGE',   color: '#facc15' },
 };
 
+// Type filter: '' = all; else a single event_type. Chips surface the signal
+// (notes/decisions/findings) above the action+summary floor.
+let _slTypeFilter = '';
+const _SL_CHIP_LABEL = { note: 'Notes', decision: 'Decisions', finding: 'Findings',
+  coverage_transition: 'Coverage', action: 'Actions', result: 'Results' };
+const _SL_CHIP_ORDER = ['note', 'decision', 'finding', 'coverage_transition', 'action', 'result'];
+
+function _slRenderChips() {
+  const box = document.getElementById('session-log-chips');
+  if (!box) return;
+  const counts = {};
+  for (const ev of _sessionLogEvents) counts[ev.event_type] = (counts[ev.event_type] || 0) + 1;
+  const chip = (type, label, n) =>
+    `<button type="button" class="sl-chip sl-chip-${type || 'all'}${_slTypeFilter === type ? ' active' : ''}" onclick="setSessionLogType('${type}')">` +
+      `${esc(label)}<span class="sl-chip-n">${n}</span></button>`;
+  let html = chip('', 'All', _sessionLogEvents.length);
+  for (const t of _SL_CHIP_ORDER) {
+    if (counts[t]) html += chip(t, _SL_CHIP_LABEL[t] || t, counts[t]);
+  }
+  box.innerHTML = html;
+}
+
+function setSessionLogType(type) { _slTypeFilter = type || ''; renderSessionLog(); }
+
 async function pollSessionLog() {
   // Deliberately NOT gated on scanDone here: the whole point is reviewing a session
   // AFTER it finishes. The recurring auto-refresh in main.js is what stops when done.
@@ -97,12 +121,15 @@ function _slFlat(ev) {
 function renderSessionLog() {
   const out = document.getElementById('session-log-output');
   if (!out) return;
+  _slRenderChips();
   const q = (document.getElementById('session-log-filter')?.value || '').toLowerCase();
 
   let events = _sessionLogEvents;
+  if (_slTypeFilter) events = events.filter(ev => ev.event_type === _slTypeFilter);
   if (q) events = events.filter(ev => (ev.event_type + ' ' + _slFlat(ev)).toLowerCase().includes(q));
   if (!events.length) {
-    out.innerHTML = '<div class="empty-placeholder">No reasoning recorded for this session.</div>';
+    const what = _slTypeFilter ? (_SL_CHIP_LABEL[_slTypeFilter] || _slTypeFilter).toLowerCase() + ' events' : 'reasoning';
+    out.innerHTML = `<div class="empty-placeholder">No ${what} for this session${q ? ' match that filter' : ''}.</div>`;
     return;
   }
 
@@ -123,3 +150,4 @@ function renderSessionLog() {
 window.pollSessionLog   = pollSessionLog;
 window.onSessionLogChange = onSessionLogChange;
 window.renderSessionLog = renderSessionLog;
+window.setSessionLogType = setSessionLogType;
