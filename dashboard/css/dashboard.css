@@ -1350,7 +1350,7 @@
         order: 0; flex: 0 0 auto; width: 40px; height: 40px; border-radius: var(--r-md);
         background: var(--surface-2); border: 1px solid var(--border); cursor: pointer;
       }
-      .rail-hamburger span { display: block; width: 18px; height: 2px; background: var(--text); border-radius: 2px; pointer-events: none; }
+      .rail-hamburger span { display: block; width: 18px; height: 2px; background: var(--text); border-radius: var(--r-sm); pointer-events: none; }
       .rail-scrim.show { display: block; opacity: 1; pointer-events: auto; }
     }
     @media (prefers-reduced-motion: reduce) {
@@ -1415,7 +1415,7 @@
     .dossier-logo { height: 34px; width: auto; filter: drop-shadow(0 0 6px var(--green-glow)); }
     .dossier-theme-btn { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px;
       background: none; border: 1px solid var(--border); border-radius: var(--r-md); color: var(--text-muted);
-      font-size: 1.05rem; line-height: 1; cursor: pointer; transition: color var(--dur), border-color var(--dur), background var(--dur); }
+      font-size: var(--fs-lg); line-height: 1; cursor: pointer; transition: color var(--dur), border-color var(--dur), background var(--dur); }
     .dossier-theme-btn:hover { color: var(--text); border-color: var(--green); background: var(--bg-raised); }
 
     .dossier-status {
@@ -1597,7 +1597,7 @@
     .chain-mitre { font-size: var(--fs-2xs); font-family: var(--font-mono); color: var(--text-dim);
       background: var(--bg-card); border: 1px solid var(--border-subtle); border-radius: var(--r-sm); padding: 0 4px;
       max-width: 100%; overflow-wrap: anywhere; }
-    .chain-kc-impact .chain-kc-dot { border-radius: 2px; transform: rotate(45deg);
+    .chain-kc-impact .chain-kc-dot { border-radius: var(--r-sm); transform: rotate(45deg);
       border-color: var(--sev-critical); background: var(--sev-critical); box-shadow: 0 0 0 3px rgba(194,31,40,.16); }
     .chain-kc-impact .chain-kc-kind { color: var(--sev-critical); border-color: var(--sev-critical); }
     .chain-kc-impact .chain-kc-title { color: var(--sev-critical); font-weight: 700; }
@@ -2645,7 +2645,7 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
     display: inline-flex; align-items: center; gap: 0.5rem; order: 1;
     margin-right: auto; min-width: 0;
   }
-  #scan-bar .scan-bar-logo { width: 30px; height: 30px; border-radius: 8px; display: block; flex: 0 0 auto; }
+  #scan-bar .scan-bar-logo { width: 30px; height: 30px; border-radius: var(--r-md); display: block; flex: 0 0 auto; }
   #scan-bar .scan-bar-wordmark {
     font-family: var(--font-display); font-weight: 700; font-size: var(--fs-md);
     letter-spacing: 0.01em; color: var(--text); white-space: nowrap;
@@ -3730,7 +3730,7 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
        "white wordmark wants a dark anchor" rule as the rail. */
     html[data-theme="light"] .dossier-logo {
       background: linear-gradient(180deg, #1f1b4a, #15123a);
-      padding: 5px 11px; border-radius: 9px;
+      padding: 5px 11px; border-radius: var(--r-lg);
       box-shadow: 0 1px 3px rgba(29,26,70,0.18);
     }
 
@@ -3798,6 +3798,6 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
       border-radius:var(--r-md); color:var(--text-muted); font-family:var(--font-body); font-size:var(--fs-sm);
       cursor:pointer; transition:background var(--dur),color var(--dur),border-color var(--dur); }
     .theme-toggle-btn:hover { background:var(--bg-raised); color:var(--text); border-color:var(--green); }
-    .theme-toggle-btn .tt-ico { font-size:1rem; line-height:1; }
+    .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); line-height:1; }
     @media (max-width:1100px){ .theme-toggle-btn { font-size:0; gap:0; padding:0.45rem 0; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
-    @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:1rem; } }
+    @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }

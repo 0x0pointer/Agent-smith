@@ -793,7 +793,7 @@ def test_worker_pid_survives_the_tool_server_rewriting_the_session(monkeypatch, 
 
 
 def test_failed_run_cannot_be_resumed(monkeypatch, tmp_path):
-    # A stopped/complete run can be picked back up (see test_resume_run_revives_*),
+    # A stopped run can be picked back up (see test_resume_run_revives_*),
     # but a genuinely failed run stays dead — resume must not respawn it.
     _configure_db(monkeypatch, tmp_path)
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):

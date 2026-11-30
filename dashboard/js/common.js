@@ -466,10 +466,10 @@
       }
 
       // Resume button — shown when the scan is open-but-idle (Smith died on its
-      // own while still running) OR when the operator ended a control-plane run
-      // (stopped/complete) that can be picked back up. restartSmith() → POST
-      // /api/restart-smith delegates a run-scoped request to
-      // orchestrator.resume_run(), which revives a stopped/complete run.
+      // own while still running) OR when the operator STOPPED a control-plane run,
+      // which can be picked back up. restartSmith() → POST /api/restart-smith
+      // delegates a run-scoped request to orchestrator.resume_run(), which revives
+      // a stopped run. (A 'complete' run stays ended and is not resumable.)
       const restartBtn = document.getElementById('cmd-restart-btn');
       const hint       = document.getElementById('cmd-smith-status-hint');
       if (!restartBtn) return;
@@ -479,7 +479,7 @@
       // orchestrator.resume_run(), so don't offer Resume for limit_reached etc.
       const _selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
       const _runScoped = !!_selRun && _selRun !== 'local';
-      const _endedResumable = _runScoped && ['stopped', 'complete'].includes(sessionRes?.status);
+      const _endedResumable = _runScoped && sessionRes?.status === 'stopped';
 
       if (window._scanIdle) {
         restartBtn.style.display = 'inline-block';
@@ -811,7 +811,7 @@
     if (triageBtn)   triageBtn.style.display   = terminal ? '' : 'none';
     if (triageHint && terminal && !session.triage_requested) {
       const selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
-      const canResume = !!selRun && selRun !== 'local' && ['stopped', 'complete'].includes(session.status);
+      const canResume = !!selRun && selRun !== 'local' && session.status === 'stopped';
       triageHint.textContent = canResume
         ? 'Scan stopped. Resume to keep testing where Smith left off, or run Triage to adjudicate the findings so far.'
         : 'Scan stopped. Run triage to relaunch Smith and have it adjudicate the findings.';

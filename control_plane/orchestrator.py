@@ -744,8 +744,10 @@ def _worker_startup_problem(run_id: str, pid: int, workdir: Path, client: str = 
 
 _WORKER_SNAPSHOT = "worker"
 _ACTIVE_STATUSES = {"starting", "running", "intervention_required"}
-# Ended runs the operator can pick back up: resume respawns the agent + revives it.
-_RESUMABLE_TERMINAL_STATUSES = {"stopped", "complete"}
+# An operator-STOPPED run can be picked back up: resume respawns the agent + revives
+# it. A 'complete' run stays ended (operator finalised it, or a limit fired) — it is
+# deliberately not resumable (see test_complete_on_a_platform_scan_ends_that_scan).
+_RESUMABLE_TERMINAL_STATUSES = {"stopped"}
 
 
 def _save_worker(repo, run_id: str, pid: int) -> None:

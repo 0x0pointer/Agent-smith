@@ -267,7 +267,7 @@ async function removeRun(runId, btn) {
   }
 }
 
-// Resume a scan: an idle run restarts in place; a stopped/complete run is picked
+// Resume a scan: an idle run restarts in place; a stopped run is picked
 // back up (the agent respawns and the run flips back to running). Not
 // destructive, so no confirm — POST /api/runs/<id>/resume, then refresh.
 async function resumeRun(runId, btn) {
@@ -539,9 +539,9 @@ function _renderRuns(rows, total) {
     const removeTitle = isLocal ? 'Clear the local (CLI) scan' : 'Permanently delete this scan';
     const removeBtn =
       `<button type="button" class="runs-remove-btn" data-action="remove-run" data-run-id="${_sessEsc(r.run_id)}" title="${removeTitle}">Remove</button>`;
-    // Resume: an idle run restarts in place; a stopped/complete run is picked
+    // Resume: an idle run restarts in place; a stopped run is picked
     // back up (respawns the agent). Not for the local scan or an active one.
-    const canResume = !isLocal && (st === 'idle' || st === 'stopped' || st === 'complete');
+    const canResume = !isLocal && (st === 'idle' || st === 'stopped');
     const resumeBtn = canResume
       ? `<button type="button" class="runs-resume-btn" data-action="resume-run" data-run-id="${_sessEsc(r.run_id)}" title="Resume this scan">Resume</button>`
       : '';

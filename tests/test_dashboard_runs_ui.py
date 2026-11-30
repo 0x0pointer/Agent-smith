@@ -19,7 +19,10 @@ def test_sessions_tab_can_select_persisted_runs_without_cached_localstorage_toke
     script = (REPO_ROOT / "dashboard" / "js" / "sessions.js").read_text(encoding="utf-8")
 
     assert "api/runs/' + encodeURIComponent(runId) + '/token" in script
-    assert "disabled" not in script
+    # Run selection must never be gated behind a disabled control — it fetches a
+    # per-run token (above) instead of greying the switcher out. The only legitimate
+    # `disabled` use is the async busy-state on the Remove / Resume action buttons.
+    assert "switcher.disabled" not in script
 
 
 def test_new_scan_is_reachable_from_every_tab():
