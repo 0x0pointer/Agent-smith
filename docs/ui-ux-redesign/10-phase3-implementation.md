@@ -110,6 +110,13 @@ From operator review of the running branch:
    count (was `#fff` on a translucent-white chip → tinted chip + dark accent number, red when urgent),
    and `.replay-btn:hover` / `.adj-banner-dismiss` (bright hover tones → dark severity tokens). Verified
    against a real-markup control swatch in both themes.
+6. **Light-mode form-input visibility sweep.** A third class: inputs used `--bg-deep` (`#eeedf6` in
+   light) ≈ the page background, so text fields barely read as fields (and `.cmd-smith-input` hardcoded
+   a near-black fill → dark-on-dark). Fixed **generically** (every `input`/`textarea`/`select`, not
+   per-form): white surface + crisper border + an explicit, clearly-visible placeholder in light. Also
+   set **`color-scheme`** theme-aware (`:root` dark, `[data-theme=light]` light) so native controls —
+   unstyled selects, scrollbars, date pickers, autofill — follow the app theme instead of the OS. Dark
+   mode unchanged except native selects now render dark consistently (previously OS-dependent).
 
 ## Not merged
 
