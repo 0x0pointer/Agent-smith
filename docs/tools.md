@@ -1,6 +1,6 @@
 # MCP Tools Reference
 
-All tools are callable by Claude via MCP. The server exposes **6 consolidated tools** — each dispatches to multiple underlying scanners or actions via its first parameter.
+All tools are callable by Claude via MCP. The server exposes **7 consolidated tools** — each dispatches to multiple underlying scanners or actions via its first parameter.
 
 ---
 
@@ -403,7 +403,7 @@ Record a **proven** exploit chain. Every step's `transition_artifact_id` must ex
 ---
 
 ### `action="diagram"`
-Save a Mermaid diagram to `findings.json`. Rendered in the Topology tab.
+Save a Mermaid diagram to `findings.json` (returned under `diagrams` by `/api/findings`). The dashboard's Topology page that used to show these has been removed.
 
 | Field | Required | Description |
 |---|---|---|

@@ -8,14 +8,17 @@ known-assets vault. For the dashboard REST API see [dashboard-api.md](dashboard-
 
 ## Scan modes
 
-Pass `scan_mode` to `session(action="start")` to change how Smith handles critical findings.
+The scan mode decides whether Smith waits for you. In the New scan wizard it is the **Run fully
+autonomously** checkbox; from a client it is `scan_mode` on `session(action="start")`.
 
-| Mode | How to start | Exploit escalation on critical/high |
+| Mode | How to start | Behaviour |
 |---|---|---|
-| `pentest` *(default)* | `session(action="start", options={target, scan_mode: "pentest"})` | Pauses and asks you before exploiting further (RCE, SQLi extraction, etc.) |
-| `benchmark` | `session(action="start", options={target, scan_mode: "benchmark"})` | Automatically pushes Smith to exploit the full chain — RCE, DB dump, pivot — without waiting for permission |
+| `pentest` *(default)* | Wizard with the checkbox off, or `session(action="start", options={target, scan_mode: "pentest"})` | Pauses for a human decision in ambiguous situations (see HIR below), and asks before exploiting a critical/high finding further (RCE, SQLi extraction, etc.). |
+| `benchmark` | Wizard with **Run fully autonomously** ticked, or `session(action="start", options={target, scan_mode: "benchmark"})` | Fully autonomous. The pauses Smith can resolve itself (auth failure, budget, zero endpoints, unreachable target, repeated tool failure, stuck) become a steering note instead of a pause, and Smith pushes exploitation through the full chain without asking. Runs without a cost / time / call ceiling, like the Thorough and Danger depths. |
 
-> **Everything else is identical.** Both modes enforce all Human Intervention Required (HIR) pauses, cost limits, and depth-enforcement rules. Only the exploit-escalation decision on critical/high findings differs. The dashboard shows a **BENCHMARK** badge in the command center when this mode is active.
+In benchmark mode only two pauses remain: no progress at all, and a policy refusal by the model.
+Depth-enforcement rules apply in both modes. The dashboard shows a **BENCHMARK** badge in the
+command center and an **AUTO** badge on the Scans page.
 
 ---
 
@@ -41,13 +44,21 @@ The dashboard surfaces the HIR reason in the notification with one-tap option bu
 
 ## Smith lifecycle and resilience
 
-The dashboard exposes three operator actions tied to the scan lifecycle:
+The command center exposes the operator actions tied to the scan lifecycle:
 
 | Action | What it does |
 |---|---|
-| **Complete Scan** button | Marks `session.status = complete` and **soft-stops Smith**: the next tool envelope returns `SCAN_COMPLETED`, Smith writes a final summary, and `opencode run` / `claude -p` exits naturally. Resolving any stale HIR after this keeps the terminal status. |
-| **Restart Smith** button | Spawns a fresh non-interactive Smith process. **Auto-detects the right client**: if you launched with OpenCode, the button reads "Restart Smith (opencode)" and spawns `opencode run`; for Claude Code it spawns `claude -p`. The choice persists across restarts. |
-| **Watchdog (background)** | Polls every 60 s. If `session.status == running` but Smith's process is dead, the watchdog auto-restarts Smith — capped at 20 restarts/hour. **MCP-health gate**: the watchdog will not respawn Smith when the MCP SSE server (port 7778) is unreachable, preventing tight respawn loops against a dead backend. **On by default (for headless runs); disable it with `SMITH_WATCHDOG_DISABLED=1` for interactive-terminal runs** so it doesn't ghost-spawn a second Smith while you drive `claude` yourself. |
+| **Complete Scan** button | Ends the scan as `complete`. On a scan started from the platform, that scan's own agent and containers are stopped and the run is marked complete in the database and in its `session.json`; other scans are untouched. On a terminal-driven scan it **soft-stops Smith**: the next tool envelope returns `SCAN_COMPLETED`, Smith writes a final summary, and `opencode run` / `claude -p` exits naturally. Resolving any stale HIR after this keeps the terminal status. |
+| **Force stop** button | Kills the scan's agent now and ends the scan, skipping the adjudication relaunch. Findings are kept. Scoped to the scan it is clicked on, like Complete Scan. |
+| **Resume scan** button | Shown when the scan is open but its agent is not running. Starts a fresh non-interactive agent with the same client and model the scan was started with (`claude -p`, `opencode run`, …), which recovers its position and continues. |
+| **Advance** button | Unlocks the next phase (Exploitation → Coverage sweep → Synthesis) for the open scan. |
+
+What restarts a stopped agent depends on how the scan was started:
+
+| Scan started from | Watched by | Behaviour |
+|---|---|---|
+| The platform (`smith start` → New scan) | **Supervisor** (`control_plane/supervisor.py`), every `SMITH_WORK_POLL_SECONDS` | Classifies each scan as working, dead, wedged or refused. A dead agent with work left is resumed; a wedged one (alive but no progress for 50 min, or one tool running that long) is killed and resumed; a refusal is re-prompted once, then left for you. A slow tool that is still reporting a heartbeat is left alone. At least 90 s between restarts; after 12 restarts in a row without progress it stops and notifies you. A scan bound to a Source is not restarted when it simply stops; it rests until its work queue has an item. Disable with `SMITH_SUPERVISOR_DISABLED=1`. |
+| Your terminal | **Watchdog** (single-scan), every 60 s | By default a stopped scan goes **idle** and waits: nothing is respawned. With `SMITH_AUTO_RESUME=1` the watchdog restarts Smith, capped at 20 restarts/hour, and never while the MCP SSE server (port 7778) is unreachable. Disable the watchdog with `SMITH_WATCHDOG_DISABLED=1` for interactive-terminal runs so it doesn't ghost-spawn a second Smith while you drive `claude` yourself. |
 
 **Container teardown on terminal state.** Reaching any terminal state — a human **Complete Scan**, a force-complete, or an auto `limit_reached` — now **automatically stops the Kali / Metasploit / MobSF containers** so a finished scan leaves no running command-execution (RCE) endpoint behind. This is `stop_pentest_containers()` in `core/session/lifecycle.py`, invoked from `complete()`; it's best-effort and never blocks completion. Opt out with **`SMITH_KEEP_CONTAINERS=1`** (e.g. to inspect a container after the scan).
 

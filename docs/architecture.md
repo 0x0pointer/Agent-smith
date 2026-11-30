@@ -8,18 +8,33 @@ artifacts a scan produces. For the MCP tool reference see [tools.md](tools.md).
 ## How it works
 
 ```
-You (/pentester scan target.com)
-  └── Your LLM (Claude / GPT / Gemini / local …)
-        └── MCP server (python -m mcp_server)
-              ├── Lightweight scanners — docker run --rm (nmap, nuclei, httpx, …)
-              ├── Kali container       — persistent kali-mcp (nikto, sqlmap, ffuf, …)
-              ├── Metasploit container — exploit validation
-              └── FastAPI dashboard    — live findings at localhost:7777
+You (browser)  http://127.0.0.1:7777/#k=<operator_token>
+  └── smith start
+        ├── Postgres                — scans, per-scan snapshots, tokens, work queue
+        └── Platform (dashboard + orchestrator)
+              ├── per scan: one agent (Claude Code / Codex / OpenCode — your choice of model)
+              │     └── its own tool server (MCP)   — own workdir, containers, Docker network
+              │           ├── Lightweight scanners — docker run --rm (nmap, nuclei, httpx, …)
+              │           ├── Kali container       — nikto, sqlmap, ffuf, …
+              │           └── Metasploit container — exploit validation
+              ├── supervisor   — restarts an agent that died or got stuck
+              ├── QA daemon    — depth enforcement, pauses that need you
+              └── work queue   — knowledge-vault updates → one queued item at a time
+
+You (terminal, optional)  claude → /pentester scan target.com
+  └── shared tool server on 127.0.0.1:7778  → same tools, one scan at a time
 ```
+
+`smith start` brings up the database and the platform. Starting a scan in the platform's wizard
+creates a run: the orchestrator (`control_plane/orchestrator.py`) allocates `runs/<run-id>/`, writes
+that run's private MCP configuration, and spawns the chosen client with a start prompt. The client's
+tool server carries `SMITH_RUN_ID` and `SMITH_WORKDIR`, so session state, findings, coverage, logs,
+containers (`smith-<tool>-<run-id>`) and the Docker network (`smith-run-<run-id>`) belong to that run
+alone, and its state is mirrored into the database for the platform pages.
 
 The LLM decides what to run. Each tool's output is aggregated and returned to the model, which interprets the result and chooses the next action — pivoting deeper, skipping dead ends, or finalizing findings. Hard cost / time / call-count limits are enforced server-side. When any limit fires, the tool returns a stop signal and the agent writes the final report.
 
-The default Claude Code and opencode installs register the server over **SSE on `127.0.0.1:7778`** (see `installers/install.sh`, `installers/start-mcp-server.sh`); stdio is only the custom-MCP-client path (`poetry run python -m mcp_server`).
+Two kinds of tool server exist. The installers register a **shared** server over **SSE on `127.0.0.1:7778`** (see `installers/install.sh`, `installers/start-mcp-server.sh`), which serves a scan you drive from a terminal. Each scan started from the platform gets a **private** one: stdio for Claude Code and Codex, SSE on a free port for OpenCode. `poetry run python -m mcp_server` is the stdio path for a custom MCP client.
 
 ---
 
@@ -27,23 +42,26 @@ The default Claude Code and opencode installs register the server over **SSE on 
 
 ```mermaid
 flowchart TD
-    User["You<br/>/pentester · /codebase · /ai-redteam · /threat-modeling"]
-    Agent["Your LLM client<br/>Claude Code · Codex · OpenCode · MCP-capable IDE"]
-    MCP["mcp_server/<br/>5 consolidated tools<br/>scan · kali · http · report · session"]
+    User["You<br/>browser · New scan wizard"]
+    Platform["Platform — smith start<br/>dashboard + orchestrator · localhost:7777<br/>supervisor · QA daemon · work queue"]
+    DB[("Postgres<br/>127.0.0.1:55432<br/>runs · snapshots · tokens · work queue")]
+    Agent["Agent, one per scan<br/>Claude Code · Codex · OpenCode"]
+    MCP["mcp_server/, one per scan<br/>7 consolidated tools<br/>scan · kali · http · transform · redteam · report · session"]
     Docker["Docker containers<br/>ephemeral --rm · 2 GB RAM · 1.5 CPU<br/>nmap · nuclei · httpx · ffuf · semgrep · trufflehog"]
     Kali["Kali Linux container<br/>persistent · port 5001<br/>nikto · sqlmap · hydra · testssl · garak"]
     Msf["Metasploit container<br/>persistent · port 5002"]
     Core["core/<br/>session · logger · findings · cost · coverage · api_server"]
-    Dashboard["FastAPI dashboard<br/>localhost:7777<br/>Findings · Topology · Components · Coverage · Threat Model · Logs"]
     Target["Target<br/>URL · IP range · codebase"]
 
-    User -->|slash command| Agent
-    Agent -->|MCP over SSE · 127.0.0.1:7778| MCP
+    User -->|operator token| Platform
+    Platform --- DB
+    Platform -->|spawns · resumes · stops| Agent
+    Agent -->|MCP · private server per scan| MCP
     MCP --> Docker
     MCP --> Kali
     MCP --> Msf
     MCP --> Core
-    Core --> Dashboard
+    Core -->|run state| DB
     Docker -->|raw output| Target
     Kali  -->|raw output| Target
     Msf   -->|raw output| Target
@@ -57,7 +75,7 @@ flowchart TD
 ## Project layout
 
 ```
-mcp_server/              MCP tool layer — 6 consolidated tools (LLM-callable)
+mcp_server/              MCP tool layer — 7 consolidated tools (LLM-callable)
   __main__.py            entry point  →  python -m mcp_server
   _app.py                FastMCP singleton + shared helpers (_run, _clip)
   scan_tools/            scan()    — nmap · naabu · httpx · nuclei · ffuf · spider
@@ -67,6 +85,7 @@ mcp_server/              MCP tool layer — 6 consolidated tools (LLM-callable)
                                       handlers_code · handlers_mobile · handlers_exploit)
   kali_tools.py          kali()    — freeform commands in the Kali container
   transform_tools.py     transform() — pure-Python payload crafting (engine in transforms/)
+  redteam_tools.py       redteam() — manual-layer AI red-team engine (engine in redteam/)
   http_tools.py          http()    — raw HTTP requests + PoC saving
   report_tools/          report()  — findings · diagrams · notes · dashboard · coverage (package)
   session_tools/         session() — scan lifecycle · Kali infra · codebase target (package)
@@ -79,9 +98,23 @@ mcp_server/              MCP tool layer — 6 consolidated tools (LLM-callable)
     artifacts.py         Raw output storage with artifact_id generation
     state.py             Scan-engine state helpers
 
+control_plane/           The platform behind `smith start`
+  orchestrator.py        Starts / stops the database and dashboard; creates, resumes and ends runs;
+                         per-run workdir, MCP config and agent spawn
+  supervisor.py          Recovers a run whose agent died, got stuck or refused
+  work_queue.py          Source updates → queued work items, one at a time per idle run
+  agents.py              Which clients and models the wizard offers
+smith_cli.py             `smith start | status | stop`
+docker-compose.yml       The platform's Postgres
+
 core/                    Server infrastructure (packages)
   session/               Scan scope, depth presets, hard limits, scan_mode, known_assets, setup gates
   api_server/            FastAPI web server (dashboard + REST API) — serve.py · smith/ · routes/ · mermaid.py
+  db/                    Control-plane database (runs, per-run snapshots, dashboard tokens, work items)
+  run_context.py         Which run this process belongs to (SMITH_RUN_ID) → container / network names
+  run_heartbeat.py       Per-run progress heartbeat read by the supervisor
+  dashboard_auth.py      Operator and per-run bearer tokens
+  sources.py · source_vaults.py · knowledge_brain.py   Source registry, notes vaults, the Brain
   graph/                 Knowledge-graph world-model (build · chains · model · paths · primitives · views)
                          — backs report(action='chain', type='suggest')
   coverage/              Endpoint × technique coverage matrix (artifact_id enforced)
@@ -106,8 +139,9 @@ tools/                   Docker tool definitions + runners
 skills/                  Slash command definitions (git submodule)
                          35+ skills covering recon → exploit → report → remediate
 
-dashboard/               Dashboard SPA (index.html + js/ + tabs/)
-threat-model/            Threat model reports (auto-displayed in the dashboard)
+dashboard/               Platform SPA (index.html + js/ + tabs/)
+runs/                    One folder per scan started from the platform (session, findings, logs, artifacts)
+threat-model/            Threat model reports (also filed as an informational finding)
 tests/                   pytest suite
 logs/                    Session logs
 pocs/                    Saved proof-of-concept HTTP requests
@@ -117,6 +151,9 @@ installers/
   install.sh                     Claude Code installer
   install_codex.sh               Codex installer
   install_opencode.sh            OpenCode installer (BYO LLM)
+  install.ps1 · install_*.ps1    Windows / PowerShell installers
+  install-smith-cli.sh / .ps1    Puts the `smith` launcher on PATH (called by every installer)
+  start-mcp-server.sh            start | stop | restart | status of the shared tool server (:7778)
   uninstall.sh                   Remove MCP config and installed skills
   opencode-pentest-recovery.mjs  Compaction recovery plugin for OpenCode
 
@@ -128,16 +165,16 @@ AGENTS.md                        Codex project instructions
 
 ## What you get out
 
-Every scan produces a structured set of artifacts you can hand to a developer, a manager, or a vendor on day one:
+Every scan produces a structured set of artifacts you can hand to a developer, a manager, or a vendor on day one. The paths below are relative to the scan's own folder: `runs/<run-id>/` for a scan started from the platform, the repo root for a scan driven from a terminal.
 
 | Artifact | Where | What it's for |
 |---|---|---|
-| `findings.json` | repo root | Machine-readable findings + diagrams |
-| `pocs/*.http` | repo root | Raw HTTP PoCs (open in Burp Repeater) |
-| Live dashboard | `localhost:7777` | Findings, Topology, Components, Coverage, Threat Model, Logs |
-| Coverage matrix | dashboard tab | Endpoint × technique tracking — proves what you tested |
+| `findings.json` | scan folder | Machine-readable findings + diagrams |
+| `pocs/*.http` | scan folder | Raw HTTP PoCs (open in Burp Repeater) |
+| Platform | `localhost:7777` | Across scans: Home, Scans, All findings, Apps, Knowledge. Per scan: Findings, Coverage, Tool Results, Operator Actions, Skills, World Model, Timeline, Logs, Session Log. Findings export as Markdown, CSV or JSON. |
+| Coverage matrix | Coverage page | Endpoint × technique tracking — proves what you tested |
 | Code patches | inline edits | One per finding, generated by `/remediate` |
-| Threat model | `threat-model/*.md` | PASTA + STRIDE write-up + diagrams |
+| Threat model | `threat-model/*.md` + an informational finding | PASTA + STRIDE write-up + diagrams, rendered on the finding's page |
 | CVE packages | via `/request-cves` | MITRE form, GHSA draft, vendor email, full disclosure |
 | Session log | `logs/pentest.log` | Full audit trail of what the agent decided and why |
 | QA state | `qa_state.json` | Live QA alerts, steering directives, and Smith's acknowledgements |

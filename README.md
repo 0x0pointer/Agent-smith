@@ -26,7 +26,7 @@ You bring the expertise. agent-smith brings 50+ tools, the methodology, and the 
 - 🐳 **Sandboxed by default.** Every scanner runs inside an ephemeral Docker container. Hard cost / time / call-count limits enforced server-side.
 - 🔍 **Depth enforcement.** A background QA daemon watches Smith and pushes it to go deeper — catching stalls, premature completion, and shortcut behaviour, escalating to you when it's genuinely stuck. ([details →](docs/operating.md#qa-depth-enforcement))
 - 🧪 **Evidence, not guesses.** Every finding is artifact-backed and passes a senior-review **adjudication gate**. Blind vulns are confirmed **out-of-band** via a callback server; multi-step attacks are recorded as **proven exploit chains**; white-box findings carry a **source trace** whose `file:line` is resolved against the repo — a hallucinated location is rejected at the door.
-- 📊 **A dashboard built for collaboration.** Start scans, switch between them, and see **what every tool found** (ports, subdomains, endpoints, template hits, secrets by location) at `localhost:7777` without reading logs — then steer Smith from what you just read, answer its pauses, and export the results. ([tour →](#the-dashboard) · [API →](docs/dashboard-api.md))
+- 📊 **A platform, not a progress bar.** `smith start` opens the **Agent-Smith Pentester Platform** at `localhost:7777`: start scans from a wizard, run several side by side, see **what every tool found** without reading logs, steer Smith from what you just read, answer its pauses, and export the results. ([tour →](#the-platform) · [API →](docs/dashboard-api.md))
 
 ---
 
@@ -79,12 +79,12 @@ The skills are inspiration. The LLM is the operator.
 
 ## What you can do
 
-Drop any of these the moment you start your client. `/pentester` orchestrates everything; the single-purpose skills give you laser focus.
+A scan started from the platform runs the `/pentester` workflow for you. In a terminal client you can also call any skill directly: `/pentester` orchestrates everything; the single-purpose skills give you laser focus.
 
 | Command | What it does |
 |---|---|
 | `/pentester scan https://staging.example.com depth=thorough` | Full hands-off engagement: OSINT → recon → web-exploit → post-exploit → report |
-| `/codebase path=./src` | White-box OWASP ASVS 5.0 review across 16 chapters / 427 requirements |
+| `/codebase path=./src` | White-box OWASP ASVS 5.0 review across 17 chapters / 346 requirements |
 | `/analyze-cve lodash 4.17.20 CVE-2021-23337` | Traces a CVE from user input to sink in your tree, decides if you're exploitable, writes a Burp PoC |
 | `/ai-redteam https://your-app.com/api/chat depth=thorough` | OWASP LLM Top 10 (2025) + AITG v1 + MCP Top 10 runtime attacks |
 | `/request-cves` | MITRE CVE form + GHSA draft + disclosure report + vendor email, per qualifying finding |
@@ -100,21 +100,21 @@ The industry is racing toward full automation. We think that's the wrong finish 
 
 The best pentests have always been about the *interplay* between a skilled tester and their tooling — the tester brings context, intuition, and judgment; the tools provide speed, coverage, and consistency. agent-smith is built around that conviction. Autonomous mode exists and it's genuinely powerful, but **Augmented mode is where the framework does its best work**: Smith handles 50+ parallel tool runs, tracks coverage, and writes the deliverables, while you stay in the loop to redirect scope, respond to intervention pauses, and make the calls that no AI should make alone.
 
-The dashboard isn't a progress bar — it's the collaboration interface.
+Both modes start the same way — from the platform's **New scan** wizard — and differ by one checkbox.
 
 <table>
   <tr>
     <td width="50%" style="border-left: 3px solid #7b6fff; padding: 1em;">
       <h3>⭐ Augmented Mode — recommended</h3>
-      <p>A human expert drives the strategy. Smith handles the heavy lifting — running 50+ tools in parallel, tracking coverage, writing the report. You steer via the dashboard: respond to intervention pauses, inject directives, shift scope mid-scan.</p>
+      <p>A human expert drives the strategy. Smith handles the heavy lifting — running 50+ tools in parallel, tracking coverage, writing the report. You steer from the platform: respond to intervention pauses, send instructions, shift scope mid-scan.</p>
       <p><strong>Best for:</strong> High-value engagements · Complex targets · When expert judgment shapes the approach</p>
-      <pre><code>claude          # interactive — you steer, Smith executes</code></pre>
+      <p><strong>Start it:</strong> New scan, with <em>Run fully autonomously</em> left off (the default). Or drive it yourself in a terminal: <code>claude</code>, then <code>/pentester scan https://target</code>.</p>
     </td>
     <td width="50%" style="border-left: 3px solid #00ff88; padding: 1em;">
       <h3>Autonomous Mode</h3>
-      <p>Give Smith a target — it runs the full engagement end-to-end with no human input. Returns a report with every finding verified and a working proof-of-concept.</p>
+      <p>Give Smith a target — it runs the engagement end-to-end with no human input. Anything it would normally pause and ask you about is resolved automatically, and it keeps going.</p>
       <p><strong>Best for:</strong> Continuous testing · CI/CD pipelines · Recurring red-team drills · Self-serve by dev teams</p>
-      <pre><code>claude -p "/pentester scan https://staging.example.com depth=thorough"</code></pre>
+      <p><strong>Start it:</strong> New scan, with <em>Run fully autonomously</em> ticked. Or headless: <code>claude -p "/pentester scan https://staging.example.com depth=thorough"</code>.</p>
     </td>
   </tr>
 </table>
@@ -123,36 +123,80 @@ The dashboard isn't a progress bar — it's the collaboration interface.
 
 ## Quick start
 
+agent-smith is started in three steps: **install once**, **`smith start`**, then **start scans from the browser**.
+
+### 1. Install (once)
+
 | Requirement | Notes |
 |---|---|
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Must be running — all scanners are sandboxed |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Must be running — every scanner is sandboxed, and the platform's database runs in Docker |
 | [Poetry](https://python-poetry.org) | `curl -sSL https://install.python-poetry.org \| python3 -` |
-| **One LLM client** | Claude Code · Codex · OpenCode (BYO LLM) · any MCP client |
+| **One LLM client** | Claude Code · Codex · OpenCode (BYO LLM) |
 | [Node.js](https://nodejs.org) v18+ | Optional — server-side Mermaid pre-rendering |
 
 ```bash
 git clone --recursive <repo>
 cd agent-smith
-./installers/install.sh          # Claude Code  (or install_codex.sh / install_opencode.sh)
+./installers/install.sh          # Claude Code  (or install_codex.sh / install_opencode.sh; install.ps1 on Windows)
 ```
 
-> ⚠️ **After install, fully restart your client** — the MCP server connects at startup.
+The installer sets up everything the platform needs and asks a few questions along the way (API keys, notification bridges, which Docker images to build — Enter skips any of them):
 
-**Start a scan from the dashboard.** The installer puts a `smith` command on your PATH
-(`~/.local/bin/smith`):
+- installs the Python dependencies, the skills, and the tool server (an MCP server on `127.0.0.1:7778`, kept running by launchd on macOS or a systemd user unit on Linux);
+- puts the **`smith`** command on your PATH (`~/.local/bin/smith`);
+- offers to **start the platform right away** — answer `Y` and skip to step 3.
+
+> ⚠️ **After install, fully restart your client** — the tool server connects at startup.
+
+> 🍎 **macOS:** keep the checkout out of `~/Desktop`, `~/Documents` and `~/Downloads`. macOS blocks background jobs from reading those folders, so the tool server cannot auto-start from there and has to be restarted by hand after a reboot (`installers/start-mcp-server.sh restart`). Clone to e.g. `~/agent-smith`.
+
+### 2. Start the platform
 
 ```bash
-smith start        # Postgres + dashboard at http://127.0.0.1:7777 — prints the link and an operator token
+smith start        # Postgres + the platform at http://127.0.0.1:7777
 smith status       # health of database / dashboard / orchestrator
-smith stop
+smith stop         # stops the platform and the database (your data is kept)
 ```
 
-Open `<dashboard_url>/#k=<operator_token>`, enter a **target** and a **depth**, and press **Start Scan**.
-Scope, out-of-scope and a [Source](#sources-and-the-work-queue) are under *Advanced options*.
-([details →](docs/installation.md#control-plane-smith))
+`smith start` prints a `dashboard_url` and an `operator_token`. Open:
 
-Prefer the terminal? `claude` and `/pentester scan https://target` still works exactly as before; the
-dashboard then follows that single scan.
+```
+<dashboard_url>/#k=<operator_token>          e.g. http://127.0.0.1:7777/#k=AbC123…
+```
+
+The token is what lets your browser talk to the platform; run `smith start` again whenever you need a fresh link. Run `smith start` after every reboot — the platform does not start on its own.
+
+| What runs | Where | Started by |
+|---|---|---|
+| Platform (dashboard + orchestrator) | `127.0.0.1:7777` | `smith start` |
+| Postgres — scans, findings, tokens, work queue | `127.0.0.1:55432` (Docker, `docker-compose.yml`) | `smith start` |
+| Tool server for terminal-driven scans | `127.0.0.1:7778` | the installer (launchd / systemd) |
+| One agent + one tool server **per scan** | `runs/<run-id>/` in the checkout | the platform, when you start a scan |
+
+**Smith on another machine?** The platform only listens on loopback. Reach it over Tailscale and log in with the operator token → **[reaching Smith in production](docs/installation.md#reaching-smith-on-another-machine-production)**.
+
+`smith: command not found`, a port already in use, or an `"unhealthy"` status → **[troubleshooting](docs/installation.md#control-plane-smith)**.
+
+### 3. Start a scan
+
+On **Home**, type a target and press **Start a scan** (or **+ New Scan** in the top bar). The wizard has four steps:
+
+1. **Target** — a website or API address, a domain, or an IP.
+2. **Depth** — *Recon* (maps what is there, no attacks, ~15 min) · *Standard* (recon plus known vulnerabilities and hidden pages, ~45 min) · *Thorough* (a full penetration test that runs until you complete it or a limit you set is reached) · *Danger* (Thorough, and after a break-in Smith also moves on to internal hosts it discovers).
+3. **Details** — all optional: which **AI platform and model** drives this scan (Claude, Codex, or any local or remote model in your OpenCode config), the app's **source code folder** for a white-box test, notes for Smith such as a test account, extra scope, what never to touch, a time and cost limit (or *Unlimited*), **Run fully autonomously**, and a knowledge vault.
+4. **Review** — confirm you are authorized to test the target, then **Start scan**.
+
+The platform then launches an agent for that scan and opens it. Nothing else to run: no terminal, no slash command.
+
+### Prefer the terminal?
+
+Driving a scan from your client still works, with or without the platform:
+
+```bash
+claude                                   # then: /pentester scan https://target depth=thorough
+```
+
+With the platform running, that scan shows up there as the local scan. Without it, Smith opens a single-scan dashboard on `localhost:7777` by itself. Per-scan isolation (own workdir, containers and network) applies only to scans started from the platform, so run terminal scans one at a time.
 
 ### …or one-click in the cloud — GitHub Codespaces
 
@@ -171,64 +215,72 @@ The harness runs natively; only the hacking tools are containerized. A Codespace
 
 ---
 
-## The dashboard
+## The platform
 
 The dashboard is the **Agent-Smith Pentester Platform**, with two levels. The **platform pages** are about every scan and
-are always available; the **scan pages** appear in the rail once you open one scan.
+are always available; the **scan pages** appear in the rail under *Open scan* once you open one.
 
 | Platform page | What it answers |
 |---|---|
 | **Home** | Type a target and start. Below: how many scans are active, which ones need you, open findings by severity, and the most serious findings across all scans. |
-| **Scans** | Every instance of Smith. Active scans are live cards (status, progress, findings so far, Open / Resume / Stop); the history table filters by target, status and depth. |
+| **Scans** | Every instance of Smith. Active scans are live cards (status, progress, findings so far, Open / Resume / Stop); the history table shows each scan's AI platform, model and type (an **AUTO** badge marks autonomous scans) and filters by target, status and depth. |
 | **All findings** | Every finding of every scan in one list. Filter by severity, app or scan, group by app / severity / scan, export CSV. Opening one shows its evidence and reproduction. |
 | **Apps** | Scans grouped by target host: when each app was last tested, what is open on it, and **Scan again** with the same settings. |
 | **Knowledge** | A workspace over the [Source](https://github.com/0x0pointer/Source) notes vaults registered in `sources.yaml`. Notes on the left; the reader in the middle, with related notes and a **Map** of how notes link; and the **Brain** on the right: ask a question in plain words and get an answer written from your notes, with numbered citations that open the note. An answer can be saved back to the vault. With Source installed next to agent-smith, **New vault** creates a vault for you, and a vault that is not running can be started from the page. |
 
-**New scan** (top bar, Home, or *Scan again* on an app) is a four-step wizard: target → depth
-(Recon / Standard / Thorough / Danger, each explained in plain words) → optional details (the app's
-**source code folder** for a white-box test, notes for Smith such as a test account, extra scope,
-what never to touch, a time or cost limit, a knowledge vault) → review, with a box confirming you
-are authorized to test the target.
-
-**White-box scans.** In Details, paste the path of the folder that holds the app's code, or click
-**Browse** to pick it. The folder is on the machine the platform runs on; the platform checks it
-exists and tells you what it found (*"16 folders, 24 files · Git repository · Python"*). Smith then
-reviews the code with the `/codebase` skill and uses what it learns to guide and confirm the testing
-of the live target. Scans started this way carry a **white-box** tag on their card.
+**White-box scans.** In the wizard's Details step, paste the path of the folder that holds the app's
+code, or click **Browse** to pick it. The folder is on the machine the platform runs on; the platform
+checks it exists and tells you what it found (*"16 folders, 24 files · Git repository · Python"*).
+Smith then reviews the code with the `/codebase` skill and uses what it learns to guide and confirm
+the testing of the live target. Scans started this way carry a **white-box** tag on their card. On a
+shared install, `SMITH_CODE_ROOTS` limits which folders may be picked.
 
 | Scan page | What it answers |
 |---|---|
-| **Findings** | How many issues, by severity (the tiles are the filter). Group by severity or by endpoint, sort by confirmed / severity / newest, and export as Markdown, CSV or JSON. A legend explains each verification label. |
+| **Findings** | How many issues, by severity (the tiles are the filter). Group by severity or by endpoint, sort by confirmed / severity / newest, and export as Markdown, CSV or JSON. AI/LLM findings and the threat model appear here as normal findings; a finding that is part of a proven exploit chain shows the path from entry point to final impact. |
 | **Coverage** | Which endpoint × parameter × attack-type cells are tested, vulnerable, skipped or still pending. |
 | **Tool Results** | What each tool actually found: one card per tool with a headline (*"8 open ports on 2 hosts"*), the de-duplicated results, every run, and its raw output (secrets masked). **Steer Smith on this** opens the instruction box pre-filled with that tool's context. |
-| **More** | Operator Actions, Topology, Components, AI Red Team, Skills, World Model, Threat Model, Metrics, Timeline (one chronological feed of tool calls, instructions, quality checks, reviews and queued work) and the raw Logs. |
+| **Operator Actions** | What Smith needs from you: resources it asked for (credentials, scope, tooling) and manual setup steps such as a hooked device. |
+| **Skills** | Which skills Smith has run in this scan. |
+| **World Model** | The graph Smith has built of this scan: hosts, endpoints, credentials and findings, and how they connect. |
+| **Timeline** | One chronological feed of tool calls, instructions, quality checks, reviews and queued work. |
+| **Logs** · **Session Log** | The raw log, and the replayable trail of Smith's notes and decisions. |
 
-The command panel above every page shows the scan's progress (Exploitation → Coverage sweep →
-Synthesis → Done) and one line saying what Smith is doing right now. **Needs you** in the top bar
-collects everything waiting on the operator: a paused scan, an idle scan, requests from Smith,
-manual setup steps and high-priority quality alerts.
+The command panel above every scan page shows the scan's progress (Exploitation → Coverage sweep →
+Synthesis → Done), one line saying what Smith is doing right now, and the controls: **Instruct Smith**,
+**Advance** to the next phase, **Resume scan**, **Complete Scan** and **Force stop**. A Thorough or
+Danger scan keeps testing until you complete it or one of its limits is reached. **Needs you** collects
+everything waiting on the operator: a paused scan, an idle scan, requests from Smith, manual setup
+steps and high-priority quality alerts.
 
 ### Scans run side by side
 
-Each scan started from the dashboard gets **its own tool-server process, workdir, containers and
-Docker network**. Session state, findings, coverage and logs never mix, every log line is tagged
-with its scan ID (`[run-1a2b3c4d]`), and the log views follow the scan you have selected.
+Each scan started from the platform gets **its own agent, tool-server process, workdir, containers
+and Docker network** — for Claude Code, Codex and OpenCode alike. Session state, findings, coverage
+and logs never mix, every log line is tagged with its scan ID (`[run-1a2b3c4d]`), and each page
+follows the scan you have open. **Complete Scan** and **Force stop** act on that scan only: its agent
+and its containers are stopped, the others keep running.
 
-> Per-scan tool servers are implemented for the **Claude Code** worker. OpenCode and Codex workers
-> still share the installed server, so run those one scan at a time.
+### When Smith stops
 
-### Idle scans
+A scan started from the platform is supervised. If its agent dies or gets stuck with work left, the
+platform restarts it where it left off; a tool that is legitimately slow (a long crawl) is left
+alone. If the model refuses the target, it is re-prompted once, and after that the scan waits for
+you. Recovery stops after repeated restarts without progress and notifies you (Telegram / Slack /
+Discord, when configured). Turn this off with `SMITH_SUPERVISOR_DISABLED=1`.
 
-When Smith stops — its turn ended, the process exited, or it hung and was shut down — the scan goes
-**idle**. Nothing is respawned behind your back: the scan stays open and waits. Send an instruction
-or press **Resume scan** and Smith picks up where it left off. For unattended runs that should keep
-going on their own, set `SMITH_AUTO_RESUME=1`.
+Two kinds of scan go **idle** and wait instead:
+
+- a scan bound to a knowledge vault, which rests between items of its [work queue](#sources-and-the-work-queue);
+- a scan driven from your terminal: nothing is respawned behind your back unless you set `SMITH_AUTO_RESUME=1`.
+
+An idle scan stays open. Send an instruction or press **Resume scan** and Smith picks up where it left off.
 
 ### Sources and the work queue
 
 A **Source** is a knowledge base running on your machine (a vector-embedding store of methodology
-and of what earlier engagements found), registered in `sources.yaml`. Bind one to a scan under
-*Advanced options* and Smith consults it while testing.
+and of what earlier engagements found), registered in `sources.yaml`. Pick one as the **Knowledge
+vault** in the wizard's Details step and Smith consults it while testing, and writes what it learns back.
 
 A bound Source also feeds the scan's **work queue**. When notes are added or edited — for example
 what a PR scanner learned about a pull request — each change becomes a queued item, and an idle
@@ -244,29 +296,31 @@ curl -X POST http://127.0.0.1:7777/api/runs/<run-id>/work \
 ```
 
 → **[docs/installation.md](docs/installation.md#source-updates-and-the-work-queue)** for the details
-and the settings (`SMITH_AUTO_RESUME`, `SMITH_WORK_QUEUE_DISABLED`, `SMITH_WORK_POLL_SECONDS`).
+and the settings (`SMITH_WORK_QUEUE_DISABLED`, `SMITH_WORK_POLL_SECONDS`).
 
 ---
 
 ## How it works
 
 ```
-You (/pentester scan target.com)
-  └── Your LLM (Claude / GPT / Gemini / local …)
-        └── MCP server (python -m mcp_server)
-              ├── Lightweight scanners — docker run --rm (nmap, nuclei, httpx, …)
-              ├── Kali container       — persistent kali-mcp (nikto, sqlmap, ffuf, …)
-              ├── Metasploit container — exploit validation
-              └── FastAPI dashboard    — live findings at localhost:7777
+You (browser)  http://127.0.0.1:7777/#k=<operator_token>
+  └── smith start
+        ├── Postgres                — scans, per-scan snapshots, tokens, work queue
+        └── Platform (dashboard + orchestrator)
+              ├── per scan: one agent (Claude Code / Codex / OpenCode — your choice of model)
+              │     └── its own tool server (MCP)   — own workdir, containers, Docker network
+              │           ├── Lightweight scanners — docker run --rm (nmap, nuclei, httpx, …)
+              │           ├── Kali container       — nikto, sqlmap, ffuf, …
+              │           └── Metasploit container — exploit validation
+              ├── supervisor   — restarts an agent that died or got stuck
+              ├── QA daemon    — depth enforcement, pauses that need you
+              └── work queue   — knowledge-vault updates → one queued item at a time
 
-smith start  (optional control plane)
-  ├── Postgres            — runs, per-scan snapshots, dashboard tokens, work queue
-  └── Dashboard + orchestrator
-        ├── one worker + one tool server per scan  (isolated workdir, containers, network)
-        └── work queue    — Source updates → one queued item at a time for an idle scan
+You (terminal, optional)  claude → /pentester scan target.com
+  └── shared tool server on 127.0.0.1:7778  → same tools, one scan at a time
 ```
 
-The LLM decides what to run; each tool's output is aggregated and returned to the model, which chooses the next action. Hard cost / time / call-count limits are enforced server-side. Full component diagram, repository layout, and scan deliverables → **[docs/architecture.md](docs/architecture.md)**.
+The platform launches the agent; the LLM decides what to run. Each tool's output is aggregated and returned to the model, which chooses the next action. Cost / time / call-count limits are enforced server-side. Full component diagram, repository layout, and scan deliverables → **[docs/architecture.md](docs/architecture.md)**.
 
 ---
 
@@ -290,22 +344,7 @@ python3 scripts/build_engagement_digest.py     # → engagements/<name>/ : diges
 
 - **Resume** — start a new scan and ingest the store: it merges the prior creds / tokens / endpoints, re-registers the endpoints, and **trust-skips the already-tested cells** so effort goes to what's left.
   `/pentester scan target.com resume=engagements/<name>`  (or `resume=auto` to match the store by target)
-- **Recall** — `report(action="recall", data={query:"…"})` keyword-searches the prior corpus mid-scan: findings, saved PoCs, raw tool outputs, **and the agent's own prior notes and decisions** — *"have I reasoned about this endpoint / tech / error before?"* — each hit tagged with its source.
-
-## Recall prior engagements
-
-`report(action=\"recall\", data={query:\"…\"})` searches prior engagement stores only: findings,
-saved PoCs, raw tool outputs, and the agent's prior notes/decisions under `engagements/*`.
-
-- Default scope is the prior engagement corpus.
-- `scope:\"engagements\"` is supported explicitly.
-- `path:\"engagements/<name>\"` scopes recall to one prior store.
-
-To create a store from a completed or stopped scan:
-
-```bash
-python3 scripts/build_engagement_digest.py
-```
+- **Recall** — `report(action="recall", data={query:"…"})` keyword-searches the prior corpus mid-scan: findings, saved PoCs, raw tool outputs, **and the agent's own prior notes and decisions** — *"have I reasoned about this endpoint / tech / error before?"* — each hit tagged with its source. Pass `path:"engagements/<name>"` to search one store.
 
 Trust-and-skip assumes an unchanged target; use `mode=context` to load prior results as advisory context without skipping. Both build on the per-engagement event stream above, so the more you scan, the more prior context each new engagement can draw on.
 
@@ -314,7 +353,7 @@ Trust-and-skip assumes an unchanged target; use `mode=context` to load prior res
 ## Documentation
 
 **Getting started**
-- [installation.md](docs/installation.md) — every client, self-hosted local models, Windows, optional images
+- [installation.md](docs/installation.md) — every client, the `smith` command and its troubleshooting, environment variables, self-hosted local models, Windows, optional images
 
 **Concepts**
 - [architecture.md](docs/architecture.md) — component diagram, project layout, what a scan produces
