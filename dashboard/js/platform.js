@@ -70,7 +70,7 @@ function pfLocalRun() {
   if (!local) return null;
   return {
     run_id: local.run_id, target: local.target, status: local.status, depth: local.depth,
-    created_at: local.created_at, updated_at: local.updated_at,
+    created_at: local.created_at, updated_at: local.updated_at, local: true,
   };
 }
 
@@ -150,7 +150,7 @@ function _pfRunCard(run, compact) {
   const needs = (run.needs_you || []).map(n => `<li>${esc(n)}</li>`).join('');
   const id = esc(run.run_id);
   const actions = [`<button type="button" class="btn btn-primary btn-sm" data-pf-action="open-run" data-run-id="${id}">Open</button>`];
-  if (!run.local && run.status === 'idle') {
+  if (!run.local && (run.status === 'idle' || run.status === 'stopped' || run.status === 'complete')) {
     actions.push(`<button type="button" class="btn btn-secondary btn-sm" data-pf-action="resume-run" data-run-id="${id}">Resume</button>`);
   }
   if (!run.local && !compact) {
@@ -491,8 +491,8 @@ function _pfSyncFindingControls() {
 
 // ── New Scan wizard ──────────────────────────────────────────────────────────
 const _WIZ_DEPTHS = {
-  recon: 'Recon · about 15 min',
-  standard: 'Standard · about 45 min',
+  recon: 'Recon',
+  standard: 'Standard',
   thorough: 'Thorough · runs until you stop it',
   danger: 'Danger · thorough, plus internal hosts',
 };

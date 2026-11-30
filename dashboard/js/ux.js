@@ -72,6 +72,57 @@ function confirmAction(opts) {
   });
 }
 
+// Styled in-page prompt (replaces native prompt()). Resolves to the entered
+// string on confirm (may be ''), or null on cancel/Escape/backdrop — the same
+// contract as window.prompt(). opts: {title, body, placeholder, value,
+// confirmLabel, danger}. Cmd/Ctrl+Enter also confirms.
+function promptAction(opts) {
+  opts = opts || {};
+  const dlg = document.getElementById('prompt-dialog');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    const m = (opts.title ? opts.title + '\n\n' : '') + (opts.body || '');
+    return Promise.resolve(window.prompt(m, opts.value || ''));
+  }
+  const title = document.getElementById('prompt-title');
+  const body = document.getElementById('prompt-text');
+  const field = document.getElementById('prompt-input');
+  const ok = document.getElementById('prompt-ok');
+  const cancel = document.getElementById('prompt-cancel');
+  title.textContent = opts.title || 'Add a note';
+  body.textContent = opts.body || '';
+  body.style.display = opts.body ? '' : 'none';
+  field.value = opts.value || '';
+  field.placeholder = opts.placeholder || '';
+  ok.textContent = opts.confirmLabel || 'Submit';
+  ok.className = 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary');
+  return new Promise(resolve => {
+    let done = false;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      ok.removeEventListener('click', onOk);
+      cancel.removeEventListener('click', onCancel);
+      dlg.removeEventListener('close', onClose);
+      dlg.removeEventListener('click', onBackdrop);
+      field.removeEventListener('keydown', onKey);
+      if (dlg.open) dlg.close();
+      resolve(value);
+    };
+    const onOk = () => finish(field.value);
+    const onCancel = () => finish(null);
+    const onClose = () => finish(null);                   // Escape
+    const onBackdrop = ev => { if (ev.target === dlg) finish(null); };
+    const onKey = ev => { if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); finish(field.value); } };
+    ok.addEventListener('click', onOk);
+    cancel.addEventListener('click', onCancel);
+    dlg.addEventListener('close', onClose);
+    dlg.addEventListener('click', onBackdrop);
+    field.addEventListener('keydown', onKey);
+    dlg.showModal();
+    field.focus();
+  });
+}
+
 // ── Scan progress ────────────────────────────────────────────────────────────
 const _SCAN_STEPS = [
   { key: 'exploit',   label: 'Exploitation',   help: 'Deep testing of the most promising attack paths.' },

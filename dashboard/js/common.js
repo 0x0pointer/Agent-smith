@@ -78,6 +78,7 @@
 
   function switchTab(name) {
     _activeTab = name;
+    if (typeof closeRailDrawer === 'function') closeRailDrawer();
     // Match by id, not by position: the rail's visual order is free to change.
     document.querySelectorAll('.tab-btn').forEach(b => {
       b.classList.toggle('active', b.id === 'tab-btn-' + name);
@@ -162,6 +163,34 @@
     });
   }
   window.toggleRailGroup = toggleRailGroup;
+
+  // ── Mobile nav drawer (<=720px): the rail is off-canvas; a hamburger opens it ──
+  function toggleRailDrawer(force) {
+    const rail = document.getElementById('rail');
+    const scrim = document.getElementById('rail-scrim');
+    const ham = document.getElementById('rail-hamburger');
+    if (!rail) return;
+    const open = (force === undefined) ? !rail.classList.contains('open') : !!force;
+    rail.classList.toggle('open', open);
+    if (scrim) scrim.classList.toggle('show', open);
+    if (ham) ham.setAttribute('aria-expanded', open ? 'true' : 'false');
+    document.body.classList.toggle('rail-open', open);
+  }
+  function closeRailDrawer() { toggleRailDrawer(false); }
+  window.toggleRailDrawer = toggleRailDrawer;
+  window.closeRailDrawer = closeRailDrawer;
+  // Esc closes the drawer
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeRailDrawer(); });
+
+  // ── Light / dark theme toggle (persisted; restored flash-free in <head>) ──
+  function toggleTheme() {
+    const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    document.documentElement.setAttribute('data-theme', cur);
+    try { localStorage.setItem('smith-theme', cur); } catch (e) {}
+    const bt = document.getElementById('theme-toggle');
+    if (bt) bt.setAttribute('aria-pressed', cur === 'light' ? 'true' : 'false');
+  }
+  window.toggleTheme = toggleTheme;
   window._initRailGroups = _initRailGroups;
 
   // ── HIR panel ────────────────────────────────────────────────────────────
@@ -436,15 +465,31 @@
         }
       }
 
-      // Resume button — only when the scan is open AND idle.
+      // Resume button — shown when the scan is open-but-idle (Smith died on its
+      // own while still running) OR when the operator STOPPED a control-plane run,
+      // which can be picked back up. restartSmith() → POST /api/restart-smith
+      // delegates a run-scoped request to orchestrator.resume_run(), which revives
+      // a stopped run. (A 'complete' run stays ended and is not resumable.)
       const restartBtn = document.getElementById('cmd-restart-btn');
       const hint       = document.getElementById('cmd-smith-status-hint');
       if (!restartBtn) return;
+
+      // A *selected* control-plane run (not the local CLI scan) that ended in a
+      // resumable terminal state. Only these two statuses are revivable by
+      // orchestrator.resume_run(), so don't offer Resume for limit_reached etc.
+      const _selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
+      const _runScoped = !!_selRun && _selRun !== 'local';
+      const _endedResumable = _runScoped && sessionRes?.status === 'stopped';
 
       if (window._scanIdle) {
         restartBtn.style.display = 'inline-block';
         restartBtn.disabled = false;   // reset in case a prior click left it disabled
         if (hint) hint.textContent = 'The scan is idle. Send Smith an instruction or press Resume to continue.';
+      } else if (_endedResumable) {
+        // A run the operator stopped/completed — offer Resume alongside Triage.
+        // renderCmdCenter owns the hint (post-scan guidance); don't clobber it.
+        restartBtn.style.display = 'inline-block';
+        restartBtn.disabled = false;
       } else {
         restartBtn.style.display = 'none';
         // Only assert the "keep testing" hint while the scan is actually running.
@@ -765,14 +810,21 @@
     if (completeBtn) completeBtn.style.display = terminal ? 'none' : '';
     if (triageBtn)   triageBtn.style.display   = terminal ? '' : 'none';
     if (triageHint && terminal && !session.triage_requested) {
-      triageHint.textContent = 'Scan stopped. Run triage to relaunch Smith and have it adjudicate the findings.';
+      const selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
+      const canResume = !!selRun && selRun !== 'local' && session.status === 'stopped';
+      triageHint.textContent = canResume
+        ? 'Scan stopped. Resume to keep testing where Smith left off, or run Triage to adjudicate the findings so far.'
+        : 'Scan stopped. Run triage to relaunch Smith and have it adjudicate the findings.';
     }
   }
 
   // Terminal (stopped) scan states — anything that is not actively running and
-  // not paused for human intervention.
+  // not paused for human intervention. 'stopped' is what a control-plane run
+  // gets when the operator force-stops it (orchestrator._end_run); treat it like
+  // the other ended states so the Command Center retires Complete/Force-stop and
+  // offers Triage (and Resume — see _pollSmithStatus).
   function _isTerminalStatus(st) {
-    return ['complete', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
+    return ['complete', 'stopped', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
   }
 
   let _lastCoverage = null;

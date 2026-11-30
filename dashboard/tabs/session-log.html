@@ -4,7 +4,7 @@
 <div id="tab-session-log" class="tab-content">
   <div class="tab-head">
     <h2>Session Log</h2>
-    <p>Per-session reasoning trail captured at the MCP tool boundary — notes, decisions, and the action+summary floor. Pick any past session to replay it.</p>
+    <p>The per-session reasoning trail captured at the MCP tool boundary. Opens on the <strong>signal</strong> — notes, decisions, findings; the chips add the action+summary floor, and an http action expands to its request/response. Pick any session to replay. (For the live scan summary, see Timeline.)</p>
   </div>
   <div id="session-log-toolbar">
     <select id="session-log-select" onchange="onSessionLogChange()"
@@ -15,5 +15,6 @@
     <input id="session-log-filter" type="text" placeholder="Filter…" oninput="renderSessionLog()">
     <span id="session-log-meta" class="air-sub-note"></span>
   </div>
+  <div id="session-log-chips" class="sl-chips" role="group" aria-label="Filter by type"></div>
   <div id="session-log-output"><div class="empty-placeholder">No reasoning recorded yet. Smith's decisions are logged here as it works.</div></div>
 </div>

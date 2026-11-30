@@ -9,7 +9,7 @@ let _wmCy = null;               // cytoscape instance
 let _wmSig = null;              // element-set signature — rebuild only on change
 let _wmHiddenKinds = new Set(); // legend toggles
 let _wmBridges = false;         // "◆ Bridges" highlight mode
-let _wmLayout = 'force';        // 'tree' | 'radial' | 'force' — Force is the default
+let _wmLayout = 'force';        // 'radial' | 'force' — Force is the default
 let _wmProvFilter = '';         // #182: discovered_by provenance filter ('' = all)
 let _wmShowUntested = false;    // #182: reveal 0-param / 0-tested endpoints (dead weight)
 
@@ -218,38 +218,19 @@ function wmStyle() {
 //    Force (physics). Returns a cytoscape layout object (not yet run). ──────────
 function wmRunLayout(animate) {
   if (!_wmCy) return null;
-  if (_wmLayout === 'force') {
-    return _wmCy.layout({
-      name: 'cose', animate: !!animate, animationDuration: 600, randomize: false,
-      nodeRepulsion: 17000, idealEdgeLength: 115, edgeElasticity: 100, gravity: 0.32,
-      nestingFactor: 1.1, componentSpacing: 130, numIter: 1300, nodeOverlap: 24,
-      padding: 30, nodeDimensionsIncludeLabels: true,
-    });
-  }
   if (_wmLayout === 'radial') {
     return _wmCy.layout({
       name: 'preset', positions: wmRadialPositions(_wmCy),
       animate: !!animate, animationDuration: 450, fit: true, padding: 30,
     });
   }
-  // 'tree' — breadthfirst rooted at host(s), laid out HORIZONTALLY (host on the left
-  // → endpoints → params → findings fanning right). Undirected BFS so the semantic
-  // arrow direction (finding --found_on--> endpoint) doesn't invert the tiers; the
-  // x/y-swap transform turns cytoscape's top-down tree into a left-to-right fan.
-  // Root on REAL target hosts only (not pivot-discovered ones) so the hierarchy reads
-  // host → endpoints → params → findings, with discovered hosts hanging as leaves off the
-  // finding that reached them. The x/y-swap transform turns cytoscape's top-down tree into
-  // a left-to-right horizontal fan.
-  let roots = _wmCy.nodes('[kind="host"][disc = 0]');
-  if (!roots.length) roots = _wmCy.nodes('[kind="host"]');
-  const opts = {
-    name: 'breadthfirst', directed: false, animate: !!animate, animationDuration: 450,
-    spacingFactor: 1.35, padding: 30, avoidOverlap: true, circle: false, grid: false,
-    nodeDimensionsIncludeLabels: true,
-    transform: (node, pos) => ({ x: pos.y, y: pos.x }),   // top-down -> left-to-right
-  };
-  if (roots && roots.length) opts.roots = roots;
-  return _wmCy.layout(opts);
+  // 'force' (the default, and the fallback for any other value) — physics-based cose.
+  return _wmCy.layout({
+    name: 'cose', animate: !!animate, animationDuration: 600, randomize: false,
+    nodeRepulsion: 17000, idealEdgeLength: 115, edgeElasticity: 100, gravity: 0.32,
+    nestingFactor: 1.1, componentSpacing: 130, numIter: 1300, nodeOverlap: 24,
+    padding: 30, nodeDimensionsIncludeLabels: true,
+  });
 }
 
 // Multi-source undirected BFS: assign every node to its NEAREST host (for per-host
@@ -352,7 +333,7 @@ function wmLayoutComponent(comp, rx, ry, R, pos) {
 
 function wmSetLayout(mode) {
   _wmLayout = mode;
-  ['tree', 'radial', 'force'].forEach(mo => {
+  ['radial', 'force'].forEach(mo => {
     const b = document.getElementById('wm-layout-' + mo);
     if (b) b.classList.toggle('wm-btn-on', mo === mode);
   });

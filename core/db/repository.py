@@ -109,6 +109,15 @@ class DatabaseRepository:
             return None
         return json.loads(row[0])
 
+    def delete_run(self, run_id: str) -> None:
+        """Permanently remove a run and every run-scoped row (snapshots, work
+        items, dashboard tokens, and the run itself)."""
+        with self._engine.begin() as conn:
+            conn.execute(run_snapshots.delete().where(run_snapshots.c.run_id == run_id))
+            conn.execute(run_work_items.delete().where(run_work_items.c.run_id == run_id))
+            conn.execute(dashboard_tokens.delete().where(dashboard_tokens.c.run_id == run_id))
+            conn.execute(runs.delete().where(runs.c.run_id == run_id))
+
     def list_runs(self) -> list[dict]:
         with self._engine.begin() as conn:
             rows = conn.execute(select(runs).order_by(runs.c.updated_at.desc())).mappings().all()

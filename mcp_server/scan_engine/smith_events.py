@@ -111,6 +111,9 @@ def _redact_text(text: str) -> str:
         return str(text)
 
 
+_MAX_REQ_BODY = 8192   # cap a recorded request body so a big upload can't bloat the stream
+
+
 def _params(ctx: dict) -> dict:
     p = {}
     for k in ("method", "url", "target", "action", "operation", "module", "payload_set"):
@@ -119,6 +122,18 @@ def _params(ctx: dict) -> dict:
             p[k] = v
     if ctx.get("command"):
         p["command"] = _redact_command(ctx["command"])
+    # Request body + headers for HTTP actions so the Session Log can reconstruct
+    # the full request (its copy-as-curl). Bounded; faithful like the stored
+    # response bodies (only the kali command is redacted at capture), so a copied
+    # request actually reproduces.
+    body = ctx.get("body")
+    if body:
+        s = body if isinstance(body, str) else json.dumps(body)
+        if s:
+            p["body"] = s[:_MAX_REQ_BODY] + ("…" if len(s) > _MAX_REQ_BODY else "")
+    hdrs = ctx.get("headers")
+    if isinstance(hdrs, dict) and hdrs:
+        p["headers"] = {str(k): str(v) for k, v in hdrs.items()}
     return p
 
 

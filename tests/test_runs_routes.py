@@ -1,6 +1,6 @@
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -723,3 +723,53 @@ def test_complete_without_a_run_still_completes_the_single_scan(monkeypatch, tmp
 
     assert response.json() == {"ok": True, "status": "complete"}
     root_complete.assert_called_once_with("done")
+
+
+def test_operator_can_delete_a_run_and_it_disappears(monkeypatch, tmp_path):
+    """DELETE /api/runs/<id> tears the run down and drops it from the list."""
+    client, operator_token, created, workdir, stop_worker = _platform_with_one_scan(monkeypatch, tmp_path)
+    run_id = created["run_id"]
+
+    deleted = client.delete(f"/api/runs/{run_id}", headers=_headers(operator_token))
+
+    assert deleted.status_code == 200
+    assert deleted.json() == {"ok": True, "run_id": run_id}
+    assert stop_worker.call_count == 1                   # the run's agent is torn down
+    assert _run_statuses(client, operator_token) == []  # gone from the list
+    assert not workdir.exists()                          # working directory removed
+
+
+def test_delete_run_rejects_a_foreign_run_token(monkeypatch, tmp_path):
+    """A run-scoped token can delete its OWN run but not another's."""
+    client, operator_token, created, _workdir, _stop = _platform_with_one_scan(monkeypatch, tmp_path)
+    other = _create_run(client, operator_token, "https://b.example")
+
+    forbidden = client.delete(f"/api/runs/{created['run_id']}", headers=_headers(other["token"]))
+
+    assert forbidden.status_code == 403
+    assert len(_run_statuses(client, operator_token)) == 2   # nothing was deleted
+
+
+def test_delete_run_masks_runtime_errors(monkeypatch, tmp_path):
+    """A teardown failure is reported as 503 without leaking the traceback."""
+    client, operator_token, created, _workdir, _stop = _platform_with_one_scan(monkeypatch, tmp_path)
+    with patch("control_plane.orchestrator.delete_run", side_effect=RuntimeError("db down")):
+        response = client.delete(f"/api/runs/{created['run_id']}", headers=_headers(operator_token))
+    assert response.status_code == 503
+    assert response.json() == {"error": "service unavailable"}
+
+
+def test_ending_a_run_survives_a_tunnel_cleanup_failure(monkeypatch, tmp_path):
+    """Ending a run auto-cleans tunnels; if that cleanup raises it is swallowed so
+    the scan still ends cleanly."""
+    client, operator_token, created, _workdir, _stop = _platform_with_one_scan(monkeypatch, tmp_path)
+    run_id = created["run_id"]
+    with (
+        patch("core.session.complete"),
+        patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock,
+              side_effect=RuntimeError("tunnel boom")),
+    ):
+        response = client.post("/api/complete", json={"notes": "done"}, headers=_headers(created["token"]))
+    assert response.status_code == 200
+    assert response.json()["status"] == "complete"
+    assert _run_statuses(client, operator_token) == [(run_id, "complete")]

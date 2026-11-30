@@ -191,6 +191,62 @@ def test_stop_run_cleans_only_targeted_resources(monkeypatch, tmp_path):
     assert stop_tools.call_args.args == (created["run_id"],)
 
 
+def test_delete_run_tears_down_and_removes_workdir_and_rows(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+    workdir = tmp_path / "runs" / "run-del123"
+    workdir.mkdir(parents=True)
+    (workdir / "findings.json").write_text("{}")
+
+    from core import db as _db
+
+    repo = _db.get_repository()
+    repo.upsert_run("run-del123", {"target": "https://x.example", "status": "stopped"}, str(workdir))
+    repo.save_snapshot("run-del123", "coverage", {"endpoints": [1, 2]})
+
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+    ):
+        result = orchestrator.delete_run("run-del123")
+
+    assert result["ok"] is True
+    assert stop_worker.call_args.args[0] == "run-del123"   # agent stopped
+    assert stop_tools.call_args.args == ("run-del123",)    # tooling torn down
+    assert not workdir.exists()                            # workdir deleted
+    assert repo.get_run("run-del123") is None              # run row gone
+    assert _db.load_snapshot("coverage", run_id="run-del123") is None  # snapshot gone
+
+
+def test_resume_run_revives_a_stopped_run(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
+    run_id = created["run_id"]
+
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]),
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]),
+    ):
+        orchestrator.stop_run(run_id)
+
+    from core import db as _db
+
+    assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "stopped"
+
+    with (
+        patch("control_plane.orchestrator._worker_alive", return_value=False),
+        patch("control_plane.orchestrator._spawn_worker", return_value=9999) as spawn,
+    ):
+        res = orchestrator.resume_run(run_id)
+
+    assert res["resumed"] is True and res["pid"] == 9999
+    spawn.assert_called_once()
+    assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "running"
+
+
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
     monkeypatch.setattr("control_plane.orchestrator._start_database", lambda: {"database": "healthy"})
     monkeypatch.setattr("control_plane.orchestrator._wait_for_database", lambda timeout_s=15.0: True)
@@ -736,17 +792,25 @@ def test_worker_pid_survives_the_tool_server_rewriting_the_session(monkeypatch, 
     stop.assert_called_once_with(created["run_id"], 4321)
 
 
-def test_ended_run_is_not_idle_and_cannot_be_resumed(monkeypatch, tmp_path):
+def test_failed_run_cannot_be_resumed(monkeypatch, tmp_path):
+    # A stopped run can be picked back up (see test_resume_run_revives_*),
+    # but a genuinely failed run stays dead — resume must not respawn it.
     _configure_db(monkeypatch, tmp_path)
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
-    with patch.object(orchestrator, "_stop_worker", return_value=[]), \
-         patch.object(orchestrator, "_stop_run_tooling", return_value=[]):
-        orchestrator.stop_run(created["run_id"])
+    run_id = created["run_id"]
+
+    from core import db as _db
+
+    repo = _db.get_repository()
+    row = repo.get_run(run_id) or {}
+    doc = _db.load_snapshot("session", run_id=run_id) or {}
+    doc["status"] = "failed"
+    repo.upsert_run(run_id, doc, str(row.get("workdir") or ""))
+    repo.save_snapshot(run_id, "session", doc)
 
     with patch.object(orchestrator, "_worker_alive", return_value=False), patch("subprocess.Popen") as popen:
-        assert orchestrator.list_runs()[0]["status"] == "stopped"
-        assert orchestrator.resume_run(created["run_id"])["resumed"] is False
+        assert orchestrator.resume_run(run_id)["resumed"] is False
     popen.assert_not_called()
 
 

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- Defense-in-depth CSP. connect-src 'self' blocks a same-origin XSS from
        exfiltrating to an external host; object-src/base-uri/frame-ancestors
        harden against plugin/base-tag/clickjacking. 'unsafe-inline' is still
@@ -19,7 +20,9 @@
   <script src="/static/js/vendor/mermaid.min.js"></script>
   <script src="/static/js/vendor/marked.min.js"></script>
   <script src="/static/js/vendor/cytoscape.min.js"></script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=36">
+  <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
+  <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=78">
 </head>
 <body>
 <div class="app-shell">
@@ -27,9 +30,11 @@
 <!-- ── Left rail: brand + navigation ─────────────────────────────────────── -->
 <aside class="rail" id="rail">
   <div class="rail-brand">
-    <!-- The full logo (mark + name); the mark alone when the rail collapses. -->
+    <!-- The full logo (mark + name); the mark alone when the rail collapses. In
+         the mobile drawer the mark shows beside the text wordmark below. -->
     <img class="rail-logo rail-logo-full" src="/static/img/logo-full.svg" alt="Agent-Smith Pentester Platform" onerror="this.style.display='none'">
     <img class="rail-logo rail-logo-mark" src="/static/img/logo.svg" alt="" aria-hidden="true" onerror="this.style.display='none'">
+    <span class="rail-brand-word" aria-hidden="true">Agent-<span class="h1-accent">Smith</span></span>
   </div>
 
   <nav class="rail-nav" aria-label="Sections">
@@ -68,24 +73,34 @@
         <button class="tab-btn" id="tab-btn-skills" onclick="switchTab('skills')">Skills</button>
         <button class="tab-btn" id="tab-btn-world-model" onclick="switchTab('world-model')">World Model</button>
         <button class="tab-btn" id="tab-btn-timeline" onclick="switchTab('timeline')">Timeline</button>
-        <button class="tab-btn" id="tab-btn-logs" onclick="switchTab('logs')">Logs</button>
         <button class="tab-btn" id="tab-btn-session-log" onclick="switchTab('session-log')">Session Log</button>
+        <button class="tab-btn" id="tab-btn-logs" onclick="switchTab('logs')">Raw Logs</button>
       </div>
     </div>
   </nav>
 
   <div class="rail-footer">
-    <button class="tunnel-btn" onclick="cleanupTunnels()" title="Kill chisel tunnels and Meterpreter sessions">Cleanup Tunnels</button>
-    <button class="clear-btn" onclick="clearFindings()" title="Wipe all scan data — findings, session, coverage, logs, QA state">Clear All</button>
+    <button type="button" class="theme-toggle-btn" id="theme-toggle" onclick="toggleTheme()" aria-label="Toggle light or dark theme" title="Toggle light / dark theme"><span class="tt-ico" aria-hidden="true">◑</span> Theme</button>
     <p class="ai-disclaimer">⚠ AI-generated content may be incorrect. It should always be validated by a person.</p>
   </div>
 </aside>
 
 <!-- ── Main column ───────────────────────────────────────────────────────── -->
 <main class="main">
-<!-- ── Scan bar: which scan the dashboard is showing + start a new one ───────
-     Shown only in platform mode (body.cp-platform, set by sessions.js). -->
+<!-- Mobile off-canvas drawer scrim (<=720px) -->
+<div class="rail-scrim" id="rail-scrim" onclick="closeRailDrawer()" aria-hidden="true"></div>
+<!-- ── Scan bar ─────────────────────────────────────────────────────────────
+     Desktop: the scan switcher row (platform mode only, body.cp-platform).
+     Phones (<=720px): this doubles as the sticky top app-bar — the hamburger and
+     logo sit on the first line and the scan pull-down spans the line beneath.
+     The hamburger + brand are hidden on desktop, where the left rail owns both
+     branding and navigation. -->
 <div id="scan-bar" class="scan-bar">
+  <button class="rail-hamburger" id="rail-hamburger" aria-label="Open navigation menu" aria-controls="rail" aria-expanded="false" onclick="toggleRailDrawer()"><span></span><span></span><span></span></button>
+  <span class="scan-bar-brand" aria-hidden="true">
+    <img class="scan-bar-logo" src="/static/img/logo.svg" alt="" onerror="this.style.display='none'">
+    <span class="scan-bar-wordmark">Agent-<span class="h1-accent">Smith</span></span>
+  </span>
   <label class="scan-bar-field scan-bar-cp" for="scan-switcher">
     <span class="scan-bar-label">Scan</span>
     <select id="scan-switcher" aria-label="Switch scan"><option value="">Loading…</option></select>
@@ -255,26 +270,43 @@
   </div>
 </dialog>
 
+<!-- Shared prompt dialog (promptAction() in ux.js). Styled replacement for the
+     native prompt() box — used by Operator Actions Fulfil/Dismiss, etc. -->
+<dialog id="prompt-dialog" class="scan-dialog prompt-dialog" aria-labelledby="prompt-title">
+  <div class="scan-dialog-head">
+    <h3 id="prompt-title">Add a note</h3>
+    <button type="button" class="scan-dialog-close" onclick="document.getElementById('prompt-dialog').close()" aria-label="Close">✕</button>
+  </div>
+  <div class="confirm-body">
+    <p id="prompt-text" class="prompt-text"></p>
+    <textarea id="prompt-input" class="prompt-input" rows="3" spellcheck="false"></textarea>
+    <div class="scan-dialog-actions">
+      <button type="button" class="btn btn-secondary" id="prompt-cancel">Cancel</button>
+      <button type="button" class="btn btn-primary" id="prompt-ok">Submit</button>
+    </div>
+  </div>
+</dialog>
+
 </main>
 </div>
 
 <script src="/static/js/shared.js"></script>
-<script src="/static/js/common.js?v=9"></script>
+<script src="/static/js/common.js?v=12"></script>
 <script src="/static/js/overview.js"></script>
-<script src="/static/js/findings.js?v=7"></script>
-<script src="/static/js/coverage.js?v=1"></script>
-<script src="/static/js/world-model.js?v=7"></script>
+<script src="/static/js/findings.js?v=10"></script>
+<script src="/static/js/coverage.js?v=3"></script>
+<script src="/static/js/world-model.js?v=8"></script>
 <script src="/static/js/threat-model.js?v=3"></script>
 <script src="/static/js/logs.js"></script>
-<script src="/static/js/session-log.js"></script>
-<script src="/static/js/sessions.js?v=7"></script>
-<script src="/static/js/platform.js?v=3"></script>
+<script src="/static/js/session-log.js?v=6"></script>
+<script src="/static/js/sessions.js?v=10"></script>
+<script src="/static/js/platform.js?v=6"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
-<script src="/static/js/skills.js"></script>
+<script src="/static/js/skills.js?v=1"></script>
 <script src="/static/js/activity.js"></script>
-<script src="/static/js/setup-gates.js?v=3"></script>
+<script src="/static/js/setup-gates.js?v=6"></script>
 <script src="/static/js/tool-results.js"></script>
-<script src="/static/js/ux.js?v=1"></script>
+<script src="/static/js/ux.js?v=2"></script>
 <script src="/static/js/main.js?v=2"></script>
 </body>
 </html>

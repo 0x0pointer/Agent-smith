@@ -1,3 +1,11 @@
+  // Coverage-tab state. These declarations were lost when dashboard.html was split
+  // into the dashboard/ package: renderCoverage() reads _openCovEndpoints (and
+  // pollCoverage writes _covData), and with no declaration the read threw a
+  // ReferenceError on the first endpoint — aborting the render and leaving the
+  // "Nothing mapped yet" placeholder in place even though the matrix had data.
+  let _covData = null;                // last /api/coverage payload
+  let _openCovEndpoints = new Set();  // endpoint ids whose param rows are expanded
+
   function toggleCovEndpoint(epId) {
     if (_openCovEndpoints.has(epId)) _openCovEndpoints.delete(epId);
     else _openCovEndpoints.add(epId);
@@ -128,7 +136,7 @@
 
       // Endpoint header row (clickable)
       bodyRows += `<tr class="cov-ep-header" data-id="${esc(ep.id)}" onclick="toggleCovEndpoint(this.dataset.id)" style="cursor:pointer">
-        <td style="font-weight:600;color:#f0f6fc">
+        <td style="font-weight:600;color:var(--text)">
           <span style="margin-right:.4rem;font-size:var(--fs-2xs)">${arrow}</span>
           ${esc(ep.method)} ${(multiHost && ep.host) ? `<span style="color:var(--purple)">${esc(ep.host)}</span> ` : ''}${esc(ep.path)}
           <span style="color:var(--text-dim);font-weight:400;margin-left:.5rem">${doneCells}/${totalCells}</span>
@@ -157,12 +165,13 @@
 
   function showCovTooltip(e, el) {
     const tt = document.getElementById('cov-tooltip');
+    // Theme-aware status colours (the tooltip surface flips with the theme).
     const statusColors = {
-      pending: '#8b949e', in_progress: '#58a6ff', tested_clean: '#3fb950', vulnerable: '#ff4d4f',
-      not_applicable: '#6e7681', skipped: '#d2a922'
+      pending: 'var(--text-dim)', in_progress: 'var(--purple)', tested_clean: 'var(--green)',
+      vulnerable: 'var(--danger)', not_applicable: 'var(--text-dim)', skipped: 'var(--warn)'
     };
     const status = el.dataset.status || '';
-    const color = statusColors[status] || '#8b949e';
+    const color = statusColors[status] || 'var(--text-dim)';
 
     // Build with DOM nodes + textContent — NOT innerHTML. The dataset values
     // (endpoint path, param, notes) originate from scan-target bytes; assigning
@@ -193,13 +202,13 @@
     tt.appendChild(statusRow);
 
     if (el.dataset.notes) {
-      const n = row('margin-top:.3rem;color:#8b949e'); n.textContent = el.dataset.notes; tt.appendChild(n);
+      const n = row('margin-top:.3rem;color:var(--text-dim)'); n.textContent = el.dataset.notes; tt.appendChild(n);
     }
     if (el.dataset.finding) {
-      const f = row('margin-top:.2rem;color:#58a6ff'); f.textContent = `Finding: ${el.dataset.finding}`; tt.appendChild(f);
+      const f = row('margin-top:.2rem;color:var(--purple)'); f.textContent = `Finding: ${el.dataset.finding}`; tt.appendChild(f);
     }
     if (el.dataset.tested) {
-      const d = row('margin-top:.2rem;color:#6e7681;font-size:.72rem');
+      const d = row('margin-top:.2rem;color:var(--text-dim);font-size:.72rem');
       d.textContent = new Date(el.dataset.tested).toLocaleString(); tt.appendChild(d);
     }
 

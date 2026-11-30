@@ -144,20 +144,21 @@
       <div style="color:var(--text);font-size:var(--fs-sm);line-height:1.5;margin-bottom:0.2rem;overflow-wrap:anywhere;">${_sgEsc(it.need || '')}</div>`;
     if (it.rationale) html += `<div style="color:var(--text-dim);font-size:var(--fs-xs);margin-bottom:0.2rem;">${_sgEsc(it.rationale)}</div>`;
     if (cells.length) html += `<div style="color:var(--text-dim);font-size:var(--fs-2xs);font-family:var(--font-mono);">blocks ${cells.length} cell(s): ${_sgEsc(cells.slice(0, 6).join(', '))}${cells.length > 6 ? '…' : ''}</div>`;
-    if (it.resolution_note) html += `<div style="margin-top:0.3rem;padding:0.3rem 0.5rem;background:rgba(74,222,128,0.08);border-radius:var(--r-sm);color:#86efac;font-size:var(--fs-xs);">Operator: ${_sgEsc(it.resolution_note)}</div>`;
+    if (it.resolution_note) html += `<div class="wish-note"><span class="wish-note-by">Operator</span> ${_sgEsc(it.resolution_note)}</div>`;
     el.innerHTML = html;
     if (withActions) {
       const bar = document.createElement('div');
       bar.style.cssText = 'display:flex;gap:0.4rem;margin-top:0.5rem;';
-      const mk = (label, bg, action) => {
+      const mk = (label, cls, action) => {
         const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn ' + cls + ' btn-sm';
         b.textContent = label;
-        b.style.cssText = `padding:0.3rem 0.7rem;border:none;border-radius:4px;background:${bg};color:#fff;font-size:0.74rem;cursor:pointer;`;
         b.addEventListener('click', () => _resolveWishlist(it.id, action, b));
         return b;
       };
-      bar.appendChild(mk('Fulfil', '#16a34a', 'fulfill'));
-      bar.appendChild(mk('Dismiss', '#6b7280', 'dismiss'));
+      bar.appendChild(mk('Fulfil', 'btn-primary', 'fulfill'));
+      bar.appendChild(mk('Dismiss', 'btn-secondary', 'dismiss'));
       el.appendChild(bar);
     }
     return el;
@@ -184,11 +185,19 @@
   }
 
   async function _resolveWishlist(id, action, btn) {
-    const msg = action === 'fulfill'
-      ? 'What are you giving Smith? (e.g. "creds analyst/Pw123", "scope now includes staging.api") — sent to Smith as a steering directive:'
-      : 'Reason for dismissing (optional — leave blank and press OK, or Cancel to abort):';
-    const note = window.prompt(msg);
+    const isFulfill = action === 'fulfill';
+    // Styled in-page prompt (promptAction in ux.js) instead of the native prompt().
+    const note = await promptAction({
+      title: isFulfill ? 'Fulfil request' : 'Dismiss request',
+      body: isFulfill
+        ? 'What are you giving Smith? e.g. "creds analyst/Pw123" or "scope now includes staging.api". This is sent to Smith as a steering directive.'
+        : 'Reason for dismissing (optional). Leave blank to just clear the request.',
+      placeholder: isFulfill ? 'creds analyst / Pw123…' : 'Not needed — out of scope',
+      confirmLabel: isFulfill ? 'Fulfil' : 'Dismiss',
+      danger: !isFulfill,   // dismissing discards the request → red (btn-danger) confirm
+    });
     if (note === null) return;   // Cancel/Escape aborts either action (symmetric)
+    const label = isFulfill ? 'Fulfil' : 'Dismiss';
     if (btn) { btn.disabled = true; btn.textContent = '…'; }
     try {
       const r = await fetch(`/api/wishlist/${encodeURIComponent(id)}/${action}`, {
@@ -199,10 +208,13 @@
       if (!r.ok) throw new Error('Failed: ' + r.status);
       pollSetupGates();
     } catch (e) {
-      alert(e && e.message ? e.message : 'Request failed');
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = action === 'fulfill' ? 'Fulfil' : 'Dismiss';
+      if (btn) { btn.disabled = false; btn.textContent = label; }
+      const bar = btn && btn.parentElement;
+      if (bar) {
+        let err = bar.querySelector('.wish-err');
+        if (!err) { err = document.createElement('span'); err.className = 'wish-err'; bar.appendChild(err); }
+        err.textContent = (e && e.message) ? e.message : 'Request failed';
+        setTimeout(() => { if (err && err.parentElement) err.remove(); }, 4000);
       }
     }
   }
