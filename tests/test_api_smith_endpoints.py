@@ -185,6 +185,17 @@ class TestApiComplete:
         assert on_disk["status"] == "complete"
         assert on_disk.get("notes") == "done"
 
+    def test_complete_survives_tunnel_cleanup_failure(self, sandbox_session):
+        """The post-complete tunnel auto-cleanup is best-effort: if it raises, the
+        complete still succeeds (the error is logged and swallowed)."""
+        _write_session(sandbox_session, status="running")
+        with patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock,
+                   side_effect=RuntimeError("tunnel boom")):
+            r = client.post("/api/complete", json={"notes": "done"})
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+        assert json.loads(sandbox_session.read_text())["status"] == "complete"
+
     def test_wipes_stale_smith_pointers_on_complete(self, sandbox_session, tmp_path, monkeypatch):
         """Mirror Clear All's cleanup: pressing Complete should remove the
         scan-tied operational files so the dashboard immediately reflects
@@ -2263,6 +2274,21 @@ class TestForceStop:
         assert body["ok"] is True and body["killed"] is True and body["pid"] == 4242
         kill.assert_called_once_with(4242)
         # session is terminal on disk so the watchdog won't respawn
+        assert json.loads(sandbox_session.read_text())["status"] == "complete"
+
+    def test_force_stop_survives_tunnel_cleanup_failure(self, sandbox_session, sandbox_smith_files):
+        """Force-stop auto-cleans tunnels too; a cleanup failure is swallowed so the
+        scan is still force-stopped."""
+        _write_session(sandbox_session, status="running")
+        with patch.object(api, "_live_pid_from_pid_file", return_value=None), \
+             patch.object(api, "_live_pid_from_process_scan", return_value=None), \
+             patch.object(api, "_kill_hung_smith"), \
+             patch("core.steering.steering_queue.cancel_by_trigger", return_value=0), \
+             patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock,
+                   side_effect=RuntimeError("tunnel boom")):
+            r = client.post("/api/force-stop")
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
         assert json.loads(sandbox_session.read_text())["status"] == "complete"
 
     def test_completes_even_with_no_live_smith(self, sandbox_session, sandbox_smith_files):
