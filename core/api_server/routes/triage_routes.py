@@ -183,6 +183,12 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
     except RuntimeError:
         _log.exception("ending run failed")
         return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
+    # The scan is over — automatically clean up tunnels (the old manual
+    # "Cleanup Tunnels" button) so stale chisel tunnels don't linger.
+    try:
+        await _api._cleanup_tunnels()
+    except Exception:
+        _log.exception("auto tunnel cleanup failed")
     body = {"ok": True, "status": str(result.get("status") or ""), "run_id": run_id}
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
@@ -229,6 +235,11 @@ async def api_complete(request: Request) -> JSONResponse:
         for path in (_api._SMITH_PID_FILE, _api._SMITH_CLIENT_FILE, _api._QUICK_LOG_FILE):
             _api._safe_unlink(path)
 
+        # Scan complete → auto-clean tunnels (replaces the manual rail button).
+        try:
+            await _api._cleanup_tunnels()
+        except Exception:
+            _log.exception("auto tunnel cleanup failed")
         return JSONResponse({"ok": True, "status": status})
     except Exception:
         _log.exception("api_complete failed")
@@ -314,6 +325,11 @@ async def api_force_stop(request: Request) -> JSONResponse:
         # _kill_hung_smith clears smith.pid/client on success; wipe the rest too.
         for path in (_api._SMITH_PID_FILE, _api._SMITH_CLIENT_FILE, _api._QUICK_LOG_FILE):
             _api._safe_unlink(path)
+        # Scan force-stopped → auto-clean tunnels (replaces the manual rail button).
+        try:
+            await _api._cleanup_tunnels()
+        except Exception:
+            _log.exception("auto tunnel cleanup failed")
         return JSONResponse({
             "ok": True,
             "status": cfg.get("status", "complete"),

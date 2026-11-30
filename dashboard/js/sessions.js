@@ -233,6 +233,32 @@ function deselectRun() {
   location.reload();
 }
 
+// Permanently delete a scan from the Scans list: stops its tooling, deletes its
+// workdir + DB rows (DELETE /api/runs/<id>). Confirmed first; irreversible.
+async function removeRun(runId, btn) {
+  if (!runId) return;
+  const row = (_runsCache || []).find(r => r.run_id === runId) || {};
+  const name = row.target ? row.target : runId;
+  const ok = await confirmAction({
+    title: 'Permanently delete this scan?',
+    body: 'This stops ' + name + ', deletes its findings, coverage, logs and working ' +
+          'directory, and removes it from the list. It cannot be undone.',
+    confirmLabel: 'Delete scan',
+  });
+  if (!ok) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
+  try {
+    const r = await fetch('/api/runs/' + encodeURIComponent(runId), {
+      method: 'DELETE', headers: _headersFor(_operatorToken()),
+    });
+    if (!r.ok) throw new Error(String(r.status));
+    if (_selectedRunId() === runId) _setSelectedRunId('');
+    await pollSessions();
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Failed'; setTimeout(() => { btn.textContent = 'Remove'; }, 3000); }
+  }
+}
+
 // ── New Scan dialog ──────────────────────────────────────────────────────────
 let _startRunBusy = false;
 
@@ -487,7 +513,7 @@ function _renderRuns(rows, total) {
       <td class="runs-type">${_scanTypeCell(r)}</td>
       <td title="${_sessEsc(started.title)}">${_sessEsc(started.text)}</td>
       <td class="sess-id">${_sessEsc(r.run_id || '')}</td>
-      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button></td>
+      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button><button type="button" class="runs-remove-btn" data-action="remove-run" data-run-id="${_sessEsc(r.run_id)}" title="Permanently delete this scan">Remove</button></td>
     </tr>`;
   }).join('');
   out.innerHTML = `<table class="sessions-table">
@@ -744,6 +770,8 @@ function _initScansTab() {
   if (out) out.addEventListener('click', ev => {
     const t = ev.target;
     if (t.closest && t.closest('[data-action="clear-filters"]')) { clearRunFilters(); return; }
+    const rm = t.closest && t.closest('[data-action="remove-run"]');
+    if (rm) { ev.stopPropagation(); removeRun(rm.getAttribute('data-run-id'), rm); return; }
     const row = t.closest && t.closest('[data-run-id]');
     if (row) selectRun(row.getAttribute('data-run-id'), { tab: 'findings' });
   });

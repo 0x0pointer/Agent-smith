@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=59">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=60">
 </head>
 <body>
 <div class="app-shell">
@@ -78,8 +78,6 @@
   </nav>
 
   <div class="rail-footer">
-    <button class="tunnel-btn" onclick="cleanupTunnels()" title="Kill chisel tunnels and Meterpreter sessions">Cleanup Tunnels</button>
-    <button class="clear-btn" onclick="clearFindings()" title="Wipe all scan data — findings, session, coverage, logs, QA state">Clear All</button>
     <button type="button" class="theme-toggle-btn" id="theme-toggle" onclick="toggleTheme()" aria-label="Toggle light or dark theme" title="Toggle light / dark theme"><span class="tt-ico" aria-hidden="true">◑</span> Theme</button>
     <p class="ai-disclaimer">⚠ AI-generated content may be incorrect. It should always be validated by a person.</p>
   </div>
@@ -291,7 +289,7 @@
 <script src="/static/js/threat-model.js?v=3"></script>
 <script src="/static/js/logs.js"></script>
 <script src="/static/js/session-log.js"></script>
-<script src="/static/js/sessions.js?v=7"></script>
+<script src="/static/js/sessions.js?v=8"></script>
 <script src="/static/js/platform.js?v=3"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
 <script src="/static/js/skills.js?v=1"></script>

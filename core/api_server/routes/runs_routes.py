@@ -205,3 +205,19 @@ async def api_stop_run(run_id: str, request: Request) -> JSONResponse:
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
     return JSONResponse(body)
+
+
+@router.delete("/api/runs/{run_id}")
+async def api_delete_run(run_id: str, request: Request) -> JSONResponse:
+    """Permanently delete a run: stop its agent + tooling, delete its working
+    directory and every run-scoped DB row. Operator (or the run's own token)
+    only. Irreversible."""
+    role = getattr(request.state, "role", "")
+    token_run_id = getattr(request.state, "run_id", "")
+    if role != "operator" and token_run_id != run_id:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        result = await asyncio.to_thread(orchestrator.delete_run, run_id)
+    except RuntimeError as exc:
+        return _service_unavailable("delete", exc)
+    return JSONResponse({"ok": True, "run_id": str(result.get("run_id") or run_id)})

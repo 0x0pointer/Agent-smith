@@ -146,6 +146,14 @@ From operator review of the running branch:
     the hover tooltip's status/notes/finding colours (hardcoded light-blue/red/green/gray) → theme-aware
     tokens, since the tooltip surface (`--bg-raised`) flips with the theme. Verified both themes against
     the live matrix (64 endpoints): endpoint method+path now legible in light, dark unchanged.
+13. **Scan management moved off the rail + auto tunnel cleanup.** Removed the rail-footer "Cleanup
+    Tunnels" and "Clear All" buttons. Added a per-scan **Remove** button on the Scans page that
+    permanently deletes a scan: new `DELETE /api/runs/{id}` → `orchestrator.delete_run()` stops the
+    agent + tooling, deletes the run's workdir (path-guarded by `_contained_workdir`) and every
+    run-scoped DB row (`repository.delete_run`), confirmed first via `confirmAction` (new
+    `test_delete_run_*` covers it). And tunnels are now **auto-cleaned when a scan is completed or
+    stopped** — `await _cleanup_tunnels()` added to `_end_platform_run` and the single-run
+    `/api/complete` + `/api/force-stop` paths — so the manual button is no longer needed.
 
 ## Not merged
 

@@ -191,6 +191,33 @@ def test_stop_run_cleans_only_targeted_resources(monkeypatch, tmp_path):
     assert stop_tools.call_args.args == (created["run_id"],)
 
 
+def test_delete_run_tears_down_and_removes_workdir_and_rows(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+    workdir = tmp_path / "runs" / "run-del123"
+    workdir.mkdir(parents=True)
+    (workdir / "findings.json").write_text("{}")
+
+    from core import db as _db
+
+    repo = _db.get_repository()
+    repo.upsert_run("run-del123", {"target": "https://x.example", "status": "stopped"}, str(workdir))
+    repo.save_snapshot("run-del123", "coverage", {"endpoints": [1, 2]})
+
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+    ):
+        result = orchestrator.delete_run("run-del123")
+
+    assert result["ok"] is True
+    assert stop_worker.call_args.args[0] == "run-del123"   # agent stopped
+    assert stop_tools.call_args.args == ("run-del123",)    # tooling torn down
+    assert not workdir.exists()                            # workdir deleted
+    assert repo.get_run("run-del123") is None              # run row gone
+    assert _db.load_snapshot("coverage", run_id="run-del123") is None  # snapshot gone
+
+
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
     monkeypatch.setattr("control_plane.orchestrator._start_database", lambda: {"database": "healthy"})
     monkeypatch.setattr("control_plane.orchestrator._wait_for_database", lambda timeout_s=15.0: True)

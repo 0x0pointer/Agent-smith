@@ -1259,6 +1259,30 @@ def complete_run(run_id: str, notes: str = "") -> dict:
     return _end_run(run_id, "complete", "operator_complete", notes)
 
 
+def delete_run(run_id: str) -> dict:
+    """Permanently remove a run: stop its agent + tooling, delete its working
+    directory, and drop every run-scoped DB row. Irreversible.
+
+    The workdir removal is guarded by ``_contained_workdir`` so a crafted run id
+    can never delete a path outside ``<runtime>/runs``.
+    """
+    repo = _db.get_repository()
+    if repo is None:
+        raise RuntimeError("database unavailable")
+    row = repo.get_run(run_id) or {}
+    # Best-effort teardown of the live agent + per-run containers / SSE server.
+    _stop_worker(run_id, _worker_pid(repo, run_id))
+    _stop_run_tooling(run_id)
+    try:
+        workdir = _contained_workdir(run_id, row.get("workdir"))
+        if workdir.is_dir():
+            shutil.rmtree(workdir, ignore_errors=True)
+    except UnsafeRunPath:
+        pass
+    repo.delete_run(run_id)
+    return {"ok": True, "run_id": run_id}
+
+
 def _end_run(run_id: str, status: str, stop_reason: str, notes: str = "") -> dict:
     repo = _db.get_repository()
     if repo is None:
