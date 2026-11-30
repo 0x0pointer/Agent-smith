@@ -141,6 +141,11 @@ From operator review of the running branch:
     declarations. Verified with a DOM-stubbed harness against the live run's real data: pre-fix 0 rows /
     no table, post-fix 64 endpoint rows + summary + badge. Audited the sibling fragments — every other
     collection global (`_openFixPanels`, `_wmCy`, `_actOpenKeys`, …) is declared, so this was isolated.
+12. **Coverage light-mode styling.** With the matrix finally rendering, its light-mode colours needed a
+    pass: the endpoint rows hardcoded `color:#f0f6fc` inline (invisible on light) → `var(--text)`, and
+    the hover tooltip's status/notes/finding colours (hardcoded light-blue/red/green/gray) → theme-aware
+    tokens, since the tooltip surface (`--bg-raised`) flips with the theme. Verified both themes against
+    the live matrix (64 endpoints): endpoint method+path now legible in light, dark unchanged.
 
 ## Not merged
 
