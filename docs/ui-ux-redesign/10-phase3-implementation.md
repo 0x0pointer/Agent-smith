@@ -181,6 +181,16 @@ From operator review of the running branch:
     the exact shell `command` for kali/sqlmap — to rerun or modify in the operator's own tool
     (Burp/terminal). No new endpoint, no SSRF surface; the events only record method+url for HTTP, so
     the curl is a faithful starting point (body/headers aren't captured and are added by hand).
+18. **Capture the full HTTP request (Logs + Session-Log copy).** Previously only the response was stored
+    and the request was logged as method+url. Now the `http` tool logs the request **headers + body**
+    to `pentest.log` (dashboard-only — the agent's bounded result is untouched, so no context/cost
+    change), and the smith-events action recorder (`_params`) records the body + headers in the action
+    event (faithful + size-capped, matching the un-redacted response bodies; only the kali command is
+    redacted at capture). The Session Log **Copy** then builds a complete, reproducible curl for POSTs
+    (`-X … -H … --data-raw '<body>' '<url>'`). Both capture changes are in the per-run MCP server, so
+    they apply to **new scans** (existing events/logs aren't backfilled); the Copy itself is frontend.
+    Note: this writes request auth headers + login bodies to the log/events — faithful for reproduction,
+    consistent with the existing response storage.
 
 ## Not merged
 

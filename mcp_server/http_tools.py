@@ -137,7 +137,15 @@ async def _do_request(url, method, headers, body, opts):
     burp_proxy = opts.get("burp_proxy", "http://127.0.0.1:8080")
     proxy = burp_proxy if poc else None
 
-    log.tool_call("http_request", {"url": url, "method": method, "poc": poc})
+    # Log the FULL request (headers + body) so the Logs tab shows what we sent,
+    # not just method+url. Dashboard log only — the agent's bounded result is
+    # unchanged, so this doesn't inflate context or cost. Body is capped.
+    _req_body = body if isinstance(body, str) else (json.dumps(body) if body else "")
+    log.tool_call("http_request", {
+        "url": url, "method": method, "poc": poc,
+        "req_headers": headers or {},
+        "req_body": (_req_body[:4096] + "…") if len(_req_body) > 4096 else _req_body,
+    })
     call_id = cost_tracker.start("http_request")
     artifact_raw = None
     try:

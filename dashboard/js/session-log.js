@@ -128,8 +128,17 @@ function _slCopyText(ev) {
   if (params.command) return String(params.command);          // kali / sqlmap — exact
   const url = params.url || params.target || '';
   if (!url) return '';
+  const q = s => `'${String(s).replace(/'/g, "'\\''")}'`;     // shell-safe single-quote
   const m = String(params.method || 'GET').toUpperCase();
-  return m === 'GET' ? `curl -i '${url}'` : `curl -i -X ${m} '${url}'`;
+  const parts = ['curl', '-i'];
+  if (m !== 'GET') parts.push('-X', m);
+  const h = params.headers;                                   // recorded for newer scans
+  if (h && typeof h === 'object') {
+    for (const k of Object.keys(h)) parts.push('-H', q(`${k}: ${h[k]}`));
+  }
+  if (params.body) parts.push('--data-raw', q(params.body));  // the POST body, when captured
+  parts.push(q(url));
+  return parts.join(' ');
 }
 
 function _slCopyFallback(text, done) {

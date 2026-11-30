@@ -74,6 +74,20 @@ def test_kali_command_redacted_and_state_mutating(emit_env):
     assert a["action"]["operation"] == "exec"
 
 
+def test_http_action_records_request_body_and_headers(emit_env):
+    se.emit_tool_call("http_request", {
+        "method": "POST", "url": "http://x.test/transfer",
+        "headers": {"Content-Type": "application/json"},
+        "body": '{"to_account": 14, "amount": -5}',
+    }, FakeResult())
+    a = _events(emit_env)[0]
+    _validate(a)                                              # still schema-valid with the extra params
+    params = a["action"]["params"]
+    assert params["method"] == "POST"
+    assert params["body"] == '{"to_account": 14, "amount": -5}'
+    assert params["headers"]["Content-Type"] == "application/json"
+
+
 def test_error_status_and_result_class(emit_env):
     se.emit_tool_call("http_request", {"method": "GET", "url": "http://x"}, FakeResult(evidence={"error": "boom"}))
     r = _events(emit_env)[1]
