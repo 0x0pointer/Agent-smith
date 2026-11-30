@@ -150,7 +150,8 @@ function _slCopyFallback(text, done) {
   } catch (e) { /* clipboard unavailable — nothing more we can do */ }
 }
 
-function slCopyEvent(btn) {
+function slCopyEvent(e, btn) {
+  if (e) { e.preventDefault(); e.stopPropagation(); }         // don't toggle the row's <details>
   const text = btn.getAttribute('data-copy') || '';
   if (!text) return;
   const done = () => {
@@ -162,6 +163,51 @@ function slCopyEvent(btn) {
   } else {
     _slCopyFallback(text, done);
   }
+}
+
+// Map an action event_id -> its result event (result.caused_by links them), so
+// an http action can show the response it got.
+function _slResultMap(events) {
+  const m = {};
+  for (const ev of events) {
+    if (ev.event_type === 'result' && Array.isArray(ev.caused_by)) {
+      for (const id of ev.caused_by) if (id && !m[id]) m[id] = ev;
+    }
+  }
+  return m;
+}
+
+// The expandable Request / Response panel for an http (or command) action.
+function _slReqRespHtml(ev, result) {
+  const params = (ev.payload || {}).params || {};
+  let req;
+  if (params.command) {
+    req = `<pre class="sl-rr-body">${esc(params.command)}</pre>`;
+  } else {
+    const url = params.url || params.target || '';
+    const method = String(params.method || 'GET').toUpperCase();
+    req = `<div class="sl-rr-first"><span class="sl-rr-method">${esc(method)}</span> <span class="sl-rr-url">${esc(url)}</span></div>`;
+    const h = params.headers;
+    if (h && typeof h === 'object' && Object.keys(h).length) {
+      req += '<div class="sl-rr-hdrs">' + Object.keys(h).map(k =>
+        `<div><span class="sl-rr-k">${esc(k)}:</span> ${esc(h[k])}</div>`).join('') + '</div>';
+    }
+    if (params.body) req += `<pre class="sl-rr-body">${esc(params.body)}</pre>`;
+  }
+  let resp;
+  if (result) {
+    const rp = result.payload || {};
+    const o = rp.observed || {};
+    const st = [o.execution_status, o.result_class].filter(Boolean).join(' / ');
+    resp = `<div class="sl-rr-first">${esc(rp.summary || '(no summary recorded)')}` +
+           (st ? ` <span class="sl-rr-class">[${esc(st)}]</span>` : '') + '</div>';
+  } else {
+    resp = '<div class="sl-rr-first sl-rr-dim">No paired response recorded.</div>';
+  }
+  return '<div class="sl-detail">' +
+           `<div class="sl-rr-block"><div class="sl-rr-head">Request</div>${req}</div>` +
+           `<div class="sl-rr-block"><div class="sl-rr-head">Response</div>${resp}</div>` +
+         '</div>';
 }
 
 function renderSessionLog() {
@@ -180,6 +226,7 @@ function renderSessionLog() {
   }
 
   // One styled row per event: [TYPE badge] · [time · seq] · the flattened reasoning.
+  const resultMap = _slResultMap(_sessionLogEvents);
   out.innerHTML = events.map(ev => {
     const t   = _SL_TYPE[ev.event_type] || { label: (ev.event_type || '').toUpperCase() };
     const ts  = ev.occurred_at ? new Date(ev.occurred_at).toLocaleTimeString('en-GB') : '--:--:--';
@@ -187,14 +234,20 @@ function renderSessionLog() {
     const cls = 'sl-' + (ev.event_type || 'unknown').replace(/_/g, '-');
     const copy = _slCopyText(ev);
     const copyBtn = copy
-      ? `<button type="button" class="sl-copy" data-copy="${esc(copy)}" onclick="slCopyEvent(this)" title="Copy a runnable command to the clipboard">Copy</button>`
+      ? `<button type="button" class="sl-copy" data-copy="${esc(copy)}" onclick="slCopyEvent(event, this)" title="Copy a runnable command to the clipboard">Copy</button>`
       : '';
-    return `<div class="sl-row ${cls}">` +
-             `<span class="sl-badge">${esc(t.label)}</span>` +
-             `<span class="sl-meta">${esc(ts)} · ${esc(seq)}</span>` +
-             `<span class="sl-body">${esc(_slFlat(ev))}</span>` +
-             copyBtn +
-           `</div>`;
+    const inner =
+      `<span class="sl-badge">${esc(t.label)}</span>` +
+      `<span class="sl-meta">${esc(ts)} · ${esc(seq)}</span>` +
+      `<span class="sl-body">${esc(_slFlat(ev))}</span>` +
+      copyBtn;
+    // HTTP / command actions expand to a Request + Response view.
+    const params = (ev.payload || {}).params || {};
+    if (ev.event_type === 'action' && (params.url || params.target || params.command)) {
+      return `<details class="sl-item ${cls}"><summary class="sl-row">${inner}</summary>` +
+             _slReqRespHtml(ev, resultMap[ev.event_id]) + '</details>';
+    }
+    return `<div class="sl-row ${cls}">${inner}</div>`;
   }).join('');
 }
 

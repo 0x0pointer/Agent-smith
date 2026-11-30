@@ -191,6 +191,13 @@ From operator review of the running branch:
     they apply to **new scans** (existing events/logs aren't backfilled); the Copy itself is frontend.
     Note: this writes request auth headers + login bodies to the log/events — faithful for reproduction,
     consistent with the existing response storage.
+19. **Session Log request/response render.** http (and kali `command`) action rows are now expandable
+    `<details>`: the summary is the row, expanding shows a **Request** block (method · url · headers ·
+    body in a code block) and a **Response** block (the paired `result` event, found via its
+    `caused_by`, with the summary + `[status / class]`). Copy-button clicks `preventDefault/stopPropagation`
+    so they don't toggle the row. Had to beat a legacy global `summary::before { content: "▶ evidence" }`
+    that leaked into the new rows (the same override `.act-row`/`.tr-runs` use). Frontend-only; the
+    Request shows headers/body for scans recorded after #18, method+url for older ones.
 
 ## Not merged
 

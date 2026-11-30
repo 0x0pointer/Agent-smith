@@ -1147,6 +1147,27 @@
     .sl-copy:hover { color: var(--green); border-color: var(--green); }
     .sl-copy.copied { opacity: 1; color: var(--green); border-color: var(--green); }
     @media (hover: none) { .sl-copy { opacity: 1; } }
+    /* Expandable Request / Response detail for http & command action rows. */
+    .sl-item { border-bottom: 1px solid var(--border-subtle); }
+    .sl-item:last-child { border-bottom: none; }
+    .sl-item > summary { list-style: none; cursor: pointer; }
+    .sl-item > summary.sl-row { border-bottom: none; }
+    .sl-item > summary::-webkit-details-marker { display: none; }
+    .sl-item > summary::before, .sl-item[open] > summary::before { content: none; }  /* beat the legacy global "▶ evidence" */
+    .sl-item > summary:hover { background: var(--bg-raised); }
+    .sl-item[open] { background: var(--bg-raised); }
+    .sl-detail { padding: 0.1rem 0.9rem 0.85rem calc(84px + 112px + 1.7rem); display: grid; gap: 0.6rem; }
+    .sl-rr-head { font-family: var(--font-mono); font-size: var(--fs-2xs); text-transform: uppercase;
+      letter-spacing: 0.06em; color: var(--text-dim); margin-bottom: 0.25rem; }
+    .sl-rr-first { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text); overflow-wrap: anywhere; line-height: 1.5; }
+    .sl-rr-method { font-weight: 700; color: var(--purple); }
+    .sl-rr-hdrs { margin-top: 0.3rem; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-muted); line-height: 1.6; }
+    .sl-rr-k { color: var(--text-dim); }
+    .sl-rr-body { margin-top: 0.3rem; background: var(--bg-deep); border: 1px solid var(--border-subtle);
+      border-radius: var(--r-sm); padding: 0.5rem 0.7rem; font-family: var(--font-mono); font-size: var(--fs-2xs);
+      color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto; }
+    .sl-rr-class, .sl-rr-dim { color: var(--text-dim); }
+    @media (max-width: 640px) { .sl-detail { padding-left: 0.9rem; } }
     .sl-row:last-child { border-bottom: none; }
     .sl-row:hover { background: var(--bg-raised); }
     .sl-badge { justify-self: start; font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700;
