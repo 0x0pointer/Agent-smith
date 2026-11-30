@@ -1227,6 +1227,11 @@
     }
     .rail-brand-line { color: #fff; }
     .rail-brand-line.h1-accent { color: var(--green); }
+    /* Text wordmark beside the mark — shown only in the mobile drawer (the full
+       desktop logo already carries its own baked-in wordmark). Coloured with the
+       rail-scoped --text/--green, which stay light on the dark brand panel in
+       both themes. */
+    .rail-brand-word { display: none; }
 
     .rail-nav {
       display: flex; flex-direction: column; gap: 2px;
@@ -1320,6 +1325,12 @@
       /* full vertical nav with labels inside the drawer (undo the <=1100 icon collapse) */
       .rail-brand { justify-content: flex-start; padding: var(--sp-4); border-bottom: 1px solid var(--border-subtle); }
       .rail-brand-text { display: flex; }
+      .rail-brand-word {
+        display: inline-flex; align-items: baseline; white-space: nowrap;
+        font-family: var(--font-display); font-weight: 700; font-size: var(--fs-lg);
+        letter-spacing: 0.01em; color: var(--text);
+      }
+      .rail-brand-word .h1-accent { color: var(--green); }
       .rail-nav { flex-direction: column; padding: var(--sp-3) var(--sp-2); overflow-y: auto; }
       .rail-nav .tab-btn { font-size: var(--fs-sm); gap: var(--sp-3); justify-content: flex-start;
         padding: 0.7rem 0.75rem; border-left: 2px solid transparent; border-bottom: none; }
