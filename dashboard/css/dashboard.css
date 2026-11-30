@@ -3457,6 +3457,27 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
       box-shadow: 0 1px 3px rgba(29,26,70,0.18);
     }
 
+    /* Accent-fill controls. --green/--warn flip to DARK tones in light mode, but
+       these fills hardcode near-black text (#0b1a12) that only reads on BRIGHT
+       green/orange — so in light it's dark-on-dark. Put light text on the dark fill
+       (--green #0b7a44 → #fff is AA 4.8:1). */
+    html[data-theme="light"] .btn-primary,
+    html[data-theme="light"] .btn-primary.cmd-smith-complete-btn,
+    html[data-theme="light"] .kb-cite:hover,
+    html[data-theme="light"] .wiz-steps li.active .wiz-num { color: #fff; }
+    /* Coverage cells: dark-fill states need light text; the light `pending` cell
+       keeps dark ink. (Markers !/… are already #fff and stay.) */
+    html[data-theme="light"] .cov-cell { color: #fff; }
+    html[data-theme="light"] .cov-cell.pending { color: var(--text); }
+    /* "Needs you" count: #fff on a translucent-white chip vanishes on the light
+       (pale-orange/red) button — give it a tinted chip with dark accent text. */
+    html[data-theme="light"] .needs-you-btn .needs-you-count { background: rgba(168,86,0,0.16); color: var(--sev-high); }
+    html[data-theme="light"] .needs-you-btn.is-urgent { color: var(--sev-critical); }
+    html[data-theme="light"] .needs-you-btn.is-urgent .needs-you-count { background: rgba(194,31,40,0.14); color: var(--sev-critical); }
+    /* Hover/accent states that brighten to near-white tones on light surfaces. */
+    html[data-theme="light"] .replay-btn:hover { color: var(--sev-medium); border-color: var(--sev-medium); }
+    html[data-theme="light"] .adj-banner-dismiss { color: var(--sev-critical); border-color: rgba(194,31,40,0.45); }
+
     /* Theme toggle button (rail footer) */
     .theme-toggle-btn { display:inline-flex; align-items:center; gap:6px; justify-content:center; width:100%;
       margin-top:4px; padding:0.45rem 0.7rem; background:none; border:1px solid var(--border);

@@ -102,6 +102,14 @@ From operator review of the running branch:
    emoji terminal. Replaced with a vertical timeline on a severity-dot spine: `Entry → Step N → Impact`,
    full untruncated titles, each step's MITRE technique shown as "advances via Txxxx", and a red-diamond
    Impact marker. Theme-aware via `--sev-*` tokens (identical structure in light and dark, no overrides).
+5. **Light-mode control-contrast pass.** Caught a second class the text-colour audit missed: elements
+   whose *fill* flips. `--green`/`--warn` go to dark tones in light mode, but accent-fill controls
+   (`.btn-primary`, Complete-Scan, wizard Next + step number, `.kb-cite:hover`) hardcode near-black
+   text (`#0b1a12`) that only reads on bright green → dark-on-dark. Gave them light text in light mode.
+   Also: coverage cells (light text on dark-fill states, dark on the light `pending`), the `needs-you`
+   count (was `#fff` on a translucent-white chip → tinted chip + dark accent number, red when urgent),
+   and `.replay-btn:hover` / `.adj-banner-dismiss` (bright hover tones → dark severity tokens). Verified
+   against a real-markup control swatch in both themes.
 
 ## Not merged
 
