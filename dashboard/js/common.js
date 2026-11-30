@@ -465,15 +465,31 @@
         }
       }
 
-      // Resume button — only when the scan is open AND idle.
+      // Resume button — shown when the scan is open-but-idle (Smith died on its
+      // own while still running) OR when the operator ended a control-plane run
+      // (stopped/complete) that can be picked back up. restartSmith() → POST
+      // /api/restart-smith delegates a run-scoped request to
+      // orchestrator.resume_run(), which revives a stopped/complete run.
       const restartBtn = document.getElementById('cmd-restart-btn');
       const hint       = document.getElementById('cmd-smith-status-hint');
       if (!restartBtn) return;
+
+      // A *selected* control-plane run (not the local CLI scan) that ended in a
+      // resumable terminal state. Only these two statuses are revivable by
+      // orchestrator.resume_run(), so don't offer Resume for limit_reached etc.
+      const _selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
+      const _runScoped = !!_selRun && _selRun !== 'local';
+      const _endedResumable = _runScoped && ['stopped', 'complete'].includes(sessionRes?.status);
 
       if (window._scanIdle) {
         restartBtn.style.display = 'inline-block';
         restartBtn.disabled = false;   // reset in case a prior click left it disabled
         if (hint) hint.textContent = 'The scan is idle. Send Smith an instruction or press Resume to continue.';
+      } else if (_endedResumable) {
+        // A run the operator stopped/completed — offer Resume alongside Triage.
+        // renderCmdCenter owns the hint (post-scan guidance); don't clobber it.
+        restartBtn.style.display = 'inline-block';
+        restartBtn.disabled = false;
       } else {
         restartBtn.style.display = 'none';
         // Only assert the "keep testing" hint while the scan is actually running.
@@ -794,14 +810,21 @@
     if (completeBtn) completeBtn.style.display = terminal ? 'none' : '';
     if (triageBtn)   triageBtn.style.display   = terminal ? '' : 'none';
     if (triageHint && terminal && !session.triage_requested) {
-      triageHint.textContent = 'Scan stopped. Run triage to relaunch Smith and have it adjudicate the findings.';
+      const selRun    = (typeof _selectedRunId === 'function') ? _selectedRunId() : '';
+      const canResume = !!selRun && selRun !== 'local' && ['stopped', 'complete'].includes(session.status);
+      triageHint.textContent = canResume
+        ? 'Scan stopped. Resume to keep testing where Smith left off, or run Triage to adjudicate the findings so far.'
+        : 'Scan stopped. Run triage to relaunch Smith and have it adjudicate the findings.';
     }
   }
 
   // Terminal (stopped) scan states — anything that is not actively running and
-  // not paused for human intervention.
+  // not paused for human intervention. 'stopped' is what a control-plane run
+  // gets when the operator force-stops it (orchestrator._end_run); treat it like
+  // the other ended states so the Command Center retires Complete/Force-stop and
+  // offers Triage (and Resume — see _pollSmithStatus).
   function _isTerminalStatus(st) {
-    return ['complete', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
+    return ['complete', 'stopped', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
   }
 
   let _lastCoverage = null;
