@@ -83,7 +83,7 @@
       requiredCount
         ? `<span class="cov-stat cov-vulnerable">${requiredCount} gate-required</span>`
         : '',
-      `<span style="font-size:var(--fs-sm);color:var(--text-dim);align-self:center">active skill: <strong style="color:#f0f6fc">${s.skill ? '/'+s.skill : '—'}</strong></span>`,
+      `<span class="skills-active">active skill <strong>${s.skill ? '/' + esc(s.skill) : '—'}</strong></span>`,
     ].join('') + _recallUsageHtml(s.recall_usage);
 
     // Group skills

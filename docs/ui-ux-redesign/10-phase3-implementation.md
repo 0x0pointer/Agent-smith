@@ -121,7 +121,12 @@ From operator review of the running branch:
    `alert()` on error). Replaced with `promptAction()` — a styled in-page `<dialog>` (sibling of the
    existing `confirmAction()`): title, context, a real textarea, Cancel + action buttons, theme-aware,
    Esc/backdrop cancel, Cmd/Ctrl+Enter confirm. Errors now surface inline on the card. The two card
-   buttons were also upgraded from hardcoded-colour inline styles to `.btn` components.
+   buttons were also upgraded from hardcoded-colour inline styles to `.btn` components; the Dismiss
+   confirm is the red-outline `btn-danger` (and `btn-danger` text was darkened in light mode).
+8. **Skills summary bar spacing.** The `.skills-summary` flex+gap rule targeted a *class*, but the
+   element only had `id="skills-summary"` — so the gap never applied and the "active skill" ran into the
+   "invoked" pill. Added the class; made "active skill" a proper chip (companion to the stat pills) with
+   the skill name in brand green instead of a hardcoded `#f0f6fc` (which was invisible in light).
 
 ## Not merged
 

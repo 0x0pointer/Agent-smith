@@ -895,6 +895,15 @@
     .skills-summary {
       display: flex; gap: 0.6rem; flex-wrap: wrap; margin-bottom: 1rem; align-items: center;
     }
+    /* "active skill" chip — a styled companion to the cov-stat pills (theme-aware). */
+    .skills-active {
+      display: inline-flex; align-items: center; gap: 0.45rem;
+      padding: 0.3rem 0.7rem; border-radius: var(--r-md);
+      background: var(--bg-raised); border: 1px solid var(--border-subtle);
+      font-family: var(--font-mono); font-size: var(--fs-2xs); letter-spacing: 0.04em;
+      text-transform: uppercase; color: var(--text-dim);
+    }
+    .skills-active strong { color: var(--green); font-weight: 700; text-transform: none; letter-spacing: 0; }
     .skills-grid {
       display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 0.6rem;
     }
