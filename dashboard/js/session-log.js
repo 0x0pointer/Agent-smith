@@ -106,17 +106,16 @@ function renderSessionLog() {
     return;
   }
 
-  // One raw line per event: "HH:MM:SS  NNN  TYPE      <flattened reasoning/action text>"
+  // One styled row per event: [TYPE badge] · [time · seq] · the flattened reasoning.
   out.innerHTML = events.map(ev => {
-    const t   = _SL_TYPE[ev.event_type] || { label: (ev.event_type || '').toUpperCase(), color: '#94a3b8' };
+    const t   = _SL_TYPE[ev.event_type] || { label: (ev.event_type || '').toUpperCase() };
     const ts  = ev.occurred_at ? new Date(ev.occurred_at).toLocaleTimeString('en-GB') : '--:--:--';
     const seq = ev.sequence != null ? String(ev.sequence).padStart(3, '0') : '···';
-    const tag = t.label.padEnd(9);
     const cls = 'sl-' + (ev.event_type || 'unknown').replace(/_/g, '-');
-    return `<div class="sl-line ${cls}">` +
-             `<span class="sl-gutter">${esc(ts)}  ${esc(seq)}  </span>` +
-             `<span class="sl-tag" style="color:${t.color}">${esc(tag)}</span>` +
-             `<span class="sl-text">${esc(_slFlat(ev))}</span>` +
+    return `<div class="sl-row ${cls}">` +
+             `<span class="sl-badge">${esc(t.label)}</span>` +
+             `<span class="sl-meta">${esc(ts)} · ${esc(seq)}</span>` +
+             `<span class="sl-body">${esc(_slFlat(ev))}</span>` +
            `</div>`;
   }).join('');
 }

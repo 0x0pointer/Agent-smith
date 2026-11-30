@@ -163,6 +163,12 @@ From operator review of the running branch:
     + session.json). A **Resume** button appears on the Scans row (and overview card) for
     idle/stopped/complete scans — not for the local scan or an actively-running one. A genuinely
     *failed* run still can't resume (guarded + tested). Needs a dashboard restart to load.
+15. **Session Log restyle.** It rendered the per-session reasoning stream as a raw monospace console
+    dump (`.sl-line`), which read as unfinished next to the styled Timeline. Redesigned to Timeline-grade
+    rows (`.sl-row`): a theme-aware type **badge** (NOTE/DECISION/ACTION/RESULT/FINDING/COVERAGE in
+    token colours), a mono time·seq gutter, and the reasoning body in the body font, in a bordered card
+    with per-row separators + hover. The data flow is unchanged (verified the renderer against the live
+    run's 952 events); this was presentation only. Frontend-only — no restart.
 
 ## Not merged
 

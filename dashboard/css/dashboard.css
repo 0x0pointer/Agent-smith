@@ -1116,18 +1116,34 @@
     #session-log-filter:focus { outline: 1px solid var(--green); }
     /* Raw console-style reasoning log — one line per captured event. */
     #session-log-output {
-      background: var(--bg-deep); border: 1px solid var(--border-subtle); border-radius: var(--r-md);
-      padding: 0.7rem 0.9rem; height: 620px; overflow-y: auto;
-      font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.6;
+      background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--r-md);
+      max-height: 640px; overflow-y: auto; overflow-x: hidden;
     }
-    .sl-line   { display: block; white-space: pre-wrap; word-break: break-word; }
-    .sl-gutter { color: var(--text-muted); }
-    .sl-tag    { font-weight: 700; }
-    .sl-text   { color: var(--text); }
-    .sl-line.sl-note .sl-text    { color: #c4b5fd; }
-    .sl-line.sl-decision .sl-text{ color: #bfdbfe; }
-    .sl-line.sl-finding .sl-text { color: #fca5a5; font-weight: 600; }
-    .sl-line.sl-coverage .sl-text{ color: #fde68a; }
+    #session-log-output .empty-placeholder { padding: 0.9rem; }
+    /* Styled reasoning rows (replaces the raw console dump): a type badge, a mono
+       time·seq gutter, and the flattened reasoning text. Theme-aware. */
+    .sl-row { display: grid; grid-template-columns: 84px 112px minmax(0,1fr); gap: 0 0.85rem;
+      align-items: baseline; padding: 0.45rem 0.85rem; border-bottom: 1px solid var(--border-subtle);
+      font-size: var(--fs-sm); }
+    .sl-row:last-child { border-bottom: none; }
+    .sl-row:hover { background: var(--bg-card); }
+    .sl-badge { justify-self: start; font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700;
+      letter-spacing: 0.04em; padding: 1px 7px; border-radius: var(--r-sm); border: 1px solid var(--border-subtle);
+      color: var(--text-dim); white-space: nowrap; }
+    .sl-meta { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
+    .sl-body { color: var(--text); overflow-wrap: anywhere; line-height: 1.5; }
+    .sl-row.sl-note     .sl-badge { color: var(--purple);     border-color: var(--purple);     background: var(--purple-dim); }
+    .sl-row.sl-result   .sl-badge { color: var(--green);      border-color: var(--green);      background: var(--green-dim); }
+    .sl-row.sl-finding  .sl-badge { color: var(--sev-high);   border-color: var(--sev-high); }
+    .sl-row.sl-coverage .sl-badge { color: var(--sev-medium); border-color: var(--sev-medium); }
+    .sl-row.sl-decision .sl-badge { color: #6ea8ff; border-color: #6ea8ff; }
+    .sl-row.sl-note .sl-body    { color: var(--text-muted); }
+    .sl-row.sl-finding .sl-body { color: var(--sev-high); font-weight: 600; }
+    html[data-theme="light"] .sl-row.sl-decision .sl-badge { color: #2563b8; border-color: #2563b8; }
+    @media (max-width: 640px) {
+      .sl-row { grid-template-columns: 1fr; gap: 2px 0; }
+      .sl-meta { grid-row: 1; justify-self: end; }
+    }
 
     /* ══════════════════════════════════════════════════════════════════════════
        REDESIGN — left-rail shell + sticky status. Rules below intentionally
