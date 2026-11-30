@@ -1,3 +1,11 @@
+  // Coverage-tab state. These declarations were lost when dashboard.html was split
+  // into the dashboard/ package: renderCoverage() reads _openCovEndpoints (and
+  // pollCoverage writes _covData), and with no declaration the read threw a
+  // ReferenceError on the first endpoint — aborting the render and leaving the
+  // "Nothing mapped yet" placeholder in place even though the matrix had data.
+  let _covData = null;                // last /api/coverage payload
+  let _openCovEndpoints = new Set();  // endpoint ids whose param rows are expanded
+
   function toggleCovEndpoint(epId) {
     if (_openCovEndpoints.has(epId)) _openCovEndpoints.delete(epId);
     else _openCovEndpoints.add(epId);

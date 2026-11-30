@@ -133,6 +133,14 @@ From operator review of the running branch:
 10. **Wishlist "Operator:" resolution note.** Hardcoded light-green (`#86efac` on a faint-green fill) →
     invisible on the light workspace. Replaced with a neutral, theme-aware note box (`--bg-raised` /
     `--text-muted`) and an "OPERATOR" mono label; reads for both fulfilled and dismissed.
+11. **Coverage tab showed nothing despite data (functional bug, not styling).** `coverage.js` read
+    `_openCovEndpoints` (and wrote `_covData`) with **no declaration** — lost when `dashboard.html` was
+    split into the `dashboard/` package. `renderCoverage()` threw `ReferenceError` on the first endpoint
+    row; `pollCoverage`'s `catch{}` swallowed it, so the matrix never rendered and the "Nothing mapped
+    yet" placeholder stayed even though the DB snapshot had 64 endpoints / 1038 cells. Restored the two
+    declarations. Verified with a DOM-stubbed harness against the live run's real data: pre-fix 0 rows /
+    no table, post-fix 64 endpoint rows + summary + badge. Audited the sibling fragments — every other
+    collection global (`_openFixPanels`, `_wmCy`, `_actOpenKeys`, …) is declared, so this was isolated.
 
 ## Not merged
 
