@@ -70,7 +70,7 @@ function pfLocalRun() {
   if (!local) return null;
   return {
     run_id: local.run_id, target: local.target, status: local.status, depth: local.depth,
-    created_at: local.created_at, updated_at: local.updated_at,
+    created_at: local.created_at, updated_at: local.updated_at, local: true,
   };
 }
 

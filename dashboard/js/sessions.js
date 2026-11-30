@@ -238,21 +238,29 @@ function deselectRun() {
 async function removeRun(runId, btn) {
   if (!runId) return;
   const row = (_runsCache || []).find(r => r.run_id === runId) || {};
-  const name = row.target ? row.target : runId;
+  const isLocal = !!row.local || runId === _LOCAL_RUN_ID;
+  const name = row.target ? row.target : (isLocal ? 'the local scan' : runId);
   const ok = await confirmAction({
-    title: 'Permanently delete this scan?',
-    body: 'This stops ' + name + ', deletes its findings, coverage, logs and working ' +
-          'directory, and removes it from the list. It cannot be undone.',
-    confirmLabel: 'Delete scan',
+    title: isLocal ? 'Clear the local scan?' : 'Permanently delete this scan?',
+    body: isLocal
+      ? 'This wipes the local (CLI) scan — findings, coverage, logs and state for ' + name +
+        ' — and removes it from the list. It cannot be undone.'
+      : 'This stops ' + name + ', deletes its findings, coverage, logs and working ' +
+        'directory, and removes it from the list. It cannot be undone.',
+    confirmLabel: isLocal ? 'Clear local scan' : 'Delete scan',
   });
   if (!ok) return;
-  if (btn) { btn.disabled = true; btn.textContent = 'Deleting…'; }
+  if (btn) { btn.disabled = true; btn.textContent = isLocal ? 'Clearing…' : 'Deleting…'; }
   try {
-    const r = await fetch('/api/runs/' + encodeURIComponent(runId), {
-      method: 'DELETE', headers: _headersFor(_operatorToken()),
-    });
+    // Local scan has no control-plane row — clear the repo-root workspace so
+    // pfLocalRun() stops surfacing it. Real runs permanently delete.
+    const url = isLocal ? '/api/clear' : '/api/runs/' + encodeURIComponent(runId);
+    const r = await fetch(url, { method: 'DELETE', headers: _headersFor(_operatorToken()) });
     if (!r.ok) throw new Error(String(r.status));
     if (_selectedRunId() === runId) _setSelectedRunId('');
+    // Refresh the overview too so the local scan (detected from the repo-root
+    // workspace that /api/clear just wiped) actually drops off the list.
+    if (typeof pollPlatform === 'function') await pollPlatform();
     await pollSessions();
   } catch (e) {
     if (btn) { btn.disabled = false; btn.textContent = 'Failed'; setTimeout(() => { btn.textContent = 'Remove'; }, 3000); }
@@ -504,6 +512,13 @@ function _renderRuns(rows, total) {
     const isSel = r.run_id === selected;
     const st = _runStatus(r);
     const started = _fmtRunTime(r.created_at);
+    // The "Local" scan is the client-driven run (no control-plane row); its
+    // Remove clears the repo-root workspace instead of deleting a run (handled
+    // in removeRun). Real runs permanently delete.
+    const isLocal = !!r.local || r.run_id === _LOCAL_RUN_ID;
+    const removeTitle = isLocal ? 'Clear the local (CLI) scan' : 'Permanently delete this scan';
+    const removeBtn =
+      `<button type="button" class="runs-remove-btn" data-action="remove-run" data-run-id="${_sessEsc(r.run_id)}" title="${removeTitle}">Remove</button>`;
     return `<tr class="sess-row${isSel ? ' sess-new' : ''}" data-run-id="${_sessEsc(r.run_id)}" title="Open this scan">
       <td class="runs-target">${_sessEsc(r.target || '—')}${isSel ? ' <span class="badge-cur">OPEN</span>' : ''}</td>
       <td><span class="sess-status sess-${_sessEsc(st)}">${_sessEsc(st)}</span></td>
@@ -513,7 +528,7 @@ function _renderRuns(rows, total) {
       <td class="runs-type">${_scanTypeCell(r)}</td>
       <td title="${_sessEsc(started.title)}">${_sessEsc(started.text)}</td>
       <td class="sess-id">${_sessEsc(r.run_id || '')}</td>
-      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button><button type="button" class="runs-remove-btn" data-action="remove-run" data-run-id="${_sessEsc(r.run_id)}" title="Permanently delete this scan">Remove</button></td>
+      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button>${removeBtn}</td>
     </tr>`;
   }).join('');
   out.innerHTML = `<table class="sessions-table">

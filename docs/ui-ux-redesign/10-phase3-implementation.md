@@ -151,9 +151,11 @@ From operator review of the running branch:
     permanently deletes a scan: new `DELETE /api/runs/{id}` → `orchestrator.delete_run()` stops the
     agent + tooling, deletes the run's workdir (path-guarded by `_contained_workdir`) and every
     run-scoped DB row (`repository.delete_run`), confirmed first via `confirmAction` (new
-    `test_delete_run_*` covers it). And tunnels are now **auto-cleaned when a scan is completed or
-    stopped** — `await _cleanup_tunnels()` added to `_end_platform_run` and the single-run
-    `/api/complete` + `/api/force-stop` paths — so the manual button is no longer needed.
+    `test_delete_run_*` covers it). The **Local** (client/CLI) scan has no control-plane row, so its
+    Remove clears the repo-root workspace (`DELETE /api/clear`) and refreshes the overview so it drops
+    off the list, rather than hitting the per-run delete. And tunnels are now **auto-cleaned when a scan
+    is completed or stopped** — `await _cleanup_tunnels()` added to `_end_platform_run` and the
+    single-run `/api/complete` + `/api/force-stop` paths — so the manual button is no longer needed.
 
 ## Not merged
 
