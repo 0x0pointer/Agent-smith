@@ -491,8 +491,8 @@ function _pfSyncFindingControls() {
 
 // ── New Scan wizard ──────────────────────────────────────────────────────────
 const _WIZ_DEPTHS = {
-  recon: 'Recon · about 15 min',
-  standard: 'Standard · about 45 min',
+  recon: 'Recon',
+  standard: 'Standard',
   thorough: 'Thorough · runs until you stop it',
   danger: 'Danger · thorough, plus internal hosts',
 };
