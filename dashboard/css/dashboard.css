@@ -1330,11 +1330,11 @@
       .rail-footer .tunnel-btn, .rail-footer .clear-btn { font-size: var(--fs-sm); padding: 0.55rem 0.7rem; }
       .rail-footer .tunnel-btn::before, .rail-footer .clear-btn::before { content: none; }
       .rail-footer .ai-disclaimer { display: block; }
-      /* hamburger — sticky in the content flow (robust: no fixed-positioning quirks) */
+      /* hamburger — now the first child of the sticky scan-bar header (layout
+         + order handled in the mobile top app-bar block below). */
       .rail-hamburger {
         display: inline-flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
-        position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 40;
-        margin: 10px 0 0 12px; width: 42px; height: 42px; border-radius: var(--r-md);
+        order: 0; flex: 0 0 auto; width: 40px; height: 40px; border-radius: var(--r-md);
         background: var(--surface-2); border: 1px solid var(--border); cursor: pointer;
       }
       .rail-hamburger span { display: block; width: 18px; height: 2px; background: var(--text); border-radius: 2px; pointer-events: none; }
@@ -2492,6 +2492,9 @@ button:disabled, [aria-disabled="true"] { cursor: not-allowed; }
   border-bottom: 1px solid var(--border-subtle);
 }
 .scan-bar-cp { display: none; }
+/* Hamburger + brand belong to the phone top app-bar only; the left rail owns
+   branding + nav on desktop (see the <=720px block below). */
+.scan-bar-brand { display: none; }
 body.cp-platform .scan-bar-cp { display: inline-flex; }
 .scan-bar-field { align-items: center; gap: var(--sp-2); min-width: 0; flex: 0 1 440px; }
 .scan-bar-label, .scan-bar-count {
@@ -2514,6 +2517,47 @@ body.cp-platform .scan-bar-cp { display: inline-flex; }
 .scan-bar-new { order: 5; }
 body.scan-gated .scan-bar #status, body.scan-gated .scan-bar-link { display: none; }
 body.scan-gated .scan-bar-new { margin-left: auto; }
+
+/* ── Phone top app-bar (<=720px) ─────────────────────────────────────────────
+   The scan switcher row doubles as a sticky mobile header: hamburger + logo on
+   the first line, the scan pull-down full-width on the line beneath, and a
+   compact meta row (Needs you · status) last. Rules are anchored on the
+   #scan-bar id so their flex order/display win over the scattered base
+   `.scan-bar …` order rules regardless of source order. Theme-aware surface
+   (no dark-chip-in-light). */
+@media (max-width: 720px) {
+  .main { padding-left: 1rem; padding-right: 1rem; }
+  #scan-bar.scan-bar {
+    position: sticky; top: 0; z-index: 60;
+    margin: 0 -1rem var(--sp-3);
+    padding: calc(env(safe-area-inset-top) + 0.5rem) 1rem 0.55rem;
+    gap: 0.5rem 0.6rem; min-height: 0; align-items: center;
+    background: color-mix(in srgb, var(--bg) 90%, transparent);
+    -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+  #scan-bar .rail-hamburger { order: 0; }
+  #scan-bar .scan-bar-brand {
+    display: inline-flex; align-items: center; gap: 0.5rem; order: 1;
+    margin-right: auto; min-width: 0;
+  }
+  #scan-bar .scan-bar-logo { width: 30px; height: 30px; border-radius: 8px; display: block; flex: 0 0 auto; }
+  #scan-bar .scan-bar-wordmark {
+    font-family: var(--font-display); font-weight: 700; font-size: var(--fs-md);
+    letter-spacing: 0.01em; color: var(--text); white-space: nowrap;
+  }
+  #scan-bar .scan-bar-wordmark .h1-accent { color: var(--green); }
+  #scan-bar .scan-bar-new { order: 2; flex: 0 0 auto; margin: 0; }
+  body.scan-gated #scan-bar .scan-bar-new { margin: 0; }  /* override base margin-left:auto */
+  #scan-bar .scan-bar-field { order: 3; flex: 1 1 100%; gap: 0.5rem; }
+  #scan-bar .scan-bar-field .scan-bar-label { flex: 0 0 auto; }
+  #scan-bar #scan-switcher { min-height: 42px; font-size: var(--fs-md); }
+  #scan-bar .needs-you { order: 4; }
+  #scan-bar .scan-bar-count { order: 5; align-self: center; }
+  #scan-bar #status { order: 6; margin: 0 0 0 auto; }
+  #scan-bar .scan-bar-link { display: none; }             /* the drawer already has "Scans" */
+  body.rail-open { overflow: hidden; }                    /* lock page scroll while the drawer is open */
+}
 
 /* ── Command panel: status strip + one action row; composer on demand ── */
 #cmd-center { border-radius: var(--r-lg); margin-bottom: var(--sp-5); background: var(--bg-card); }

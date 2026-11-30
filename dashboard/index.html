@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=69">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=70">
 </head>
 <body>
 <div class="app-shell">
@@ -85,12 +85,20 @@
 
 <!-- ── Main column ───────────────────────────────────────────────────────── -->
 <main class="main">
-<!-- Mobile nav: hamburger opens the off-canvas rail drawer (<=720px) -->
-<button class="rail-hamburger" id="rail-hamburger" aria-label="Open navigation menu" aria-controls="rail" aria-expanded="false" onclick="toggleRailDrawer()"><span></span><span></span><span></span></button>
+<!-- Mobile off-canvas drawer scrim (<=720px) -->
 <div class="rail-scrim" id="rail-scrim" onclick="closeRailDrawer()" aria-hidden="true"></div>
-<!-- ── Scan bar: which scan the dashboard is showing + start a new one ───────
-     Shown only in platform mode (body.cp-platform, set by sessions.js). -->
+<!-- ── Scan bar ─────────────────────────────────────────────────────────────
+     Desktop: the scan switcher row (platform mode only, body.cp-platform).
+     Phones (<=720px): this doubles as the sticky top app-bar — the hamburger and
+     logo sit on the first line and the scan pull-down spans the line beneath.
+     The hamburger + brand are hidden on desktop, where the left rail owns both
+     branding and navigation. -->
 <div id="scan-bar" class="scan-bar">
+  <button class="rail-hamburger" id="rail-hamburger" aria-label="Open navigation menu" aria-controls="rail" aria-expanded="false" onclick="toggleRailDrawer()"><span></span><span></span><span></span></button>
+  <span class="scan-bar-brand" aria-hidden="true">
+    <img class="scan-bar-logo" src="/static/img/logo.svg" alt="" onerror="this.style.display='none'">
+    <span class="scan-bar-wordmark">Agent-<span class="h1-accent">Smith</span></span>
+  </span>
   <label class="scan-bar-field scan-bar-cp" for="scan-switcher">
     <span class="scan-bar-label">Scan</span>
     <select id="scan-switcher" aria-label="Switch scan"><option value="">Loading…</option></select>
