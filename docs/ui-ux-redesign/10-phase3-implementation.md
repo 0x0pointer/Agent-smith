@@ -156,6 +156,13 @@ From operator review of the running branch:
     off the list, rather than hitting the per-run delete. And tunnels are now **auto-cleaned when a scan
     is completed or stopped** — `await _cleanup_tunnels()` added to `_end_platform_run` and the
     single-run `/api/complete` + `/api/force-stop` paths — so the manual button is no longer needed.
+14. **Resume a stopped/completed scan.** Previously only an *idle* run (worker quiet, run still active)
+    could resume; a run the operator **stopped** or **completed** was terminal. Now those are
+    resumable: `orchestrator.resume_run` accepts `_RESUMABLE_TERMINAL_STATUSES = {stopped, complete}`,
+    respawns the agent, and `_revive_run_status` flips the run back to `running` (DB snapshot + run row
+    + session.json). A **Resume** button appears on the Scans row (and overview card) for
+    idle/stopped/complete scans — not for the local scan or an actively-running one. A genuinely
+    *failed* run still can't resume (guarded + tested). Needs a dashboard restart to load.
 
 ## Not merged
 

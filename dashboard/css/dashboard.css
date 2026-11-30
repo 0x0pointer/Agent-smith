@@ -2321,6 +2321,13 @@
 }
 .runs-remove-btn:hover:not(:disabled) { color: var(--sev-critical); border-color: var(--sev-critical); }
 .runs-remove-btn:disabled { opacity: 0.55; cursor: default; }
+.runs-resume-btn {
+  background: none; border: 1px solid var(--border); color: var(--text-muted); border-radius: var(--r-sm);
+  padding: 0.2rem 0.6rem; margin-left: 0.4rem; font-size: var(--fs-2xs); font-family: var(--font-mono); cursor: pointer;
+  transition: color var(--dur), border-color var(--dur);
+}
+.runs-resume-btn:hover:not(:disabled) { color: var(--green); border-color: var(--green); }
+.runs-resume-btn:disabled { opacity: 0.55; cursor: default; }
 .sess-starting { color: var(--purple); }
 .sess-failed   { color: var(--sev-critical); }
 .sess-stopped  { color: var(--text-dim); }

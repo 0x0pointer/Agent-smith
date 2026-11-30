@@ -150,7 +150,7 @@ function _pfRunCard(run, compact) {
   const needs = (run.needs_you || []).map(n => `<li>${esc(n)}</li>`).join('');
   const id = esc(run.run_id);
   const actions = [`<button type="button" class="btn btn-primary btn-sm" data-pf-action="open-run" data-run-id="${id}">Open</button>`];
-  if (!run.local && run.status === 'idle') {
+  if (!run.local && (run.status === 'idle' || run.status === 'stopped' || run.status === 'complete')) {
     actions.push(`<button type="button" class="btn btn-secondary btn-sm" data-pf-action="resume-run" data-run-id="${id}">Resume</button>`);
   }
   if (!run.local && !compact) {

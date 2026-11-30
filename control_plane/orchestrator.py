@@ -744,6 +744,8 @@ def _worker_startup_problem(run_id: str, pid: int, workdir: Path, client: str = 
 
 _WORKER_SNAPSHOT = "worker"
 _ACTIVE_STATUSES = {"starting", "running", "intervention_required"}
+# Ended runs the operator can pick back up: resume respawns the agent + revives it.
+_RESUMABLE_TERMINAL_STATUSES = {"stopped", "complete"}
 
 
 def _save_worker(repo, run_id: str, pid: int) -> None:
@@ -835,7 +837,10 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
     if _worker_alive(_worker_pid(repo, run_id)):
         return {"run_id": run_id, "resumed": False, "reason": "already running"}
     status = str(row.get("status") or "")
-    if status not in _ACTIVE_STATUSES:
+    # An idle/active run resumes in place; a run the operator deliberately ended
+    # (stopped/complete) can be picked back up — respawn its agent and revive it.
+    resumable_terminal = status in _RESUMABLE_TERMINAL_STATUSES
+    if status not in _ACTIVE_STATUSES and not resumable_terminal:
         return {"run_id": run_id, "resumed": False, "reason": "run has ended" if status else "run is not active"}
     workdir = _contained_workdir(run_id, row.get("workdir"))
     workdir.mkdir(parents=True, exist_ok=True)
@@ -856,7 +861,23 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
         model=str(stored.get("model") or ""),
     )
     _save_worker(repo, run_id, pid)
+    if resumable_terminal:
+        _revive_run_status(repo, run_id, workdir, row)
     return {"run_id": run_id, "resumed": True, "pid": pid}
+
+
+def _revive_run_status(repo, run_id: str, workdir: Path, row: dict) -> None:
+    """Flip a resumed (previously stopped/complete) run back to running — in the
+    DB snapshot, the run row, and the run's own session.json — so the dashboard,
+    watchdog and exports all see it live again."""
+    session_doc = repo.load_snapshot(run_id, "session") or {"run_id": run_id}
+    session_doc["status"] = "running"
+    for key in ("stop_reason", "finished", "cleanup_errors"):
+        session_doc.pop(key, None)
+    workdir_s = str(row.get("workdir") or session_doc.get("workdir") or str(workdir))
+    repo.upsert_run(run_id, session_doc, workdir_s)
+    repo.save_snapshot(run_id, "session", session_doc)
+    _write_run_session_file(run_id, workdir_s, {"status": "running"})
 
 
 def _read_json(url: str, timeout: float = 2.0) -> tuple[int | None, object]:

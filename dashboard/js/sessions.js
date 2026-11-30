@@ -267,6 +267,26 @@ async function removeRun(runId, btn) {
   }
 }
 
+// Resume a scan: an idle run restarts in place; a stopped/complete run is picked
+// back up (the agent respawns and the run flips back to running). Not
+// destructive, so no confirm — POST /api/runs/<id>/resume, then refresh.
+async function resumeRun(runId, btn) {
+  if (!runId) return;
+  if (btn) { btn.disabled = true; btn.textContent = 'Resuming…'; }
+  try {
+    const r = await fetch('/api/runs/' + encodeURIComponent(runId) + '/resume', {
+      method: 'POST', headers: _headersFor(_operatorToken()),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(String(r.status));
+    if (typeof pollPlatform === 'function') await pollPlatform();
+    await pollSessions();
+    if (d && d.resumed === false && btn) { btn.disabled = false; btn.textContent = 'Resume'; }
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = 'Failed'; setTimeout(() => { btn.textContent = 'Resume'; }, 3000); }
+  }
+}
+
 // ── New Scan dialog ──────────────────────────────────────────────────────────
 let _startRunBusy = false;
 
@@ -519,6 +539,12 @@ function _renderRuns(rows, total) {
     const removeTitle = isLocal ? 'Clear the local (CLI) scan' : 'Permanently delete this scan';
     const removeBtn =
       `<button type="button" class="runs-remove-btn" data-action="remove-run" data-run-id="${_sessEsc(r.run_id)}" title="${removeTitle}">Remove</button>`;
+    // Resume: an idle run restarts in place; a stopped/complete run is picked
+    // back up (respawns the agent). Not for the local scan or an active one.
+    const canResume = !isLocal && (st === 'idle' || st === 'stopped' || st === 'complete');
+    const resumeBtn = canResume
+      ? `<button type="button" class="runs-resume-btn" data-action="resume-run" data-run-id="${_sessEsc(r.run_id)}" title="Resume this scan">Resume</button>`
+      : '';
     return `<tr class="sess-row${isSel ? ' sess-new' : ''}" data-run-id="${_sessEsc(r.run_id)}" title="Open this scan">
       <td class="runs-target">${_sessEsc(r.target || '—')}${isSel ? ' <span class="badge-cur">OPEN</span>' : ''}</td>
       <td><span class="sess-status sess-${_sessEsc(st)}">${_sessEsc(st)}</span></td>
@@ -528,7 +554,7 @@ function _renderRuns(rows, total) {
       <td class="runs-type">${_scanTypeCell(r)}</td>
       <td title="${_sessEsc(started.title)}">${_sessEsc(started.text)}</td>
       <td class="sess-id">${_sessEsc(r.run_id || '')}</td>
-      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button>${removeBtn}</td>
+      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button>${resumeBtn}${removeBtn}</td>
     </tr>`;
   }).join('');
   out.innerHTML = `<table class="sessions-table">
@@ -787,6 +813,8 @@ function _initScansTab() {
     if (t.closest && t.closest('[data-action="clear-filters"]')) { clearRunFilters(); return; }
     const rm = t.closest && t.closest('[data-action="remove-run"]');
     if (rm) { ev.stopPropagation(); removeRun(rm.getAttribute('data-run-id'), rm); return; }
+    const rs = t.closest && t.closest('[data-action="resume-run"]');
+    if (rs) { ev.stopPropagation(); resumeRun(rs.getAttribute('data-run-id'), rs); return; }
     const row = t.closest && t.closest('[data-run-id]');
     if (row) selectRun(row.getAttribute('data-run-id'), { tab: 'findings' });
   });
