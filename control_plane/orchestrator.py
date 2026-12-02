@@ -1096,7 +1096,7 @@ def create_run(payload: object) -> dict:
             candidate, target, depth, scope or [target], out_of_scope,
             limits=seed_limits, scan_mode=scan_mode, client=client, model=model,
             workdir=str(candidate_workdir), status="starting", started=seed_started,
-            source_instance=None,
+            source_instance=source_instance,
         )
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
             run_id = candidate
