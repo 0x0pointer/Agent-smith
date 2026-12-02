@@ -80,7 +80,8 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
 
     seed = seed_session_doc("run-adopt", "http://t.example", "danger",
                             client="opencode", model="prov/mdl", workdir=str(tmp_path),
-                            status="running")
+                            status="running",
+                            source_instance={"name": "team-kb", "url": "http://127.0.0.1:8900"})
     seed["known_assets"]["endpoints"] = [{"path": "/admin"}]
     seed_id = seed["id"]
     repo = _db.get_repository()
@@ -93,8 +94,38 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
     assert out["id"] == seed_id                                # kept the seed's identity
     assert out["known_assets"]["endpoints"] == [{"path": "/admin"}]
     assert out["client"] == "opencode" and out["model"] == "prov/mdl"
+    assert out["source_instance"] == {"name": "team-kb", "url": "http://127.0.0.1:8900"}
     assert "control_plane_seed" not in out                     # adopted → now a live doc
     assert out["limits"] == {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}
+
+
+def test_start_keeps_explicit_source_instance_over_control_plane_seed(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setenv("SMITH_RUN_ID", "run-adopt")
+    monkeypatch.setenv("SMITH_WORKDIR", str(tmp_path))
+    import core.session as sess
+    from core import db as _db
+
+    seed = seed_session_doc(
+        "run-adopt",
+        "http://t.example",
+        "danger",
+        workdir=str(tmp_path),
+        status="running",
+        source_instance={"name": "team-kb", "url": "http://127.0.0.1:8900"},
+    )
+    repo = _db.get_repository()
+    repo.create_run("run-adopt", seed, str(tmp_path))
+    repo.save_snapshot("run-adopt", "session", seed)
+    monkeypatch.setattr(sess, "_current", None)
+
+    out = sess.start(
+        "http://t.example",
+        depth="danger",
+        source_instance={"name": "override", "url": "http://127.0.0.1:8901"},
+    )
+
+    assert out["source_instance"] == {"name": "override", "url": "http://127.0.0.1:8901"}
 
 
 def test_start_single_run_does_not_adopt(monkeypatch, tmp_path):

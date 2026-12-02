@@ -498,6 +498,8 @@ def _adopt_seed_into_current(seed: dict) -> None:
     for key in ("workdir", "client", "model"):
         if seed.get(key):
             cur[key] = seed[key]
+    if cur.get("source_instance") is None and seed.get("source_instance") is not None:
+        cur["source_instance"] = seed["source_instance"]
     cur.pop("control_plane_seed", None)   # the seed has been adopted; it is a live doc now
 
 

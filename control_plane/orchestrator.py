@@ -1064,6 +1064,13 @@ def _wait_for_orchestrator(timeout_s: float = 5.0) -> bool:
 def create_run(payload: object) -> dict:
     target, depth, scope, out_of_scope = _validate(payload)
     source = _validate_source(payload)
+    source_instance = None
+    if source:
+        from core.sources import resolve_source
+        resolved = resolve_source(source)
+        source_instance = resolved.get("source")
+        if source_instance is None:
+            raise ValueError("unknown source")
     extras = _validate_extras(payload)
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
@@ -1091,6 +1098,7 @@ def create_run(payload: object) -> dict:
             candidate, target, depth, scope or [target], out_of_scope,
             limits=seed_limits, scan_mode=scan_mode, client=client, model=model,
             workdir=str(candidate_workdir), status="starting", started=seed_started,
+            source_instance=source_instance,
         )
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
             run_id = candidate

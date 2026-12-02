@@ -47,6 +47,34 @@ def test_concurrent_create_two_runs(monkeypatch, tmp_path):
     assert {row["run_id"] for row in rows} == {run_a["run_id"], run_b["run_id"]}
 
 
+def test_concurrent_source_runs_seed_their_own_source_instance(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    registry = tmp_path / "sources.yaml"
+    registry.write_text(
+        "sources:\n"
+        "  team-kb:\n"
+        "    url: http://127.0.0.1:8900\n"
+        "  team-notes:\n"
+        "    url: http://127.0.0.1:8901\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SOURCE_REGISTRY", str(registry))
+    repo = orchestrator._db.get_repository()
+
+    with patch("subprocess.Popen", side_effect=[MagicMock(pid=1), MagicMock(pid=2)]):
+        run_a = orchestrator.create_run({"target": "https://a.example", "depth": "recon", "source": "team-kb"})
+        run_b = orchestrator.create_run({"target": "https://b.example", "depth": "recon", "source": "team-notes"})
+
+    assert repo.load_snapshot(run_a["run_id"], "session")["source_instance"] == {
+        "name": "team-kb",
+        "url": "http://127.0.0.1:8900",
+    }
+    assert repo.load_snapshot(run_b["run_id"], "session")["source_instance"] == {
+        "name": "team-notes",
+        "url": "http://127.0.0.1:8901",
+    }
+
+
 def test_create_run_validation_400(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
 
@@ -820,25 +848,32 @@ def test_source_is_validated_against_the_registry_and_passed_to_the_run(monkeypa
     registry.write_text("sources:\n  team-kb:\n    url: http://127.0.0.1:8900\n")
     monkeypatch.setenv("SOURCE_REGISTRY", str(registry))
     captured = {}
+    repo = orchestrator._db.get_repository()
 
     def _capture(args, **kwargs):
         captured["workdir"] = Path(kwargs["env"]["SMITH_WORKDIR"])
         return MagicMock(pid=4321)
 
     with patch("subprocess.Popen", side_effect=_capture):
-        orchestrator.create_run({"target": "https://a.example", "depth": "recon", "source": "team-kb"})
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon", "source": "team-kb"})
+    seeded = repo.load_snapshot(created["run_id"], "session")
+    assert seeded["source_instance"] == {"name": "team-kb", "url": "http://127.0.0.1:8900"}
     options = json.loads((captured["workdir"] / "control_plane_start.json").read_text())
     assert options["source"] == "team-kb"
 
     # No source chosen: the key is simply absent.
     with patch("subprocess.Popen", side_effect=_capture):
-        orchestrator.create_run({"target": "https://b.example", "depth": "recon"})
+        created = orchestrator.create_run({"target": "https://b.example", "depth": "recon"})
+    seeded = repo.load_snapshot(created["run_id"], "session")
+    assert seeded["source_instance"] is None
     assert "source" not in json.loads((captured["workdir"] / "control_plane_start.json").read_text())
 
     # A typo fails the request instead of silently starting without the Source.
+    before = len(orchestrator.list_runs())
     with patch("subprocess.Popen") as popen, pytest.raises(ValueError, match="unknown source"):
         orchestrator.create_run({"target": "https://c.example", "depth": "recon", "source": "nope"})
     popen.assert_not_called()
+    assert len(orchestrator.list_runs()) == before
 
 
 def test_run_workdir_is_always_inside_the_runs_root(monkeypatch, tmp_path):
