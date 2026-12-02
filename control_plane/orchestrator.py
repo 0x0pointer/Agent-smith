@@ -1067,8 +1067,10 @@ def create_run(payload: object) -> dict:
     source_instance = None
     if source:
         from core.sources import resolve_source
-
-        source_instance = None
+        resolved = resolve_source(source)
+        source_instance = resolved.get("source")
+        if source_instance is None:
+            raise ValueError("unknown source")
     extras = _validate_extras(payload)
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
