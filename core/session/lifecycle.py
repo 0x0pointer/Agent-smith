@@ -494,6 +494,8 @@ def _adopt_seed_into_current(seed: dict) -> None:
         cur["known_assets"] = seed_assets
     if seed.get("skill_history"):
         cur["skill_history"] = list(seed["skill_history"]) + list(cur.get("skill_history") or [])
+    if cur.get("source_instance") is None and seed.get("source_instance") is not None:
+        cur["source_instance"] = seed["source_instance"]
     # Carry the control-plane run metadata forward (absent from a single-run doc).
     for key in ("workdir", "client", "model"):
         if seed.get(key):

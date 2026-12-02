@@ -185,7 +185,8 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
                      scope: list[str] | None = None, out_of_scope: list[str] | None = None,
                      *, limits: dict | None = None, scan_mode: str = "pentest",
                      client: str = "", model: str = "", workdir: str = "",
-                     status: str = "starting", started: str | None = None) -> dict:
+                     status: str = "starting", started: str | None = None,
+                     source_instance: dict | None = None) -> dict:
     """A COMPLETE session document for a control-plane run, seeded BEFORE the worker
     calls ``session(action="start")``.
 
@@ -229,7 +230,7 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
         "model_profile": None,
         "model_profile_reason": "",
         "scan_mode":     scan_mode,
-        "source_instance": None,
+        "source_instance": source_instance,
         "tool_invocations": [],
         "known_assets": {
             "domains": [], "ips": [], "ports": [], "technologies": [], "endpoints": [],
