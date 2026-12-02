@@ -1953,6 +1953,11 @@
         text-overflow: ellipsis; white-space: nowrap; vertical-align: middle;
       }
     }
+    /* Phone: there is only room to read two columns — keep Severity + Title and drop
+       Tool + Time too, so the title gets the full width instead of being squeezed. */
+    @media (max-width: 640px) {
+      .fxc-tool, .fxc-time { display: none; }
+    }
 
     .fx-tile-top { display: flex; align-items: center; gap: 0.4rem; }
     .fx-grow { flex: 1; }
@@ -2721,6 +2726,17 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
   .sessions-table td:nth-child(n+4):nth-child(-n+8) { display: none; }
   .sessions-table { font-size: var(--fs-xs); }
   .sessions-table .runs-target { overflow-wrap: anywhere; }
+  /* Pin the table to its container so it can never be wider than the viewport (no
+     sideways scrollbar): fixed layout + 100% width, with the 4 visible columns given
+     explicit shares, and the action buttons allowed to wrap instead of forcing width. */
+  .sessions-table { table-layout: fixed; width: 100%; }
+  .sessions-table td, .sessions-table th { padding-left: 0.4rem; padding-right: 0.4rem; }
+  .sessions-table th:nth-child(1), .sessions-table td:nth-child(1) { width: 42%; }
+  .sessions-table th:nth-child(2), .sessions-table td:nth-child(2) { width: 20%; }
+  .sessions-table th:nth-child(3), .sessions-table td:nth-child(3) { width: 14%; }
+  .sessions-table th:nth-child(9), .sessions-table td:nth-child(9) { width: 24%; }
+  .runs-actions { white-space: normal; text-align: left; }
+  .runs-actions button { display: inline-block; margin: 1px 2px 1px 0; padding: 0.25rem 0.45rem; }
 }
 
 /* ── Motion: honour the OS setting everywhere ── */
@@ -2778,6 +2794,20 @@ body.scan-gated .scan-bar-new { margin-left: auto; }
   box-shadow: 0 16px 40px rgba(0,0,0,0.5); padding: var(--sp-2);
 }
 .needs-you-panel[hidden] { display: none; }
+/* Phone: the "Needs you" button lives on the left of the wrapped app-bar, so a panel
+   anchored to its right edge spilled off the left ("half vanishing outside the visible").
+   The app-bar height varies (it wraps to ~3 rows), so instead of a fragile top offset pin
+   the panel to the viewport as a bottom sheet — always fully on-screen, horizontally and
+   vertically, regardless of where the button lands. */
+@media (max-width: 720px) {
+  .needs-you-panel {
+    position: fixed;
+    left: 0.75rem; right: 0.75rem; top: auto;
+    bottom: calc(env(safe-area-inset-bottom) + 0.75rem);
+    width: auto; max-width: none;
+    max-height: 65vh; overflow-y: auto;
+  }
+}
 .needs-you-item { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3); border-radius: var(--r-md); border-left: 3px solid var(--border); }
 .needs-you-item + .needs-you-item { margin-top: var(--sp-1); }
 .needs-you-item.is-danger { border-left-color: var(--danger); }
