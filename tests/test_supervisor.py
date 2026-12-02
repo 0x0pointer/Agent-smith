@@ -439,6 +439,24 @@ def test_running_half_state_with_unresolved_prompt_is_not_recovered(repo, monkey
     assert action is None and not rr.called and not end.called   # left paused, not respawned/stopped
 
 
+def test_resolved_run_with_stale_row_is_resumed(repo, monkeypatch, tmp_path):
+    # The live resume bug: the operator answered the HIR, session.json went to 'running' with
+    # the prompt cleared, but the runs-row stayed 'intervention_required' (the respond route
+    # didn't update it). The supervisor reads the run's OWN session.json for the paused
+    # decision, so it must see 'running' and RESUME the dead worker despite the stale row.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-resolved", status="intervention_required")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text(encoding="utf-8"))
+    doc["status"] = "running"
+    doc["intervention"] = None                                   # resolved in session.json only
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert repo.get_run("run-resolved")["status"] == "intervention_required"   # row still stale
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 123}) as rr:
+        action = supervisor.supervise_run(repo, repo.get_run("run-resolved"), time.time())
+    assert rr.called and action and action.get("action") == "resumed"
+
+
 def test_benchmark_stall_hard_stops(repo, monkeypatch, tmp_path):
     # An autonomous (benchmark) run has no operator to answer an HIR — keep the hard stop.
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-bench", scan_mode="benchmark")

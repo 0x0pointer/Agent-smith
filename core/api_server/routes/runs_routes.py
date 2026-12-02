@@ -181,8 +181,16 @@ def _load_run_session(run_id: str):
 
 
 def _write_run_session(run_id: str, doc: dict, path) -> None:
-    """Persist a run's session doc to its workdir (worker reconciles) + mirror to the
-    DB snapshot (dashboard reflection), best-effort."""
+    """Persist a run's session doc to its workdir (worker reconciles) + the DB snapshot
+    AND the runs-table row, best-effort.
+
+    The runs-table row's ``status`` is what list_runs/get_run return — and the
+    supervisor keys its WORKING/DEAD/paused classification on exactly that. Writing only
+    session.json + the snapshot left the row stale: after an operator resolved an HIR
+    here (status → running in the doc), the row still said 'intervention_required', so
+    the supervisor routed the run to the paused branch and NEVER respawned its dead
+    worker — the resolved scan sat idle with its steering directive unread. upsert_run
+    keeps the row in lockstep with the doc so the supervisor sees the resume."""
     from core import db as _db
 
     try:
@@ -192,6 +200,10 @@ def _write_run_session(run_id: str, doc: dict, path) -> None:
         _LOG.exception("run intervention: could not write session.json for %s", run_id)
     repo = _db.get_repository()
     if repo is not None:
+        try:
+            repo.upsert_run(run_id, doc, str(getattr(path, "parent", "") or ""))
+        except Exception:
+            _LOG.debug("run intervention: run-row update failed for %s", run_id, exc_info=True)
         try:
             repo.save_snapshot(run_id, "session", doc)
         except Exception:

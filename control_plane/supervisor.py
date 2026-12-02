@@ -383,14 +383,17 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
     status = str(row.get("status") or "")
     if status not in orchestrator._ACTIVE_STATUSES or status == "starting":
         return None                             # ended or mid-spawn
-    # The authoritative "paused for the operator" signal is the UNRESOLVED prompt in the
-    # run's own session, NOT the status field. The worker/supervisor race can leave
-    # status=='running' with a prompt still waiting (the worker self-flips status while the
-    # dict lingers unresolved); keying only on status==intervention_required let this branch
-    # miss the half-state and "recover" (respawn) the run, re-igniting the very fight that
-    # produced the desync. Treat either signal as paused.
+    # The "paused for the operator" decision is read from the run's OWN session.json (the
+    # worker's source of truth), NOT the runs-table row the supervisor is iterating — those
+    # desync both ways: (a) a worker self-flips its status to 'running' while an unresolved
+    # prompt still waits, and (b) an operator resolves an HIR via the respond route, which
+    # updates session.json → 'running' but could leave the row stale at 'intervention_required'
+    # (the live bug: the resolved run never resumed because the supervisor saw the stale row).
+    # Deciding from the session doc makes the supervisor robust to either. Fall back to the row
+    # status only when session.json is unreadable.
     from core.session import intervention_pending
-    if status == "intervention_required" or intervention_pending(_read_run_session(str(row.get("workdir") or ""))):
+    doc = _read_run_session(str(row.get("workdir") or ""))
+    if intervention_pending(doc) or (doc.get("status") or status) == "intervention_required":
         # Paused for the operator — not ours to recover, EXCEPT our own stall HIR left
         # unanswered past the grace window (hard-stop so it can't sit paused forever).
         return _maybe_hardstop_stall_hir(repo, row, now)

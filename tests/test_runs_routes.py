@@ -862,6 +862,9 @@ def test_run_intervention_respond_nonterminal_resumes_and_steers(monkeypatch, tm
     doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
     assert doc["status"] == "running" and doc["intervention"] is None
     assert doc["intervention_history"][-1]["resolution"]["choice"] == "DEEPER"
+    # AND the runs-table row the supervisor keys on is updated too — otherwise the supervisor
+    # sees a stale 'intervention_required' and never respawns the resolved run's dead worker.
+    assert db_store.get_repository().get_run("run-hir3")["status"] == "running"
     # a RUN-SCOPED steering directive was queued for the worker
     directives = (db_store.get_repository().load_snapshot("run-hir3", "steering") or {}).get("directives", [])
     assert any("HUMAN RESPONSE" in d.get("message", "") and "DEEPER" in d.get("message", "") for d in directives)
