@@ -361,6 +361,18 @@ def test_output_progress_sig_is_zero_when_absent(tmp_path):
     assert supervisor._output_progress_sig(str(tmp_path)) == (0, 0)
 
 
+def test_restart_cap_resets_on_output_not_log_churn():
+    # A fast-failing respawn loop bumps the heartbeat + worker.log every cycle. The restart
+    # cap must NOT reset on that churn (or it loops forever) — only on real output progress.
+    state = {"restarts": 5}
+    supervisor._update_progress(state, (1, 100), 0.0, (3, 10))   # first obs: establish baselines
+    assert state["restarts"] == 5
+    supervisor._update_progress(state, (2, 200), 1.0, (3, 10))   # heartbeat/log churn, output frozen
+    assert state["restarts"] == 5                                # NOT reset
+    supervisor._update_progress(state, (3, 300), 2.0, (4, 10))   # a new finding lands
+    assert state["restarts"] == 0                                # reset only now
+
+
 def _seed_output(workdir: Path, findings: int, cells: int) -> None:
     (workdir / "findings.json").write_text(
         json.dumps([{"id": f"f{i}"} for i in range(findings)]), encoding="utf-8")

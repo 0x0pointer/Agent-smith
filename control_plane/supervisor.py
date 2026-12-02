@@ -361,20 +361,34 @@ def _classify(alive: bool, in_flight_age: float | None, progressed: bool,
     return REFUSED if refused else DEAD
 
 
-def _update_progress(state: dict, prog: tuple, now: float) -> bool:
+def _update_progress(state: dict, prog: tuple, now: float, out_sig: tuple | None = None) -> bool:
     """Fold the latest progress fingerprint into the run's supervisor state.
 
-    Returns True when the run advanced since the last observation. Resets the
-    consecutive-futile-recovery counters on real progress (the progress-aware cap).
+    Returns True when the run advanced (heartbeat/log) since the last observation — the
+    signal the WEDGE classifier uses so a churning-but-alive worker isn't mistaken for
+    stuck.
+
+    The consecutive-futile-recovery counters (the restart cap), however, reset ONLY on
+    real OUTPUT progress — new findings or newly-closed coverage cells (``out_sig``) —
+    NOT on the heartbeat/log churn. A fast-failing respawn loop (a weak model that exits
+    in seconds each time, bumping the heartbeat + worker.log every cycle) would otherwise
+    reset the cap on every restart, so ``restarts`` never reached ``_MAX_PER_RUN`` and the
+    supervisor respawned it forever producing nothing (the live bug). Keyed on output, the
+    cap climbs across futile respawns and finally pauses the run.
     """
     first = "last_progress" not in state
     progressed = (not first) and (list(prog) != list(state.get("last_progress") or []))
     if progressed or first:
         state["last_progress"] = list(prog)
         state["last_progress_ts"] = now
-    if progressed:
-        state["restarts"] = 0
-        state["refusal_reprompts"] = 0
+    if out_sig is not None:
+        out_first = "cap_out_sig" not in state
+        out_advanced = (not out_first) and (list(out_sig) != list(state.get("cap_out_sig") or []))
+        if out_first or out_advanced:
+            state["cap_out_sig"] = list(out_sig)
+        if out_advanced:
+            state["restarts"] = 0
+            state["refusal_reprompts"] = 0
     return progressed
 
 
@@ -425,7 +439,7 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
             and _looks_cyber_blocked(workdir)):
         return _pause_cyber_blocked(repo, run_id, row, state, alive, now)
 
-    progressed = _update_progress(state, _progress_tuple(workdir, hb), now)
+    progressed = _update_progress(state, _progress_tuple(workdir, hb), now, _output_progress_sig(workdir))
     stale_for = now - float(state.get("last_progress_ts") or now)
 
     # REFUSED only when the worker EXITED having done ~nothing (declined up front);
