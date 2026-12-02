@@ -1068,7 +1068,7 @@ def create_run(payload: object) -> dict:
     if source:
         from core.sources import resolve_source
 
-        source_instance = resolve_source(source).get("source")
+        source_instance = None
     extras = _validate_extras(payload)
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
