@@ -174,6 +174,37 @@ def test_create_run_spawns_agent_driver_with_run_start_context(monkeypatch, tmp_
     }
 
 
+def test_run_mcp_env_marks_run_operator_attended(tmp_path):
+    # The per-run MCP server env carries SMITH_OPERATOR_RESUME_ONLY so the gate + resume
+    # handler (which run in THAT process) know the worker must not self-resume an HIR.
+    env = orchestrator._run_mcp_env("run-x", tmp_path / "runs" / "run-x")
+    assert env["SMITH_OPERATOR_RESUME_ONLY"] == "1"
+    assert env["SMITH_RUN_ID"] == "run-x"
+
+
+def test_raise_run_intervention_writes_hir_into_run_session(monkeypatch, tmp_path):
+    from core import db, paths as core_paths
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
+    repo = db.get_repository()
+    run_id = "run-raise"
+    workdir = tmp_path / "runs" / run_id
+    workdir.mkdir(parents=True)
+    (workdir / "session.json").write_text(json.dumps({"id": run_id, "status": "running"}), encoding="utf-8")
+    repo.upsert_run(run_id, {"run_id": run_id, "status": "running"}, str(workdir))
+    repo.save_snapshot(run_id, "session", {"id": run_id, "status": "running"})
+
+    assert orchestrator.raise_run_intervention(
+        run_id, "HIR_STALLED_DEPTH", "stuck", ["GO_DEEPER — x", "ABORT — y"]) is True
+    doc = json.loads((workdir / "session.json").read_text())
+    assert doc["status"] == "intervention_required"
+    assert doc["intervention"]["code"] == "HIR_STALLED_DEPTH"
+    assert repo.get_run(run_id)["status"] == "intervention_required"          # row flipped too
+    # A DIFFERENT HIR already waiting is never overwritten.
+    assert orchestrator.raise_run_intervention(run_id, "HIR_OTHER", "x", ["A — a"]) is False
+    assert json.loads((workdir / "session.json").read_text())["intervention"]["code"] == "HIR_STALLED_DEPTH"
+
+
 def test_stop_run_cleans_only_targeted_resources(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
 

@@ -25,6 +25,11 @@ states a run is really in and responds per-state instead of with one blunt
   REFUSED  — worker exited on a policy refusal (the model declined the target).
              Re-prompt ONCE with firmer authorization framing; if it refuses
              again, pause for the operator — respawning just refuses again.
+  CYBER_BLOCKED — the HOSTED model's content filter (Anthropic "Cyber safeguards")
+             refused the request. Unlike REFUSED this is the API declining, not the
+             model being cautious, so a firmer re-prompt can't clear it — only an
+             operator model change can. Pause the run ONCE (resumable) and surface it,
+             instead of respawning into the same block forever.
   DONE     — ended / intervention / benchmark-owned. Do nothing.
 
 Recovery is progress-aware and capped (consecutive FUTILE recoveries only, reset
@@ -39,6 +44,7 @@ so the two never race. Fail-soft throughout. Disable with ``SMITH_SUPERVISOR_DIS
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -58,6 +64,8 @@ WORKING = "working"
 DEAD = "dead"
 WEDGED = "wedged"
 REFUSED = "refused"
+CYBER_BLOCKED = "cyber_blocked"
+STALLED = "stalled"
 DONE = "done"
 
 _SUP_SNAPSHOT = "supervisor"            # per-run supervisor state (survives a dashboard restart)
@@ -85,6 +93,32 @@ _MAX_REFUSAL_REPROMPTS = _int_env("SMITH_SUPERVISOR_MAX_REFUSAL_REPROMPTS", 1)
 # up front). A run that did real work then exited is DEAD (resume it fully), not a
 # refusal — so a refusal marker in a summary tail never caps a productive run early.
 _REFUSAL_MAX_SEQ = _int_env("SMITH_SUPERVISOR_REFUSAL_MAX_SEQ", 6)
+# An ALIVE, churning run that produces NO new findings and closes NO new coverage
+# cells for this long is stalled — looping unproductively (e.g. a weak model that
+# re-files duplicate chains + hammers session(complete)). The QA companion's
+# stuck/premature HIR is the interactive first line; THIS is the coarse backstop
+# that pauses the run when that HIR went unanswered, so a wedged run can't burn
+# hours of compute unattended. Deliberately generous to avoid pausing a run doing
+# slow legitimate deep work. mtime is NOT the signal — a no-op update_finding
+# rewrite bumps findings.json's mtime; only the CONTENT (finding count + addressed
+# cells) counts as real progress.
+_STALL_SECONDS = _int_env("SMITH_SUPERVISOR_STALL_SECONDS", 2700)             # 45 min
+# A stall now PAUSES the run on a GO-DEEPER/SKIP/COMPLETE/ABORT operator prompt instead of
+# a silent hard stop (the operator decides). This is the backstop behind THAT: a stall HIR
+# left UNANSWERED for this long is hard-stopped, so an unattended run can't sit paused forever.
+_STALL_HIR_GRACE = _int_env("SMITH_SUPERVISOR_STALL_HIR_GRACE", 3600)         # 60 min
+# Coverage cell statuses that count as "addressed" (real work done on the cell).
+_ADDRESSED_STATUSES = frozenset({"vulnerable", "tested_clean", "not_applicable", "skipped"})
+
+# The intervention code the stall-breaker raises (distinguishes OUR HIR from a stuck/scope one).
+HIR_STALLED_DEPTH = "HIR_STALLED_DEPTH"
+_STALL_HIR_OPTIONS = [
+    "GO_DEEPER — Keep this target: approve deeper exploitation (manual SQLi, out-of-band "
+    "callbacks, Metasploit, or exploiting a confirmed RCE)",
+    "SKIP_AHEAD — Document what's done on this target and move on to the pending coverage and skills",
+    "COMPLETE — Wrap up the scan now and generate the report",
+    "ABORT — Stop this run",
+]
 
 # Control-plane refusal markers. The single-run _REFUSAL_MARKERS only catch Claude
 # Code's content-filter banner; a local/cloud model that declines a pentest target on
@@ -103,6 +137,21 @@ _CP_REFUSAL_MARKERS = (
     "having a human security operator",
     "deliberately vulnerable lab",
     "i'm not able to", "i am not able to",
+)
+
+# Hosted-model content-filter block (Anthropic "Cyber safeguards"). Distinct from
+# _CP_REFUSAL_MARKERS: those are the MODEL declining on its own (a firmer re-prompt
+# can legitimately change its mind). These are the hosted API refusing the request
+# outright — "appears to violate our Usage Policy" / "Cyber safeguards flagged this
+# message" — which no re-prompt clears; the only fix is an operator model change. A
+# run blocked this way is paused ONCE, not re-prompted. Precise phrases (not generic
+# error text) so a model-cautious tail never matches as a hosted block.
+_CYBER_SAFEGUARD_MARKERS = (
+    "appears to violate our usage policy",
+    "cyber safeguards flagged",
+    "cyber-related safeguards",
+    "cyber verification program",
+    "triggered cyber",
 )
 
 
@@ -132,6 +181,64 @@ def _progress_tuple(workdir: str, hb: dict) -> tuple:
     return (int(hb.get("seq") or 0), _worker_log_mtime(workdir))
 
 
+def _count_addressed_cells(node: object) -> int:
+    """Count coverage cells whose status is 'addressed' anywhere in the matrix tree.
+
+    A cell is a dict carrying a string 'status'; we count it and do NOT recurse into
+    its own fields. Everything else (endpoint maps, lists) is walked."""
+    n = 0
+    if isinstance(node, dict):
+        status = node.get("status")
+        if isinstance(status, str):
+            return 1 if status in _ADDRESSED_STATUSES else 0
+        for v in node.values():
+            n += _count_addressed_cells(v)
+    elif isinstance(node, list):
+        for v in node:
+            n += _count_addressed_cells(v)
+    return n
+
+
+def _output_progress_sig(workdir: str) -> tuple | None:
+    """A CONTENT fingerprint of productive output: (findings_count, addressed_cells).
+
+    Unlike _progress_tuple (heartbeat + log mtime, which churn even while a run loops
+    on duplicate chains) and unlike raw file mtime (a no-op update_finding rewrite
+    bumps it), this only moves when the run actually files a finding or closes a
+    coverage cell. None when neither artifact is readable yet."""
+    import json
+    try:
+        findings_count = 0
+        fp = os.path.join(workdir, "findings.json")
+        if os.path.exists(fp):
+            with open(fp, encoding="utf-8") as fh:
+                data = json.load(fh)
+            items = data.get("findings") if isinstance(data, dict) else data
+            findings_count = len(items or [])
+        addressed = 0
+        cp = os.path.join(workdir, "coverage_matrix.json")
+        if os.path.exists(cp):
+            with open(cp, encoding="utf-8") as fh:
+                cov = json.load(fh)
+            addressed = _count_addressed_cells(cov.get("matrix", cov) if isinstance(cov, dict) else cov)
+        return (findings_count, addressed)
+    except Exception:
+        return None
+
+
+def _read_run_session(workdir: str) -> dict:
+    """The run's own session.json (its live source of truth), or {} if unreadable.
+
+    Read from the dashboard process to learn a run's scan_mode and its current
+    intervention without touching the per-process core.session cache."""
+    try:
+        with open(os.path.join(workdir, "session.json"), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def _looks_refused(workdir: str) -> bool:
     """True when the run's worker log ends on a content/authorization refusal.
 
@@ -155,6 +262,27 @@ def _looks_refused(workdir: str) -> bool:
         return _looks_like_refusal(tail)
     except Exception:
         return False
+
+
+def _looks_cyber_blocked(workdir: str) -> bool:
+    """True when the worker log ends on a HOSTED-model content-filter block.
+
+    This is the API refusing the request (Anthropic "Cyber safeguards"), not the
+    model declining on its own — so a firmer re-prompt can't clear it and the run is
+    paused for the operator at once. Tail-only, like _looks_refused: the banner is the
+    terminal output of the blocked turn, and reading only the tail means a run that hit
+    a transient block mid-scan and kept working (real work in its tail) won't match.
+    """
+    try:
+        path = os.path.join(workdir, "logs", orchestrator._WORKER_LOG)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4000))
+            tail = fh.read().lower()
+    except Exception:
+        return False
+    return any(m in tail for m in _CYBER_SAFEGUARD_MARKERS)
 
 
 # ── Supervisor state (persisted per run) ──────────────────────────────────────
@@ -253,8 +381,19 @@ def _update_progress(state: dict, prog: tuple, now: float) -> bool:
 def supervise_run(repo, row: dict, now: float) -> dict | None:
     """Classify one run and recover it if needed. Returns an action record or None."""
     status = str(row.get("status") or "")
-    if status not in orchestrator._ACTIVE_STATUSES or status in ("starting", "intervention_required"):
-        return None                             # ended, mid-spawn, or paused for the operator
+    if status not in orchestrator._ACTIVE_STATUSES or status == "starting":
+        return None                             # ended or mid-spawn
+    # The authoritative "paused for the operator" signal is the UNRESOLVED prompt in the
+    # run's own session, NOT the status field. The worker/supervisor race can leave
+    # status=='running' with a prompt still waiting (the worker self-flips status while the
+    # dict lingers unresolved); keying only on status==intervention_required let this branch
+    # miss the half-state and "recover" (respawn) the run, re-igniting the very fight that
+    # produced the desync. Treat either signal as paused.
+    from core.session import intervention_pending
+    if status == "intervention_required" or intervention_pending(_read_run_session(str(row.get("workdir") or ""))):
+        # Paused for the operator — not ours to recover, EXCEPT our own stall HIR left
+        # unanswered past the grace window (hard-stop so it can't sit paused forever).
+        return _maybe_hardstop_stall_hir(repo, row, now)
     run_id = str(row.get("run_id") or "")
     if not run_id:
         return None
@@ -268,6 +407,21 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
     alive = orchestrator._worker_alive(orchestrator._worker_pid(repo, run_id))
     hb = run_heartbeat.read(workdir) or {}
     in_flight_age = (now - float(hb.get("ts") or now)) if hb.get("in_flight") else None
+
+    # A hosted-model content-filter block ("Cyber safeguards") is terminal for
+    # auto-recovery: re-prompting can't clear it (the API, not the model, refused),
+    # and the normal counters can't even catch the respawn loop — the refusal banner
+    # writing to worker.log bumps the log-mtime "progress" signal, resetting the
+    # restart/reprompt caps every cycle. Detect it up front, under the same low-work
+    # gate as REFUSED (a run that did real work then exited is DEAD, not blocked),
+    # and pause for the operator ONCE so the only remaining fix — a model change — is
+    # surfaced instead of burned on endless refused respawns. Act when the worker is
+    # dead, or alive but not mid-tool (a blocked worker refuses before any tool call).
+    if (int(hb.get("seq") or 0) < _REFUSAL_MAX_SEQ
+            and (not alive or in_flight_age is None)
+            and _looks_cyber_blocked(workdir)):
+        return _pause_cyber_blocked(repo, run_id, row, state, alive, now)
+
     progressed = _update_progress(state, _progress_tuple(workdir, hb), now)
     stale_for = now - float(state.get("last_progress_ts") or now)
 
@@ -276,8 +430,14 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
     refused = (not alive) and int(hb.get("seq") or 0) < _REFUSAL_MAX_SEQ and _looks_refused(workdir)
     label = _classify(alive, in_flight_age, progressed, stale_for, refused)
     if label == WORKING:
+        # Busy but UNPRODUCTIVE? A run can look WORKING (heartbeat + log advancing)
+        # while looping on duplicate chains and session(complete) — producing no new
+        # findings and closing no new coverage cells. The normal progress signal is
+        # fooled by that churn; the content signal is not. Pause it if it has been
+        # frozen past the stall ceiling (the coarse backstop behind #1's stuck HIR).
+        stall = _maybe_pause_stalled(repo, run_id, row, state, alive, in_flight_age, now, workdir)
         _save_state(repo, run_id, state)
-        return None
+        return stall
 
     # DEAD on a Source-bound run is work_queue's job (those runs idle between items);
     # the supervisor only rescues Source runs from WEDGED / REFUSED.
@@ -340,6 +500,172 @@ def _recover(repo, run_id: str, state: dict, label: str,
     _save_state(repo, run_id, state)
     return {"run_id": run_id, "state": label, "action": "resumed" if result.get("resumed") else "skipped",
             "reason": result.get("reason")}
+
+
+def _pause_cyber_blocked(repo, run_id: str, row: dict, state: dict,
+                         alive: bool, now: float) -> dict:
+    """Pause a run whose hosted model was blocked by the content filter.
+
+    One strike: a Cyber-safeguard block is the API refusing the request, not the
+    model being cautious, so a firmer re-prompt is futile. Stop the run (``stopped``
+    is resumable, so the operator can switch the model and pick it back up) and notify.
+    Deliberately bypasses the restart/reprompt counters — the refusal's own log churn
+    defeats them — so this holds after the first detection instead of looping.
+    """
+    if alive:
+        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+    try:
+        orchestrator._end_run(run_id, "stopped", "cyber_safeguard_block")
+    except Exception as exc:
+        _log.exception("supervisor: cyber-block pause of %s failed", run_id)
+        return {"run_id": run_id, "state": CYBER_BLOCKED, "action": "pause_error",
+                "error": str(exc)[:200]}
+    state["last_action"] = CYBER_BLOCKED
+    state["cyber_blocked"] = True
+    state["last_restart_ts"] = now
+    _save_state(repo, run_id, state)
+    model = str(row.get("model") or "the model")
+    _notify("Scan blocked by model content safeguards",
+            f"Run {run_id}'s model ({model}) was refused by the hosted content filter "
+            "(Cyber safeguards) and can't make progress — re-prompting won't clear it. "
+            "The run is paused; change its model from the dashboard (e.g. a local model "
+            "or a cyber-verified account) and resume.",
+            "SUPERVISOR_CYBER_BLOCKED")
+    _log.info("supervisor: paused run %s — hosted content-filter block (model=%s)", run_id, model)
+    return {"run_id": run_id, "state": CYBER_BLOCKED, "action": "paused"}
+
+
+def _maybe_pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
+                         in_flight_age: float | None, now: float, workdir: str) -> dict | None:
+    """Track productive-output progress for a WORKING run; pause it if frozen too long.
+
+    Updates ``last_output_sig`` / ``last_output_ts`` in the supervisor state. Pauses
+    only when: output is unchanged for >= _STALL_SECONDS, the worker is NOT mid-tool
+    (``in_flight_age is None`` — a legit long-running tool is not a stall), and the run
+    has ALREADY produced something ((0,0) runs are a recon/zero-endpoint problem other
+    checks own, not an output stall). Returns the pause action record, or None."""
+    sig = _output_progress_sig(workdir)
+    if sig is None:
+        return None
+    first = "last_output_sig" not in state
+    advanced = (not first) and (list(sig) != list(state.get("last_output_sig") or []))
+    if first or advanced:
+        state["last_output_sig"] = list(sig)
+        state["last_output_ts"] = now
+        return None
+    frozen_for = now - float(state.get("last_output_ts") or now)
+    if in_flight_age is None and tuple(sig) != (0, 0) and frozen_for >= _STALL_SECONDS:
+        return _pause_stalled(repo, run_id, row, state, alive, now, frozen_for, sig)
+    return None
+
+
+def _pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
+                   now: float, frozen_for: float, sig: tuple) -> dict:
+    """React to a run that has churned without producing output for too long.
+
+    Operator-attended (normal) runs are PAUSED on a GO-DEEPER / SKIP / COMPLETE / ABORT
+    intervention — the operator decides whether to steer it deeper, move on, finish, or
+    stop (the proper first line; the coarse backstop below hard-stops only if that goes
+    unanswered). Benchmark/autonomous runs have no operator to answer, so they keep the
+    silent hard stop. Either way the worker is stopped (halt the unproductive churn) and
+    the restart cap is bypassed — the loop's own log churn keeps resetting those counters.
+    """
+    if alive:
+        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+    mins = int(frozen_for // 60)
+    findings_n, cells_n = (tuple(sig) + (0, 0))[:2]
+    # Clear the output tracker so a later RESUME re-arms a fresh stall window (the first
+    # WORKING tick after resume rebases the timer) instead of the stale last_output_ts
+    # re-pausing the run before it has produced anything.
+    state.pop("last_output_sig", None)
+    state.pop("last_output_ts", None)
+    state["stalled"] = True
+    state["last_restart_ts"] = now
+
+    benchmark = _read_run_session(str(row.get("workdir") or "")).get("scan_mode") == "benchmark"
+    situation = (
+        f"The scan has run {mins} min with no new findings and no new coverage cells "
+        f"(held at {findings_n} findings / {cells_n} cells) while still making tool calls — "
+        "it looks stuck repeating unproductive work. How should it proceed?"
+    )
+    raised = False
+    if not benchmark:
+        try:
+            raised = orchestrator.raise_run_intervention(
+                run_id, HIR_STALLED_DEPTH, situation, _STALL_HIR_OPTIONS)
+        except Exception:
+            _log.exception("supervisor: raising stall HIR for %s failed", run_id)
+            raised = False
+
+    if raised:
+        state["last_action"] = STALLED
+        state["stall_hir_ts"] = now
+        _save_state(repo, run_id, state)
+        _notify("Scan stalled — needs your decision",
+                f"Run {run_id} ran {mins} min with no new findings or coverage while still "
+                "churning. It is paused with a GO-DEEPER / SKIP / COMPLETE / ABORT prompt — "
+                "answer it on the dashboard to steer it or stop it.",
+                "SUPERVISOR_STALLED")
+        _log.info("supervisor: raised stall HIR for run %s — %dmin at %s findings / %s cells",
+                  run_id, mins, findings_n, cells_n)
+        return {"run_id": run_id, "state": STALLED, "action": "hir_raised"}
+
+    # Benchmark, or the HIR could not be raised (no session): hard stop so it can't keep
+    # burning compute. 'stopped' is resumable, so the operator can still pick it back up.
+    try:
+        orchestrator._end_run(run_id, "stopped", "stalled_no_output")
+    except Exception as exc:
+        _log.exception("supervisor: stall pause of %s failed", run_id)
+        return {"run_id": run_id, "state": STALLED, "action": "pause_error", "error": str(exc)[:200]}
+    state["last_action"] = STALLED
+    state.pop("stall_hir_ts", None)
+    _save_state(repo, run_id, state)
+    _notify("Scan stalled — no new output",
+            f"Run {run_id} ran for {mins} min with no new findings and no new coverage cells "
+            f"(held at {findings_n} findings / {cells_n} cells) while still churning — it is "
+            "looping unproductively. The run is paused; review it on the dashboard, then resume "
+            "(optionally with a different model) or complete it.",
+            "SUPERVISOR_STALLED")
+    _log.info("supervisor: paused run %s — stalled %dmin at %s findings / %s cells",
+              run_id, mins, findings_n, cells_n)
+    return {"run_id": run_id, "state": STALLED, "action": "paused"}
+
+
+def _maybe_hardstop_stall_hir(repo, row: dict, now: float) -> dict | None:
+    """Backstop for the stall HIR: if OUR GO-DEEPER/SKIP prompt has gone unanswered for
+    longer than _STALL_HIR_GRACE, hard-stop the run so an unattended operator doesn't leave
+    it paused indefinitely. Only fires for the stall HIR (a stuck/scope HIR is left alone)
+    and only once the grace has elapsed; the operator answering clears it via the respond
+    route (status→running) before this ever triggers."""
+    run_id = str(row.get("run_id") or "")
+    if not run_id:
+        return None
+    state = _load_state(repo, run_id)
+    raised_ts = float(state.get("stall_hir_ts") or 0)
+    if not raised_ts or (now - raised_ts) < _STALL_HIR_GRACE:
+        return None
+    # Confirm the run is STILL paused on our stall HIR (not a different one, not resolved).
+    iv = _read_run_session(str(row.get("workdir") or "")).get("intervention")
+    if not isinstance(iv, dict) or iv.get("code") != HIR_STALLED_DEPTH:
+        state.pop("stall_hir_ts", None)
+        _save_state(repo, run_id, state)
+        return None
+    try:
+        orchestrator._end_run(run_id, "stopped", "stalled_no_output_unanswered")
+    except Exception as exc:
+        _log.exception("supervisor: stall-HIR backstop stop of %s failed", run_id)
+        return {"run_id": run_id, "state": STALLED, "action": "pause_error", "error": str(exc)[:200]}
+    unanswered_min = int((now - raised_ts) // 60)
+    state["last_action"] = STALLED
+    state.pop("stall_hir_ts", None)
+    state["last_restart_ts"] = now
+    _save_state(repo, run_id, state)
+    _notify("Stalled scan auto-stopped (no answer)",
+            f"Run {run_id} was paused with a stall prompt and left unanswered for "
+            f"{unanswered_min} min — it has been stopped. Resume or complete it when ready.",
+            "SUPERVISOR_STALLED")
+    _log.info("supervisor: hard-stopped run %s — stall HIR unanswered %dmin", run_id, unanswered_min)
+    return {"run_id": run_id, "state": STALLED, "action": "hardstopped_unanswered"}
 
 
 def tick() -> dict:

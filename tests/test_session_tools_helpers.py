@@ -1009,6 +1009,69 @@ class TestDoResume:
         result = _do_resume({"choice": "CONTINUE"})
         assert "No active intervention" in result
 
+    def test_operator_resume_only_refuses_worker_self_resume(self, tmp_path, monkeypatch):
+        # Control-plane run (SMITH_OPERATOR_RESUME_ONLY=1): the worker must NOT clear its own
+        # intervention — the GO-DEEPER/SKIP decision is the operator's, via the dashboard.
+        import json
+
+        import core.session as scan_session
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+        scan_session.start("https://example.com")
+        scan_session.trigger_intervention("HIR_STALLED_DEPTH", "stuck", [], ["GO_DEEPER — x", "ABORT — y"])
+        result = _do_resume({"choice": "GO_DEEPER", "message": "keep going"})
+        assert json.loads(result)["status"] == "HUMAN_INTERVENTION_REQUIRED"
+        # The intervention is STILL active — the worker did not resolve it.
+        assert scan_session.get_intervention() is not None
+
+    def test_operator_resume_only_refuses_in_running_half_state(self, tmp_path, monkeypatch):
+        # The desync that produced the dead-end: status has drifted back to 'running' while
+        # the prompt is still UNRESOLVED. The old guard keyed on status=='intervention_required'
+        # and let the worker self-resolve through this gap; keyed on intervention_pending it
+        # refuses, so the worker can no longer steal the operator's decision.
+        import json
+
+        import core.session as scan_session
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+        scan_session.start("https://example.com")
+        scan_session.trigger_intervention("HIR_STALLED_DEPTH", "stuck", [], ["GO_DEEPER — x", "ABORT — y"])
+        scan_session._current["status"] = "running"      # the race flipped status, prompt still unresolved
+        scan_session._flush()
+        result = _do_resume({"choice": "SKIP", "message": "move on"})
+        assert json.loads(result)["status"] == "HUMAN_INTERVENTION_REQUIRED"
+        # Prompt survived — still present and unresolved.
+        assert scan_session.intervention_pending(scan_session.get()) is True
+
+    def test_operator_resume_only_still_allows_benchmark(self, tmp_path, monkeypatch):
+        # A benchmark/autonomous run has no operator to answer — it may self-resume.
+        import json
+
+        import core.session as scan_session
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+        scan_session.start("https://example.com")
+        scan_session._current["scan_mode"] = "benchmark"
+        scan_session.trigger_intervention("HIR_MANUAL", "x", [], ["CONTINUE — go"])
+        with patch("core.steering.steering_queue") as mock_sq:
+            mock_sq.add_directive = MagicMock()
+            result = _do_resume({"choice": "CONTINUE", "message": "go"})
+        assert json.loads(result)["status"] == "resumed"
+
+    def test_resume_allowed_without_operator_flag(self, tmp_path, monkeypatch):
+        # Single-run (no control plane, flag unset): the self-resume path is unchanged.
+        import json
+
+        import core.session as scan_session
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        monkeypatch.delenv("SMITH_OPERATOR_RESUME_ONLY", raising=False)
+        scan_session.start("https://example.com")
+        scan_session.trigger_intervention("HIR_MANUAL", "x", [], ["CONTINUE — go"])
+        with patch("core.steering.steering_queue") as mock_sq:
+            mock_sq.add_directive = MagicMock()
+            result = _do_resume({"choice": "CONTINUE", "message": "go"})
+        assert json.loads(result)["status"] == "resumed"
+
 
 # ---------------------------------------------------------------------------
 # _do_intervene — validation and early-return paths

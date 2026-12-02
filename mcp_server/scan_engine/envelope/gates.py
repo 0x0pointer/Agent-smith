@@ -4,6 +4,7 @@ Scan gate — short-circuit tool calls when the scan is paused (HIR) or terminal
 from __future__ import annotations
 
 import json
+import os
 
 from mcp_server.scan_engine.envelope._common import _log
 
@@ -21,16 +22,26 @@ def _check_scan_gate(tool: str) -> str | None:
         from core import session as _sess
         iv = _sess.get_intervention()
         if iv:
+            # Operator-attended control-plane run: the operator answers on the dashboard and
+            # the worker must NOT resume itself (that would steal the decision + defeat the
+            # pause). Benchmark/autonomous runs have no operator, so self-resume stays offered.
+            operator_only = (os.environ.get("SMITH_OPERATOR_RESUME_ONLY") == "1"
+                             and (_sess.get() or {}).get("scan_mode") != "benchmark")
+            how_to_respond = (
+                "The scan is paused for the operator's decision on the dashboard. Do NOT call "
+                "tools (each call is blocked) and do NOT try to resume — you are resumed "
+                "automatically once the operator responds. End your turn."
+                if operator_only else
+                "The scan is paused. Respond via the dashboard 'Send to Smith' panel, "
+                "or call: session(action='resume', options={choice: '...', message: '...'})"
+            )
             return json.dumps({
                 "status": "HUMAN_INTERVENTION_REQUIRED",
                 "code":   iv.get("code", "HIR_UNKNOWN"),
                 "situation": iv.get("situation", ""),
                 "options":   iv.get("options", []),
                 "scan_paused": True,
-                "how_to_respond": (
-                    "The scan is paused. Respond via the dashboard 'Send to Smith' panel, "
-                    "or call: session(action='resume', options={choice: '...', message: '...'})"
-                ),
+                "how_to_respond": how_to_respond,
             }, indent=2)
     except (ImportError, AttributeError, OSError) as e:
         _log.warning("intervention check failed: %s", e)

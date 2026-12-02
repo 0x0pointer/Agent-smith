@@ -773,3 +773,128 @@ def test_ending_a_run_survives_a_tunnel_cleanup_failure(monkeypatch, tmp_path):
     assert response.status_code == 200
     assert response.json()["status"] == "complete"
     assert _run_statuses(client, operator_token) == [(run_id, "complete")]
+
+
+# ── Per-run HIR render + respond (control-plane GO-DEEPER/SKIP dialog) ─────────
+
+def _setup_run_with_session(monkeypatch, tmp_path, run_id: str, session_doc: dict):
+    """A control-plane run whose workdir + DB snapshot both hold session_doc."""
+    monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{tmp_path / 'runs.db'}")
+    monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
+    workdir = tmp_path / "runs" / run_id
+    (workdir / "logs").mkdir(parents=True, exist_ok=True)
+    (workdir / "session.json").write_text(json.dumps(session_doc), encoding="utf-8")
+    repo = db_store.get_repository()
+    repo.upsert_run(run_id, {"run_id": run_id, "target": "https://t.example", "status": session_doc.get("status", "running")}, str(workdir))
+    repo.save_snapshot(run_id, "session", session_doc)
+    return workdir
+
+
+_HIR_DOC = {
+    "id": "sess-hir", "status": "intervention_required",
+    "intervention": {
+        "code": "HIR_STUCK_ON_TARGET",
+        "situation": "Smith is stuck on http://t.example with no finding.",
+        "options": ["HINT: give a payload", "SKIP: document and move on",
+                    "DEEPER: approve going further", "ABORT_TARGET: drop this target"],
+        "tried": ["ran 30 tools, no result"],
+    },
+}
+
+
+def test_run_intervention_get_returns_the_hir(monkeypatch, tmp_path):
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir1", _HIR_DOC)
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-hir1/intervention", headers=_headers(token))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["active"] is True
+    assert body["code"] == "HIR_STUCK_ON_TARGET"
+    assert any("DEEPER" in o for o in body["options"])
+
+
+def test_run_intervention_get_inactive_when_running(monkeypatch, tmp_path):
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir2", {"id": "s", "status": "running"})
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-hir2/intervention", headers=_headers(token))
+    assert r.json() == {"active": False}
+
+
+def test_run_intervention_get_active_on_unresolved_prompt_despite_running_status(monkeypatch, tmp_path):
+    # The desync half-state: the worker/supervisor race flipped status back to 'running'
+    # while an UNRESOLVED prompt is still waiting. The dialog must still render (keyed on the
+    # prompt, not the status field) — otherwise the badge shows "paused" over an empty panel.
+    half_state = {**_HIR_DOC, "status": "running"}
+    assert half_state["intervention"].get("resolved_at") is None
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir-split", half_state)
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-hir-split/intervention", headers=_headers(token))
+    body = r.json()
+    assert body["active"] is True
+    assert body["code"] == "HIR_STUCK_ON_TARGET"
+
+
+def test_run_intervention_get_inactive_when_prompt_resolved(monkeypatch, tmp_path):
+    # A RESOLVED prompt (resolved_at set) must NOT reactivate the dialog even if a stale
+    # dict lingers — intervention_pending is False once resolved_at is populated.
+    resolved = {"id": "s", "status": "running",
+                "intervention": {**_HIR_DOC["intervention"], "resolved_at": "2026-01-01T00:00:00+00:00"}}
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir-resolved", resolved)
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-hir-resolved/intervention", headers=_headers(token))
+    assert r.json() == {"active": False}
+
+
+def test_run_intervention_respond_nonterminal_resumes_and_steers(monkeypatch, tmp_path):
+    workdir = _setup_run_with_session(monkeypatch, tmp_path, "run-hir3", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.post("/api/runs/run-hir3/intervention/respond",
+                    json={"choice": "DEEPER", "message": "try sqlmap with --risk 3"},
+                    headers=_headers(token))
+    assert r.status_code == 200 and r.json()["resumed"] is True
+    # the run's own session.json is back to running with the intervention cleared + recorded
+    doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert doc["status"] == "running" and doc["intervention"] is None
+    assert doc["intervention_history"][-1]["resolution"]["choice"] == "DEEPER"
+    # a RUN-SCOPED steering directive was queued for the worker
+    directives = (db_store.get_repository().load_snapshot("run-hir3", "steering") or {}).get("directives", [])
+    assert any("HUMAN RESPONSE" in d.get("message", "") and "DEEPER" in d.get("message", "") for d in directives)
+
+
+def test_run_intervention_respond_terminal_ends_the_run(monkeypatch, tmp_path):
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir4", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator._end_run", return_value={"status": "stopped"}) as end:
+        r = client.post("/api/runs/run-hir4/intervention/respond",
+                        json={"choice": "ABORT"}, headers=_headers(token))
+    assert r.status_code == 200 and r.json()["completed"] is True
+    end.assert_called_once()
+    assert end.call_args.args[1:3] == ("stopped", "operator_abort")
+
+
+def test_run_intervention_respond_requires_choice_or_message(monkeypatch, tmp_path):
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir5", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.post("/api/runs/run-hir5/intervention/respond", json={}, headers=_headers(token))
+    assert r.status_code == 400
+
+
+def test_run_intervention_forbidden_for_a_different_runs_token(monkeypatch, tmp_path):
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir6", dict(_HIR_DOC))
+    # mint a token scoped to a DIFFERENT run
+    from control_plane import orchestrator
+    other_wd = tmp_path / "runs" / "run-other"
+    other_wd.mkdir(parents=True, exist_ok=True)
+    db_store.get_repository().upsert_run("run-other", {"run_id": "run-other", "target": "x", "status": "running"}, str(other_wd))
+    other_token = orchestrator.mint_existing_run_token("run-other")["token"]
+    client = TestClient(app)
+    r = client.get("/api/runs/run-hir6/intervention", headers=_headers(other_token))
+    assert r.status_code == 403

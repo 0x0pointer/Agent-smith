@@ -374,6 +374,7 @@ from .limits import (  # noqa: E402
 )
 from .intervention import (  # noqa: E402
     get_intervention,
+    intervention_pending,
     resolve_intervention,
     trigger_intervention,
 )

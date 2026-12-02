@@ -1101,6 +1101,33 @@ def test_get_intervention_returns_none_when_no_intervention(tmp_path, monkeypatc
     assert scan_session.get_intervention() is None
 
 
+def test_get_intervention_keys_on_unresolved_prompt_not_status(tmp_path, monkeypatch):
+    """The gate must keep blocking while an UNRESOLVED prompt is present even if status
+    drifted back to 'running' (the worker/supervisor race). Keyed on status, get_intervention
+    returned None here and the worker slipped the pause."""
+    import core.session as scan_session
+    session_file = tmp_path / "session.json"
+    monkeypatch.setattr(scan_session, "_SESSION_FILE", session_file)
+    scan_session.start("https://example.com")
+    scan_session.trigger_intervention("HIR_STALLED_DEPTH", "stuck", [], ["GO_DEEPER — x"])
+    # The race: status flipped to running, the prompt is still unresolved.
+    scan_session._current["status"] = "running"
+    scan_session._flush()
+    iv = scan_session.get_intervention()
+    assert iv is not None and iv["code"] == "HIR_STALLED_DEPTH"
+
+
+def test_intervention_pending_predicate():
+    import core.session as scan_session
+    ip = scan_session.intervention_pending
+    assert ip({"intervention": {"resolved_at": None}}) is True            # present + unresolved
+    assert ip({"status": "running", "intervention": {"resolved_at": None}}) is True  # status irrelevant
+    assert ip({"intervention": {"resolved_at": "2026-01-01T00:00:00+00:00"}}) is False  # resolved
+    assert ip({"intervention": None}) is False
+    assert ip({}) is False
+    assert ip(None) is False
+
+
 # ---------------------------------------------------------------------------
 # phase control — human-gated A→B→C (advance_phase / maybe_advance_phase)
 # ---------------------------------------------------------------------------

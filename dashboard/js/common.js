@@ -197,14 +197,36 @@
   let _hirActive = false;
   let _hirSelectedChoice = '';
 
+  // In the multi-run control plane the HIR lives in the SELECTED run's own session
+  // (written by its worker or QA companion), not the dashboard's single-run session.
+  // Route the banner at that run when one is selected; fall back to the single-run
+  // endpoints for the classic/local scan. The selected run id is shared via
+  // localStorage by sessions.js (_setSelectedRunId); the global fetch wrapper
+  // (shared.js) attaches the bearer token, which is authorized for these routes.
+  function _hirRunId() {
+    try {
+      const id = localStorage.getItem('smith_selected_run_id') || '';
+      return (id && id !== 'local') ? id : '';
+    } catch (e) { return ''; }
+  }
+  function _hirGetUrl() {
+    const id = _hirRunId();
+    return id ? `/api/runs/${encodeURIComponent(id)}/intervention` : '/api/intervention';
+  }
+  function _hirRespondUrl() {
+    const id = _hirRunId();
+    return id ? `/api/runs/${encodeURIComponent(id)}/intervention/respond` : '/api/intervention/respond';
+  }
+
   async function pollIntervention() {
     try {
-      const r = await fetch('/api/intervention?_=' + Date.now());
+      const r = await fetch(_hirGetUrl() + '?_=' + Date.now());
       if (!r.ok) return;
       const iv = await r.json();
       const panel = document.getElementById('hir-panel');
       if (iv.active) {
-        if (!_hirActive) {
+        const justActivated = !_hirActive;
+        if (justActivated) {
           // First time we see this HIR — fire OS notification
           _notify(
             'Smith needs your decision',
@@ -259,6 +281,14 @@
         // Update cmd-scan-status
         const statusEl = document.getElementById('cmd-scan-status');
         if (statusEl) { statusEl.textContent = 'intervention'; statusEl.className = 'cmd-scan-status intervention'; }
+        // On first activation bring the answer panel into view. On mobile the sticky
+        // scan-bar can push #hir-panel above the fold, so after deep-linking into a
+        // paused run from the "waiting for you" list the panel was there but unseen —
+        // which read as "nothing to answer". Desktop panel is near the top already, so
+        // this is a no-op-ish nicety there.
+        if (justActivated) {
+          try { panel.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (e) { /* ignore */ }
+        }
       } else if (_hirActive) {
         _hirActive = false;
         _notifState.hir = false;
@@ -289,7 +319,7 @@
     const btn = document.getElementById('hir-send-btn');
     btn.disabled = true; btn.textContent = 'Sending…';
     try {
-      const r = await fetch('/api/intervention/respond', {
+      const r = await fetch(_hirRespondUrl(), {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({choice, message}),
@@ -346,7 +376,7 @@
     if (btn) btn.disabled = true;
     if (fb)  fb.textContent = 'Sending…';
     try {
-      const endpoint = _hirActive ? '/api/intervention/respond' : '/api/steer';
+      const endpoint = _hirActive ? _hirRespondUrl() : '/api/steer';
       const payload  = _hirActive ? {choice: _hirSelectedChoice, message: msg} : {message: msg};
       const r = await fetch(endpoint, {
         method: 'POST',

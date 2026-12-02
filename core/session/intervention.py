@@ -114,19 +114,37 @@ def resolve_intervention(choice: str, message: str = "") -> dict:
     return _sess._current
 
 
-def get_intervention() -> dict | None:
-    """Return current intervention dict if scan is paused, else None.
+def intervention_pending(doc: dict | None) -> bool:
+    """True when a session doc holds an UNRESOLVED operator-intervention prompt.
 
-    Reconciles against disk first because this is the dedup-check used by
-    every HIR-triggering path. If a previous HIR fired and flushed to disk
-    but our cached _current hasn't observed that flush yet (the dashboard
-    process and MCP server keep separate _current caches; same family of
-    cross-process desync we fixed for Clear All in PR #111), the dedup
-    check returns None and a duplicate HIR fires. _reconcile_if_external_write
-    only pays for a disk read when session.json's mtime is newer than our
-    last local write, so the steady-state cost is near zero.
+    The authoritative "is this run paused for the operator?" signal, keyed on the
+    ``intervention`` dict itself (present and ``resolved_at is None``) rather than on
+    the ``status`` field. The two can desync across the worker and supervisor
+    processes — a worker self-resume or a cross-process lost-update race can leave
+    ``status='running'`` while an unresolved prompt is still waiting — so the worker
+    gate, the resume-guard, the dialog route and the supervisor all key on THIS one
+    predicate to stay in agreement (otherwise the dashboard shows a "paused" badge
+    over an empty answer panel, which is exactly the desync this closes).
+    """
+    iv = (doc or {}).get("intervention")
+    return isinstance(iv, dict) and iv.get("resolved_at") is None
+
+
+def get_intervention() -> dict | None:
+    """Return the current UNRESOLVED intervention dict if the scan is paused, else None.
+
+    Keyed on the intervention dict (see ``intervention_pending``), NOT the status
+    field — a worker that flips its own status back to ``running`` (or a cross-process
+    lost-update race) must not be able to slip the pause while an unresolved prompt is
+    still waiting.
+
+    Reconciles against disk first because this is the dedup-check used by every
+    HIR-triggering path. If a previous HIR fired and flushed to disk but our cached
+    _current hasn't observed that flush yet (the dashboard process and MCP server keep
+    separate _current caches; same family of cross-process desync we fixed for Clear
+    All in PR #111), the dedup check returns None and a duplicate HIR fires.
+    _reconcile_if_external_write only pays for a disk read when session.json's mtime is
+    newer than our last local write, so the steady-state cost is near zero.
     """
     _sess._reconcile_if_external_write()
-    if not _sess._current or _sess._current.get("status") != "intervention_required":
-        return None
-    return _sess._current.get("intervention")
+    return _sess._current.get("intervention") if intervention_pending(_sess._current) else None

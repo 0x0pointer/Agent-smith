@@ -447,6 +447,12 @@ def _run_mcp_env(run_id: str, workdir: Path) -> dict:
         "SMITH_RUN_ID": run_id,
         "SMITH_WORKDIR": str(workdir),
         "PYTHONPATH": str(_paths.REPO_ROOT),
+        # A control-plane run is operator-attended by definition (there is a dashboard
+        # and a supervisor). The worker must NOT clear its own human-intervention prompt
+        # with session(action='resume') — that steals the GO-DEEPER/SKIP decision from the
+        # operator and defeats the pause. The resume handler + scan gate honour this flag
+        # (benchmark/autonomous runs, which have no operator, still self-resume).
+        "SMITH_OPERATOR_RESUME_ONLY": "1",
     }
     database_url = os.environ.get("SMITH_DATABASE_URL", "").strip()
     if database_url:
@@ -580,6 +586,66 @@ def _stop_run_sse_server(run_id: str) -> None:
         _terminate_pid(pid)
 
 
+# Per-run QA companions (the depth/stall/stuck HIR watcher), by run id. Started
+# alongside every worker so the GO-DEEPER/SKIP interventions fire for control-plane
+# runs; the single in-dashboard QA daemon only ever watches the idle repo root.
+# A pid file in the run workdir lets a restarted dashboard still find and stop one.
+_RUN_QA_PROCS: dict[str, subprocess.Popen] = {}
+_RUN_QA_PID_FILE = "qa.pid"
+_RUN_QA_LOG = "qa.log"
+
+
+def _qa_companion_disabled() -> bool:
+    """True when the per-run QA companion is turned off (mirrors SMITH_WATCHDOG_DISABLED).
+    Default is ENABLED; the test harness sets this so worker-spawn tests don't fork one."""
+    return os.environ.get("SMITH_QA_COMPANION_DISABLED", "").strip().lower() in ("1", "true", "yes")
+
+
+def _start_run_qa_companion(run_id: str, workdir: Path, run_env: dict) -> None:
+    """Start (or restart) this run's QA companion — the per-run depth/stall/stuck HIR
+    watcher (control_plane/qa_companion.py). It carries the run's SMITH_WORKDIR so the
+    unchanged single-run QA code operates on exactly this run. Best-effort: a failure
+    here must NEVER block the worker from running."""
+    if _qa_companion_disabled():
+        return
+    _stop_run_qa_companion(run_id)      # never leave an orphan behind on a resume
+    env = {**os.environ, **run_env}
+    logs_dir = workdir / "logs"
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        args = [sys.executable, "-m", "control_plane.qa_companion"]
+        spawn_kwargs = {"cwd": str(_paths.REPO_ROOT), "env": env,
+                        "start_new_session": sys.platform != "win32"}
+        if sys.platform == "win32":
+            spawn_kwargs.pop("start_new_session", None)
+        with (logs_dir / _RUN_QA_LOG).open("a", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(args, stdout=log_fh, stderr=log_fh,
+                                    stdin=subprocess.DEVNULL, **spawn_kwargs)
+    except OSError as exc:
+        _LOG.warning("run %s: could not start QA companion: %s", run_id, exc)
+        return
+    _RUN_QA_PROCS[run_id] = proc
+    try:
+        (workdir / _RUN_QA_PID_FILE).write_text(
+            str(int(getattr(proc, "pid", 0) or 0)), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _stop_run_qa_companion(run_id: str) -> None:
+    """Terminate this run's QA companion (best-effort) — from the tracked handle, or
+    the workdir pid file when a dashboard restart lost the handle."""
+    proc = _RUN_QA_PROCS.pop(run_id, None)
+    pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
+    if not pid:
+        try:
+            pid = int((_contained_workdir(run_id) / _RUN_QA_PID_FILE).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError, UnsafeRunPath):
+            pid = 0
+    if pid:
+        _terminate_pid(pid)
+
+
 def _write_codex_mcp_config(workdir: Path, run_env: dict) -> Path:
     """A per-run ``CODEX_HOME`` holding the operator's codex setup (auth copied, if
     any) plus a ``pentest-agent`` MCP server. UNTESTED — codex is not installed on
@@ -697,6 +763,9 @@ def _spawn_worker(
         _WORKER_PROCS[pid] = proc
         for old in [p for p, handle in _WORKER_PROCS.items() if p != pid and _exit_code(handle, 0) is not None]:
             _WORKER_PROCS.pop(old, None)
+        # The QA companion that restores the depth/stall/stuck HIRs for this run.
+        # Best-effort and gated — never let it block the worker that just started.
+        _start_run_qa_companion(run_id, workdir, _run_mcp_env(run_id, workdir))
     return pid
 
 
@@ -1235,6 +1304,7 @@ def _worker_children(pid: int) -> list[int]:
 def _stop_run_tooling(run_id: str) -> list[str]:
     errors: list[str] = []
     _stop_run_sse_server(run_id)        # the per-run SSE MCP server (opencode runs)
+    _stop_run_qa_companion(run_id)      # the per-run QA companion (depth/stall/stuck HIRs)
     containers = [
         _run_container_name(run_id, "kali"),
         _run_container_name(run_id, "metasploit"),
@@ -1352,6 +1422,60 @@ def _write_run_session_file(run_id: str, recorded_workdir: str, fields: dict) ->
         path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
     except (OSError, ValueError):
         pass
+
+
+def raise_run_intervention(run_id: str, code: str, situation: str,
+                           options: list[str], tried: list[str] | None = None) -> bool:
+    """Pause a control-plane run on a human-intervention prompt from OUTSIDE its worker
+    process (the supervisor raises this; the worker's own HIRs come from core.session).
+
+    Writes the intervention into the run's own ``session.json`` — the worker's source of
+    truth, which the per-run ``/api/runs/{id}/intervention`` route renders and the worker
+    reconciles on its next tool call — plus the DB snapshot/row (so the dashboard run list
+    flips to ``intervention_required``). Mirrors ``core.session.trigger_intervention``'s
+    dict shape. Won't stomp a DIFFERENT intervention already waiting. Returns True on write.
+    """
+    repo = _db.get_repository()
+    if repo is None:
+        return False
+    row = repo.get_run(run_id) or {}
+    workdir = str(row.get("workdir") or "")
+    try:
+        path = _contained_workdir(run_id, workdir or None) / _paths.SESSION_FILE.name
+    except UnsafeRunPath:
+        return False
+    doc: dict = {}
+    try:
+        if path.exists():
+            doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    if not isinstance(doc, dict) or not doc:
+        snap = repo.load_snapshot(run_id, "session")
+        doc = snap if isinstance(snap, dict) and snap else {"run_id": run_id}
+    # Don't overwrite a different HIR that is already waiting for the operator.
+    if doc.get("status") == "intervention_required" and isinstance(doc.get("intervention"), dict):
+        return False
+    doc["status"] = "intervention_required"
+    doc["intervention"] = {
+        "code":         code,
+        "situation":    situation,
+        "tried":        list(tried or []),
+        "options":      list(options),
+        "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "resolved_at":  None,
+        "resolution":   None,
+    }
+    try:
+        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    except OSError:
+        return False
+    try:
+        repo.upsert_run(run_id, doc, workdir)
+        repo.save_snapshot(run_id, "session", doc)
+    except Exception:
+        _LOG.debug("raise_run_intervention: snapshot mirror failed for %s", run_id, exc_info=True)
+    return True
 
 
 def start_control_plane() -> dict:

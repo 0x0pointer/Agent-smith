@@ -432,4 +432,22 @@ class TestWrapGuards:
         parsed = json.loads(out)
         assert parsed["status"] == "HUMAN_INTERVENTION_REQUIRED"
         assert parsed["code"] == "HIR_TEST"
+        # Single-run (no operator flag): the gate still offers self-resume.
+        assert "session(action='resume'" in parsed["how_to_respond"]
+        scan_session._current = None
+
+    def test_operator_attended_gate_does_not_offer_self_resume(self, tmp_path, monkeypatch):
+        # Control-plane run: the gate tells the worker to WAIT for the operator, and never
+        # advertises session(action='resume') (which the worker must not call).
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+        scan_session._current = None
+        scan_session.start("http://x")
+        scan_session.trigger_intervention(code="HIR_STALLED_DEPTH", situation="t", tried=[],
+                                          options=["GO_DEEPER — x", "ABORT — y"])
+        parsed = json.loads(wrap("http_request", json.dumps({"status": 200}),
+                                 {"url": "http://x", "method": "GET"}))
+        assert parsed["status"] == "HUMAN_INTERVENTION_REQUIRED"
+        assert "session(action='resume'" not in parsed["how_to_respond"]
+        assert "operator" in parsed["how_to_respond"].lower()
         scan_session._current = None
