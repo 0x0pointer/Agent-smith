@@ -854,10 +854,14 @@ def test_run_intervention_respond_nonterminal_resumes_and_steers(monkeypatch, tm
     workdir = _setup_run_with_session(monkeypatch, tmp_path, "run-hir3", dict(_HIR_DOC))
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    r = client.post("/api/runs/run-hir3/intervention/respond",
-                    json={"choice": "DEEPER", "message": "try sqlmap with --risk 3"},
-                    headers=_headers(token))
+    with patch("control_plane.orchestrator.resume_run", return_value={"resumed": True, "pid": 1}) as rr:
+        r = client.post("/api/runs/run-hir3/intervention/respond",
+                        json={"choice": "DEEPER", "message": "try sqlmap with --risk 3"},
+                        headers=_headers(token))
     assert r.status_code == 200 and r.json()["resumed"] is True
+    # the worker is respawned immediately (not left for the supervisor's ~90s min-gap)
+    assert rr.called and rr.call_args.args[0] == "run-hir3"
+    assert r.json()["respawned"] is True
     # the run's own session.json is back to running with the intervention cleared + recorded
     doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
     assert doc["status"] == "running" and doc["intervention"] is None

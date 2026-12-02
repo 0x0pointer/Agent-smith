@@ -299,7 +299,17 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         message=f"HUMAN RESPONSE: {human_instruction}. Act on this instruction now, then continue the scan.",
         priority="high", skill=None, trigger="HIR_RESOLVED", force=True, run_id=run_id,
     )
-    return JSONResponse({"ok": True, "resumed": True, "instruction": human_instruction})
+    # Respawn the worker NOW (after the directive is queued, so it is picked up on recovery)
+    # instead of waiting for the supervisor to notice the resolved run — the supervisor's
+    # anti-thrash min-gap (~90s) could leave the answered scan showing "idle / agent stopped"
+    # for up to a minute+ after the operator answered. Best-effort: resume_run no-ops when a
+    # worker is already alive (no double-spawn), and the supervisor stays the backstop.
+    respawned = False
+    try:
+        respawned = bool(orchestrator.resume_run(run_id).get("resumed"))
+    except Exception:
+        _LOG.debug("run intervention: immediate resume of %s failed; supervisor will retry", run_id, exc_info=True)
+    return JSONResponse({"ok": True, "resumed": True, "respawned": respawned, "instruction": human_instruction})
 
 
 @router.get("/api/runs/{run_id}/work")
