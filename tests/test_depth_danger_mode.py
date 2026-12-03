@@ -22,13 +22,16 @@ def steer_session(tmp_path, monkeypatch):
     scan_session._current = None
 
 
-# ── 2h: benchmark auto-resolves self-resolvable HIRs; pentest still pauses ───────
+# ── HIR redesign: autonomous (nudge) is the DEFAULT even in pentest/danger; the
+#    self-resolvable HIRs no longer pause unless the operator opts into supervised. ──
 
-def test_hir_pauses_in_pentest(steer_session):
+def test_hir_nudges_in_pentest_by_default(steer_session, monkeypatch):
+    monkeypatch.delenv("SMITH_HIR_MODE", raising=False)        # default = autonomous
     scan_session.start("http://x.test", depth="standard", scan_mode="pentest")
     hir._hir("HIR_BUDGET_LIMIT", "budget nearly exhausted", [], ["EXTEND", "COMPLETE"])
-    iv = scan_session.get_intervention()
-    assert iv and iv.get("code") == "HIR_BUDGET_LIMIT"          # paused
+    assert scan_session.get_intervention() is None             # NOT paused — steered
+    directives = steering.steering_queue._load()
+    assert any(d.get("trigger") == "HIR_AUTORESOLVE:HIR_BUDGET_LIMIT" for d in directives)
 
 
 def test_hir_autoresolves_in_benchmark(steer_session):
@@ -36,14 +39,16 @@ def test_hir_autoresolves_in_benchmark(steer_session):
     hir._hir("HIR_BUDGET_LIMIT", "budget nearly exhausted", [], ["EXTEND", "COMPLETE"])
     assert scan_session.get_intervention() is None             # NOT paused
     directives = steering.steering_queue._load()
-    assert any(d.get("trigger") == "BENCHMARK_AUTORESOLVE:HIR_BUDGET_LIMIT" for d in directives)
+    assert any(d.get("trigger") == "HIR_AUTORESOLVE:HIR_BUDGET_LIMIT" for d in directives)
 
 
-def test_hir_danger_still_pauses(steer_session):
-    # danger is pentest-mode: it keeps HIR (human-in-the-loop), unlike benchmark
+def test_hir_pauses_when_supervised(steer_session, monkeypatch):
+    # Operator opt-in restores the old blocking pause — a deliberate choice, not a size guess.
+    monkeypatch.setenv("SMITH_HIR_MODE", "supervised")
     scan_session.start("http://x.test", depth="danger", scan_mode="pentest")
     hir._hir("HIR_BUDGET_LIMIT", "budget nearly exhausted", [], ["EXTEND", "COMPLETE"])
-    assert scan_session.get_intervention() is not None
+    iv = scan_session.get_intervention()
+    assert iv and iv.get("code") == "HIR_BUDGET_LIMIT"          # supervised → paused
 
 
 def test_agent_intervene_suppressed_in_benchmark(steer_session):

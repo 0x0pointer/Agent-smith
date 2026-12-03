@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
+from urllib.parse import urlparse
 
 import core.qa_agent as _qa
 from core.session import deep_pivot_enabled
@@ -340,7 +341,43 @@ def _is_client_response_size_error(err: str) -> bool:
             or "max_line_size" in e or "max_field_size" in e)
 
 
-def _check_repeated_tool_failure(entries: list[dict]) -> dict | None:
+def _host_of(url_or_host: str) -> str:
+    """Lowercased hostname from a URL or host string (scheme, port, creds stripped)."""
+    s = (url_or_host or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        s = "//" + s
+    try:
+        netloc = urlparse(s).netloc
+    except Exception:
+        return ""
+    return netloc.split("@")[-1].split(":")[0].strip().lower()
+
+
+def _host_in_scope(host: str, session_data: dict) -> bool:
+    """True when ``host`` is the scan target or a declared scope entry (minus out_of_scope).
+
+    A tool FAILURE to an off-scope host (an SSRF/pivot probe to kubernetes.default.svc,
+    169.254.169.254, an internal 10.x service, a third-party host) is EXPECTED to be
+    unreachable from the scanner and is NOT evidence the scan target is down — so it must
+    not count toward HIR_TOOL_FAILURE. Scope is the operator's own declared boundary, so
+    this needs no hardcoded internal-host list. Unknown host / undefined scope -> in-scope
+    (fail safe toward real detection, preserving legacy behaviour)."""
+    host = (host or "").lower()
+    if not host:
+        return True
+    in_hosts = {h for u in ([session_data.get("target", "")] + list(session_data.get("scope") or []))
+                if (h := _host_of(u))}
+    if not in_hosts:
+        return True
+    out_hosts = {h for u in (session_data.get("out_of_scope") or []) if (h := _host_of(u))}
+    if host in out_hosts:
+        return False
+    return host in in_hosts
+
+
+def _check_repeated_tool_failure(entries: list[dict], session_data: dict | None = None) -> dict | None:
     """HIR when the same tool fails 3+ times in a row — likely an infrastructure issue.
 
     Message + remediation options are tool-aware: Python-native tools
@@ -349,8 +386,24 @@ def _check_repeated_tool_failure(entries: list[dict]) -> dict | None:
     Client-side response-size errors (aiohttp LineTooLong) are exempted — they mean the target
     responded, so they surface as a NON-blocking advisory, not a reachability HIR that halts.
     """
-    tool_entries = [e for e in entries if e.get("type") == "TOOL" and e.get("error")]
+    all_failures = [e for e in entries if e.get("type") == "TOOL" and e.get("error")]
+    # Scope filter: only IN-SCOPE host failures count as a reachability problem. Off-scope
+    # failures are SSRF/pivot probes (kubernetes.default.svc, internal 10.x, metadata IPs,
+    # third-party hosts) that are expected to be unreachable from the scanner — counting
+    # them as "target down" was the false HIR_TOOL_FAILURE the operator kept answering.
+    tool_entries = [e for e in all_failures
+                    if _host_in_scope(_host_of(e.get("target", "")), session_data or {})]
+    off_scope_n = len(all_failures) - len(tool_entries)
     if len(tool_entries) < 3:
+        if off_scope_n >= 3 and not tool_entries:
+            return {
+                "code": "TOOL_OFFSCOPE_PROBES", "urgency": "low", "blocking": False,
+                "message": (
+                    f"{off_scope_n} http_request failures to OFF-SCOPE hosts (SSRF/pivot probes "
+                    "to unreachable internal/third-party hosts) — expected; the scan target is in "
+                    "scope and reachable. Not a tool failure, not pausing."
+                ),
+            }
         return None
     # Check if the last 3 error entries are from the same tool
     last_three = tool_entries[-3:]

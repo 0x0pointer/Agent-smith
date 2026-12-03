@@ -457,6 +457,18 @@ def _run_mcp_env(run_id: str, workdir: Path) -> dict:
     database_url = os.environ.get("SMITH_DATABASE_URL", "").strip()
     if database_url:
         env["SMITH_DATABASE_URL"] = database_url
+    # Feed the worker's session(start) -> detect_profile the model's profile DETERMINISTICALLY.
+    # seed_session_doc derived it from the operator's chosen model; without this the worker finds
+    # no model signal and resolves every control-plane run to 'full'. SMITH_MODEL_PROFILE ranks
+    # above the context-window/name signals in detect_profile, so the seeded value wins. This is
+    # pure wiring — the detection heuristic is unchanged.
+    try:
+        _doc = json.loads((workdir / "session.json").read_text())
+        _prof = (_doc or {}).get("model_profile")
+        if _prof:
+            env["SMITH_MODEL_PROFILE"] = str(_prof)
+    except Exception:
+        pass
     # The client may start MCP children with a trimmed environment; docker and
     # the scanners must stay on PATH.
     if os.environ.get("PATH"):

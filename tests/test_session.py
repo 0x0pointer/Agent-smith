@@ -1243,3 +1243,16 @@ def test_record_recall_noop_without_running_scan():
     # no active scan → fail-soft no-op, never raises
     core.session.record_recall("q", ["kb"], 1)
     assert (core.session.get() or {}).get("recall_usage") in (None, {})
+
+
+def test_seed_session_doc_derives_model_profile_from_model(monkeypatch):
+    # Phase 2 wiring fix: a control-plane run's seeded doc carries a profile derived from the
+    # chosen model, not a hardcoded None (which previously let every run resolve to 'full').
+    monkeypatch.delenv("SMITH_MODEL_PROFILE", raising=False)
+    monkeypatch.delenv("SMITH_CONTEXT_WINDOW", raising=False)
+    from core.session import seed_session_doc
+    d = seed_session_doc("r", "http://t.test", model="spark2-35b/qwen3.6-35b-a3b")
+    assert d["model_profile"] == "medium"          # local 35B -> medium (was None)
+    assert d["model_profile_reason"]               # reason recorded, not blank
+    # Unrecognised/opaque model falls back to detect_profile's default (never None).
+    assert seed_session_doc("r", "http://t.test", model="opaque/alias")["model_profile"] is not None

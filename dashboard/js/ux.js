@@ -243,8 +243,12 @@ function _runNeedsYou(run) {
   if (run === 'hir') {
     const panel = document.getElementById('hir-panel');
     if (panel) { try { panel.scrollIntoView({ block: 'start' }); } catch (e) { /* ignore */ } }
+    // On a phone, focusing the box pops the keyboard over the options the operator most
+    // likely wants to tap (and iOS shifts the page under it), so focus it only where
+    // there is a real pointer.
     const msg = document.getElementById('hir-message');
-    if (msg) msg.focus();
+    const finePointer = window.matchMedia && window.matchMedia('(hover: hover) and (pointer: fine)').matches;
+    if (msg && finePointer) msg.focus({ preventScroll: true });
   } else if (run === 'restart') {
     _uxGet(() => restartSmith(), null);
   } else if (run.indexOf('tab:') === 0) {
@@ -420,6 +424,12 @@ async function copyScanLink() {
 
 // ── Wiring ───────────────────────────────────────────────────────────────────
 function _initUx() {
+  // On a phone the scan bar is a sticky header whose height changes as it wraps; publish
+  // it so scrolled-to panels clear it (scroll-margin-top in dashboard.css).
+  const bar = document.getElementById('scan-bar');
+  if (bar && typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => document.documentElement.style.setProperty('--appbar-h', bar.offsetHeight + 'px')).observe(bar);
+  }
   const panel = document.getElementById('needs-you-panel');
   if (panel) panel.addEventListener('click', ev => {
     const b = ev.target.closest && ev.target.closest('[data-run]');
