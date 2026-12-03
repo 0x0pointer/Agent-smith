@@ -88,7 +88,15 @@ def _load() -> dict:
         except Exception:
             pass
     repo = _db.get_repository()
-    cached = _db.load_snapshot("coverage")
+    # A stale/dropped DB connection must NEVER abort a write: _load() is called
+    # from inside bulk_update/update_cell, so a raise here would roll the write
+    # back *before* _save and the agent would be told nothing persisted (or,
+    # worse, loop re-testing). Fall back to the on-disk file — the run's source
+    # of truth — instead. (See coverage-write-persistence post-mortem.)
+    try:
+        cached = _db.load_snapshot("coverage")
+    except Exception:
+        cached = None
     if isinstance(cached, dict):
         return cached
     if isinstance(file_data, dict) and repo is None:
@@ -116,6 +124,34 @@ def _save(data: dict) -> None:
         _db.persist_snapshot("coverage", data)
     except Exception:
         pass
+
+
+def _verify_cells_persisted(applied: dict[str, str]) -> list[str]:
+    """Read the store back and return cell_ids whose persisted status does NOT
+    match what was just written — i.e. the write did not land for the NEXT reader
+    (the dashboard, the stall detector, the respawned worker).
+
+    An empty list means every write is durable. A non-empty list is a
+    PERSISTENCE FAULT: the write was silently dropped (a wrong run-store binding
+    sent it to a void, another process reverted the file, or a backend lost it).
+    Callers MUST surface this loudly instead of reporting success — a silent drop
+    with a success return makes the agent re-do lost work in a loop and lose
+    findings (observed: a confirmed critical filed but never saved). See the
+    coverage-write-persistence post-mortem.
+
+    Conservative by design: only flags a cell when a fresh _load() SUCCEEDS and
+    positively shows a mismatch, so a transient read error can never raise a
+    false fault.
+    """
+    if not applied:
+        return []
+    try:
+        fresh = _load()
+        by_id = {c.get("id"): c for c in fresh.get("matrix", [])}
+    except Exception:
+        return []  # can't confirm — never raise a false fault
+    return [cid for cid, status in applied.items()
+            if (by_id.get(cid) or {}).get("status") != status]
 
 
 def _recount(data: dict) -> None:

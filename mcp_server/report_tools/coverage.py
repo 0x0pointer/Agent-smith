@@ -131,7 +131,17 @@ async def _do_coverage_bulk(data: dict, cov: Any) -> str:
                     emit_coverage_transition(u)
         except Exception:
             pass
-    msg = f"Bulk update: {result['updated']} cell(s) updated"
+    if result.get("persistence_fault"):
+        lost = len(result.get("unpersisted", []))
+        msg = (
+            f"⚠️ PERSISTENCE FAULT — {lost} coverage write(s) did NOT land in the run store "
+            f"(only {result['updated']} of the attempted updates are durable). This is a "
+            f"store/wiring failure, NOT a target or payload problem: re-testing will lose the "
+            f"result again. STOP re-running these probes and raise it to the operator via "
+            f"session(action='intervene')."
+        )
+    else:
+        msg = f"Bulk update: {result['updated']} cell(s) updated"
     if result["warnings"]:
         msg += f"\n\nINTEGRITY WARNINGS ({len(result['warnings'])}):\n"
         msg += "\n".join(f"  - {w}" for w in result["warnings"])

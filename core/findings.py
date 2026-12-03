@@ -46,6 +46,13 @@ FINDINGS_FILE = _paths.FINDINGS_FILE
 _lock = asyncio.Lock()
 
 
+class FindingsPersistError(RuntimeError):
+    """A finding write was not durable. Raised instead of silently returning so a
+    broken run-store binding can never drop a finding while reporting success
+    (observed: a confirmed critical filed but never saved). See the
+    coverage-write-persistence post-mortem."""
+
+
 # ---------------------------------------------------------------------------
 # Internal I/O
 # ---------------------------------------------------------------------------
@@ -104,6 +111,18 @@ def _save_for_run(data: dict, run_id: str | None) -> None:
     data["meta"]["run_id"] = run_id or _run_context.run_id()
     if run_id is None:
         _store.save(FINDINGS_FILE, data)
+        # Durability check: confirm the file write landed. A silent drop here
+        # loses a finding while the agent is told it filed successfully — never
+        # report success on a lost write. Conservative: only raise when the
+        # read-back SUCCEEDS and positively shows fewer findings than written.
+        want = len(data.get("findings", []))
+        fresh = _load_findings_file()
+        if isinstance(fresh, dict) and len(fresh.get("findings", [])) < want:
+            raise FindingsPersistError(
+                f"findings write did not persist (wrote {want}, store has "
+                f"{len(fresh.get('findings', []))}) — the run-store binding is broken; "
+                f"the finding was NOT saved. Raise it to the operator."
+            )
     try:
         if run_id:
             repo = _db.get_repository()
