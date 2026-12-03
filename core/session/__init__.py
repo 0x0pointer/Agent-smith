@@ -202,6 +202,17 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
     now = started or datetime.now(timezone.utc).isoformat()
     if limits is None:
         limits, _ = compute_limits(depth, scan_mode)
+    # model_profile from the operator's chosen model (control-plane wiring fix). Previously
+    # this was a hardcoded None, so the dashboard/supervisor/companion read None pre-start and
+    # the worker then resolved to 'full' regardless of the actual model. We feed detect_profile
+    # the model it was always meant to see; the detection heuristic itself is unchanged.
+    _prof, _prof_reason = (None, "")
+    if model:
+        from core.model_detect import classify_model
+        _prof, _prof_reason = classify_model(model)
+    if not _prof:
+        from core.model_detect import detect_profile
+        _prof, _prof_reason = detect_profile()
     return {
         "id":            str(uuid.uuid4()),
         "run_id":        run_id,
@@ -227,8 +238,8 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
         "deferred_gates": [],
         "setup_gates":   [],
         "spider_failures": {},
-        "model_profile": None,
-        "model_profile_reason": "",
+        "model_profile": _prof,
+        "model_profile_reason": _prof_reason,
         "scan_mode":     scan_mode,
         "source_instance": source_instance,
         "tool_invocations": [],
@@ -375,6 +386,7 @@ from .limits import (  # noqa: E402
 )
 from .intervention import (  # noqa: E402
     get_intervention,
+    intervention_pending,
     resolve_intervention,
     trigger_intervention,
 )

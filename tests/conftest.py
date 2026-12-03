@@ -151,6 +151,15 @@ def watchdog_auto_resume(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def disable_qa_companion(monkeypatch):
+    """The orchestrator forks a per-run QA companion process alongside every worker
+    (control_plane/qa_companion.py). In tests that would add a second subprocess.Popen
+    call to _spawn_worker and clobber the worker-argv capture, so it is OFF by default.
+    The dedicated test_qa_companion.py suite deletes this to exercise the spawn path."""
+    monkeypatch.setenv("SMITH_QA_COMPANION_DISABLED", "1")
+
+
+@pytest.fixture(autouse=True)
 def reset_findings_lock(monkeypatch):
     """
     asyncio.Lock() attaches to the running event loop on first use.

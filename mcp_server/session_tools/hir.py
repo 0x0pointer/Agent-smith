@@ -1,8 +1,18 @@
 """qa_reply acknowledgment + HIR resume / manual-intervene actions."""
 import json
+import os
 
 from core import logger as log
 from core import session as scan_session
+
+
+def _operator_resume_only(current: dict) -> bool:
+    """True when the worker must NOT clear its own intervention — a control-plane run
+    (``SMITH_OPERATOR_RESUME_ONLY=1``, set by the orchestrator) that is operator-attended.
+
+    Benchmark/autonomous runs have no human to answer, so they keep self-resume."""
+    return (os.environ.get("SMITH_OPERATOR_RESUME_ONLY") == "1"
+            and (current or {}).get("scan_mode") != "benchmark")
 
 
 async def _do_qa_reply(opts):
@@ -52,6 +62,21 @@ def _do_resume(opts: dict) -> str:
     current = scan_session.get() or {}
     if current.get("status") not in ("intervention_required", "running"):
         return f"No active intervention to resolve. Current status: {current.get('status', 'none')}"
+
+    if _operator_resume_only(current) and scan_session.intervention_pending(current):
+        # Keyed on the UNRESOLVED prompt, not status=='intervention_required': the
+        # worker/supervisor race can leave status=='running' with the prompt still
+        # waiting, and the old status check let the worker self-resolve through that gap.
+        # Operator-attended: the GO-DEEPER/SKIP/COMPLETE/ABORT decision is the operator's,
+        # made on the dashboard. Do NOT resolve it here — hold and let the operator answer.
+        return json.dumps({
+            "status": "HUMAN_INTERVENTION_REQUIRED",
+            "scan_paused": True,
+            "message": ("This scan is operator-attended — the intervention is waiting for the "
+                        "operator's decision on the dashboard, and you cannot resume it yourself. "
+                        "Stop calling tools and end your turn; the run is resumed automatically "
+                        "once the operator responds."),
+        }, indent=2)
 
     scan_session.resolve_intervention(choice, message)
     human_instruction = f"Human resolved HIR with choice='{choice}'" + (f": {message}" if message else "")

@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from core import paths as _paths
 
 _log = logging.getLogger(__name__)
@@ -71,6 +72,17 @@ _STEERING_FILE  = _paths.STEERING_FILE
 # blast radius this floor closes.
 _HIR_MIN_GAP_SECONDS = 60
 _last_hir_trigger_ts: dict[str, float] = {}
+
+# Post-resolution cooldown. Once an operator RESOLVES an HIR, suppress the SAME
+# code from re-raising for this long even while its underlying condition is still
+# true. Without it, a "sticky" condition (expired token + SKIP_AUTH, agent still
+# probing an unreachable host, budget still >90%) re-fires one QA cycle (~120s)
+# after every answer — the "HIRs keep coming back" flood (30-39 HIRs/run). This is
+# read in _hir() off intervention_history (persisted to session.json), so it works
+# across the qa_companion <-> dashboard process split that the in-memory
+# _last_hir_trigger_ts cannot bridge. HIR_STUCK_ON_TARGET is exempt: it already has
+# a finer per-TARGET cooldown (_last_resolved_stuck_age). Override via env SMITH_HIR_RESOLVED_COOLDOWN_S.
+_HIR_RESOLVED_COOLDOWN_SECONDS = int(os.environ.get("SMITH_HIR_RESOLVED_COOLDOWN_S", "900"))
 
 
 def _has_pending_directives() -> bool:

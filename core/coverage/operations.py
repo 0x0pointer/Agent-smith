@@ -491,6 +491,15 @@ async def update_cell(
         repro_warn = _reproduction_warning(cell, status)
         _cov._recount(data)
         _cov._save(data)
+        # Durability check — a silent drop must not be reported as a successful
+        # close (see coverage-write-persistence post-mortem).
+        if _cov._verify_cells_persisted({cell_id: status}):
+            return (
+                f"PERSISTENCE FAULT: cell {cell_id} was set to '{status}' but the write did "
+                f"NOT land in the run store (confirmed by read-back). The matrix is not "
+                f"advancing — this is a store/wiring failure, not the target. Do NOT re-test; "
+                f"raise it to the operator via session(action='intervene')."
+            )
         combined = "; ".join(w for w in (warning, repro_warn) if w)
         return combined if combined else True
 
@@ -573,6 +582,7 @@ async def bulk_update(updates: list[dict]) -> dict:
         count = 0
         rejected = 0
         warnings: list[str] = []
+        applied: dict[str, str] = {}
         for upd in updates:
             cid = upd.get("cell_id", "")
             st  = upd.get("status", "")
@@ -585,10 +595,29 @@ async def bulk_update(updates: list[dict]) -> dict:
                     rejected += 1
                     continue
             _apply_bulk_cell(cell_map[cid], upd, warnings)
+            applied[cid] = st
             count += 1
         _cov._recount(data)
         _cov._save(data)
-    return {"updated": count, "rejected": rejected, "warnings": warnings}
+        # Durability check: confirm the write actually landed for the next reader.
+        # A silent drop here (wrong run-store binding, cross-process revert) must
+        # NEVER be reported as success — that makes the agent loop re-testing and
+        # lose findings. See the coverage-write-persistence post-mortem.
+        unpersisted = _cov._verify_cells_persisted(applied)
+    result = {"updated": count, "rejected": rejected, "warnings": warnings}
+    if unpersisted:
+        result["persistence_fault"] = True
+        result["unpersisted"] = unpersisted
+        result["updated"] = count - len(unpersisted)
+        warnings.append(
+            f"PERSISTENCE FAULT: {len(unpersisted)} cell update(s) did NOT persist to the "
+            f"run store (confirmed by read-back): {', '.join(unpersisted[:8])}"
+            f"{'…' if len(unpersisted) > 8 else ''}. The matrix the dashboard and stall "
+            f"detector read is NOT advancing — this is a store/wiring failure, not the "
+            f"target. Do NOT re-test these cells; raise it to the operator via "
+            f"session(action='intervene')."
+        )
+    return result
 
 
 def get_matrix() -> dict:

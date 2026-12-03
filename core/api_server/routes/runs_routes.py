@@ -8,6 +8,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from control_plane import orchestrator
+from core import run_context as _run_context
 
 from ._common import router
 
@@ -146,6 +147,177 @@ def _public_resume_result(result: dict) -> dict:
 
 def _may_access_run(request: Request, run_id: str) -> bool:
     return getattr(request.state, "role", "") == "operator" or getattr(request.state, "run_id", "") == run_id
+
+
+# ── Per-run Human-Intervention (HIR) render + respond ─────────────────────────
+# The single-run /api/intervention routes read the dashboard process's own
+# scan_session (repo root), so they never see a control-plane run's HIR (written
+# into runs/<id>/session.json by the worker or the QA companion). These run-scoped
+# routes read/write THAT run's session — the worker's own source of truth, which it
+# reconciles on its next tool call, exactly like phase-advance (_advance_run_phase).
+_RUN_TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "limit_reached", "stopped", "failed")
+_TERMINAL_CHOICES = ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT")
+
+
+def _load_run_session(run_id: str):
+    """(session_doc, session_path) for a run. The workdir session.json is the worker's
+    live source of truth; the DB snapshot is the fallback. Raises UnsafeRunPath on a
+    crafted run_id (the orchestrator's containment check)."""
+    from core import db as _db
+
+    repo = _db.get_repository()
+    recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
+    workdir = orchestrator._contained_workdir(run_id, recorded)
+    path = workdir / "session.json"
+    doc: dict = {}
+    try:
+        if path.exists():
+            doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        doc = {}
+    if not isinstance(doc, dict) or not doc:
+        snap = _db.load_snapshot("session", run_id=run_id)
+        doc = snap if isinstance(snap, dict) else {}
+    return doc, path
+
+
+def _write_run_session(run_id: str, doc: dict, path) -> None:
+    """Persist a run's session doc to its workdir (worker reconciles) + the DB snapshot
+    AND the runs-table row, best-effort.
+
+    The runs-table row's ``status`` is what list_runs/get_run return — and the
+    supervisor keys its WORKING/DEAD/paused classification on exactly that. Writing only
+    session.json + the snapshot left the row stale: after an operator resolved an HIR
+    here (status → running in the doc), the row still said 'intervention_required', so
+    the supervisor routed the run to the paused branch and NEVER respawned its dead
+    worker — the resolved scan sat idle with its steering directive unread. upsert_run
+    keeps the row in lockstep with the doc so the supervisor sees the resume."""
+    from core import db as _db
+
+    # CWE-117 / Sonar S5145: run_id originates from a URL path param. Sanitize it to
+    # the run-id charset ([a-z0-9-]) before it reaches any log line or the run store,
+    # so a crafted value (encoded CR/LF, path chars) can't forge log entries. A real
+    # run-<hex> id is unchanged.
+    run_id = _run_context.sanitize_run_id(run_id)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+    except OSError:
+        _LOG.exception("run intervention: could not write session.json for %s", run_id)
+    repo = _db.get_repository()
+    if repo is not None:
+        try:
+            repo.upsert_run(run_id, doc, str(getattr(path, "parent", "") or ""))
+        except Exception:
+            _LOG.debug("run intervention: run-row update failed for %s", run_id, exc_info=True)
+        try:
+            repo.save_snapshot(run_id, "session", doc)
+        except Exception:
+            _LOG.debug("run intervention: snapshot mirror failed for %s", run_id, exc_info=True)
+
+
+@router.get("/api/runs/{run_id}/intervention")
+async def api_run_intervention(run_id: str, request: Request) -> JSONResponse:
+    """The run's current HIR (code/situation/options/tried) if it is paused, else inactive.
+
+    Run-scoped twin of GET /api/intervention — this is what lets the dashboard pop the
+    GO-DEEPER/SKIP dialog for a control-plane run (the QA companion's HIR lands here)."""
+    if not _may_access_run(request, run_id):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        doc, _ = _load_run_session(run_id)
+    except orchestrator.UnsafeRunPath:
+        return JSONResponse({"active": False})
+    # Keyed on the UNRESOLVED prompt (intervention_pending), NOT status=='intervention_required'.
+    # The worker/supervisor race can leave status=='running' with the prompt still waiting, so a
+    # status check here returned {active:false} and the dialog went empty while the "paused" badge
+    # (which already keys on the dict) still showed — the exact dead-end the operator hit on mobile.
+    from core.session import intervention_pending
+    if intervention_pending(doc):
+        return JSONResponse({"active": True, **doc["intervention"]})
+    return JSONResponse({"active": False})
+
+
+@router.post("/api/runs/{run_id}/intervention/respond")
+async def api_run_intervention_respond(run_id: str, request: Request) -> JSONResponse:
+    """Human answers a control-plane run's HIR. Body: {"choice": "DEEPER", "message": "..."}.
+
+    Non-terminal choices (HINT/SKIP/DEEPER/ABORT_TARGET/…) resolve the intervention in the
+    run's own session (status → running) and queue a RUN-SCOPED steering directive so the
+    worker acts on the operator's instruction on its next tool call. Terminal choices
+    (ABORT/ACCEPT_PARTIAL/FORCE_COMPLETE) end the run."""
+    if not _may_access_run(request, run_id):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    # CWE-117 / Sonar S5145: neutralize the path param before it feeds logs / the run store.
+    run_id = _run_context.sanitize_run_id(run_id)
+    from datetime import datetime, timezone
+
+    from core.steering import RESUME_REQUIRED, steering_queue
+
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse({"ok": False, "error": "malformed json"}, status_code=400)
+    choice = str((body or {}).get("choice", "")).strip()
+    message = str((body or {}).get("message", "")).strip()
+    if not choice and not message:
+        return JSONResponse({"ok": False, "error": "choice or message required"}, status_code=400)
+
+    try:
+        doc, path = _load_run_session(run_id)
+    except orchestrator.UnsafeRunPath:
+        return JSONResponse({"error": "run not found"}, status_code=404)
+    if not doc:
+        return JSONResponse({"error": "run not found"}, status_code=404)
+
+    # Resolve the intervention in the run's own doc (mirrors core.session.resolve_intervention).
+    iv = doc.get("intervention")
+    history = doc.setdefault("intervention_history", [])
+    history[:] = [h for h in history if h is not None]
+    if isinstance(iv, dict):
+        iv["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        iv["resolution"] = {"choice": choice, "message": message}
+        history.append(iv)
+    doc["intervention"] = None
+
+    choice_u = choice.upper().replace(" ", "_")
+    terminal_choice = choice_u in _TERMINAL_CHOICES
+    already_terminal = doc.get("status") in _RUN_TERMINAL_STATUSES
+    if not terminal_choice and not already_terminal:
+        doc["status"] = "running"
+    _write_run_session(run_id, doc, path)
+
+    human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
+
+    if terminal_choice and not already_terminal:
+        aborted = choice_u == "ABORT"
+        try:
+            orchestrator._end_run(
+                run_id,
+                "stopped" if aborted else "complete",
+                "operator_abort" if aborted else "operator_accept_partial",
+            )
+        except Exception as exc:
+            return _service_unavailable("intervention_terminal", exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc)))
+        return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
+
+    # Non-terminal: a RUN-SCOPED directive (steering_queue is already run-aware).
+    steering_queue.add_directive(
+        code=RESUME_REQUIRED,
+        message=f"HUMAN RESPONSE: {human_instruction}. Act on this instruction now, then continue the scan.",
+        priority="high", skill=None, trigger="HIR_RESOLVED", force=True, run_id=run_id,
+    )
+    # Respawn the worker NOW (after the directive is queued, so it is picked up on recovery)
+    # instead of waiting for the supervisor to notice the resolved run — the supervisor's
+    # anti-thrash min-gap (~90s) could leave the answered scan showing "idle / agent stopped"
+    # for up to a minute+ after the operator answered. Best-effort: resume_run no-ops when a
+    # worker is already alive (no double-spawn), and the supervisor stays the backstop.
+    respawned = False
+    try:
+        respawned = bool(orchestrator.resume_run(run_id).get("resumed"))
+    except Exception:
+        _LOG.debug("run intervention: immediate resume of %s failed; supervisor will retry", run_id, exc_info=True)
+    return JSONResponse({"ok": True, "resumed": True, "respawned": respawned, "instruction": human_instruction})
 
 
 @router.get("/api/runs/{run_id}/work")

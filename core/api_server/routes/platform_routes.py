@@ -95,7 +95,8 @@ def _needs_you(status: str, session: dict, wishlist: dict | None) -> list[str]:
     reasons: list[str] = []
     if status not in _ACTIVE and status != "idle":
         return reasons
-    if status == "intervention_required" or isinstance(session.get("intervention"), dict):
+    from core.session import intervention_pending
+    if status == "intervention_required" or intervention_pending(session):
         reasons.append("Paused: Smith is waiting for your answer")
     if status == "idle":
         reasons.append("Idle: the agent stopped; resume it or complete the scan")

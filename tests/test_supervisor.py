@@ -20,6 +20,7 @@ import pytest
 
 from control_plane import orchestrator, supervisor, work_queue
 from core import engagement, run_context, run_heartbeat
+from core import paths as core_paths
 from core.session import seed_session_doc
 
 
@@ -218,6 +219,78 @@ def test_productive_exit_with_refusalish_tail_is_dead_not_refused(repo, tmp_path
     assert action["state"] == supervisor.DEAD and rr.called
 
 
+# ── Cyber-safeguard block: one-strike pause, no respawn loop ───────────────────
+
+_CYBER_BANNER = ("API Error: Claude Code is unable to respond to this request, which "
+                 "appears to violate our Usage Policy. Cyber safeguards flagged this "
+                 "message. If this is legitimate security work, you can apply for the "
+                 "Cyber Verification Program.")
+
+
+def test_looks_cyber_blocked_detects_hosted_filter_not_model_caution(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "worker.log").write_text(_CYBER_BANNER, encoding="utf-8")
+    assert supervisor._looks_cyber_blocked(str(tmp_path)) is True
+    # A model DECLINING on its own (cautious refusal) is REFUSED, not a hosted block.
+    (logs / "worker.log").write_text(
+        "I can't verify authorization for attacking 1.2.3.4.", encoding="utf-8")
+    assert supervisor._looks_cyber_blocked(str(tmp_path)) is False
+
+
+def test_cyber_safeguard_block_pauses_run_without_respawn(repo, tmp_path):
+    # The live bug: a haiku worker refused by Cyber safeguards respawned forever,
+    # because the refusal banner writing to worker.log reset the recovery counters.
+    row = _make_run(repo, "run-cyber", worker_log=_CYBER_BANNER, tmp_root=tmp_path)
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+    assert action["state"] == supervisor.CYBER_BLOCKED and action["action"] == "paused"
+    assert not rr.called                                   # never respawned into the same block
+    end.assert_called_once()
+    assert end.call_args.args[1:3] == ("stopped", "cyber_safeguard_block")
+    assert supervisor.run_state("run-cyber") == supervisor.CYBER_BLOCKED
+
+
+def test_cyber_block_while_alive_kills_worker_then_pauses(repo, tmp_path):
+    # Alive but refusing pre-tool (no in-flight heartbeat): kill it, then pause.
+    row = _make_run(repo, "run-cyber-alive", worker_log=_CYBER_BANNER, tmp_root=tmp_path)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, repo.get_run("run-cyber-alive"), time.time())
+    assert action["state"] == supervisor.CYBER_BLOCKED and action["action"] == "paused"
+    assert stop.called and end.called and not rr.called
+
+
+def test_cyber_block_ignored_while_a_tool_is_in_flight(repo, tmp_path):
+    # A long tool legitimately running must not be mistaken for a block, even if an
+    # old banner sits in the tail — only act when the worker is not mid-tool.
+    row = _make_run(repo, "run-cyber-busy", worker_log=_CYBER_BANNER, tmp_root=tmp_path)
+    Path(row["workdir"], "heartbeat.json").write_text(
+        json.dumps({"seq": 2, "ts": time.time(), "in_flight": True}), encoding="utf-8")
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, repo.get_run("run-cyber-busy"), time.time() + 5)
+    assert not end.called                                  # not paused
+    assert action is None and not rr.called                # left alone (WORKING, tool in-flight)
+
+
+def test_productive_run_with_cyber_tail_is_not_paused(repo, tmp_path):
+    # High heartbeat seq = the worker did real work; a cyber banner in the tail must
+    # NOT pause it (resumed as DEAD). Only a low-work up-front block is a cyber pause.
+    row = _make_run(repo, "run-cyber-prod", worker_log=_CYBER_BANNER,
+                    heartbeat_seq=50, tmp_root=tmp_path)
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+    assert action["state"] == supervisor.DEAD and rr.called and not end.called
+
+
 def test_wedged_alive_run_is_killed_then_resumed(repo, tmp_path):
     row = _make_run(repo, "run-wedge", tmp_root=tmp_path)
     workdir = row["workdir"]
@@ -298,3 +371,282 @@ def test_containers_use_shared_default_in_single_run_mode(monkeypatch):
     assert not run_context.multi_run_mode()
     assert run_container.container_name("kali", "pentest-kali") == "pentest-kali"
     assert run_container.network_name() == "smith"
+
+
+# ── Stall-breaker: a busy-but-unproductive run is paused ──────────────────────
+
+def test_count_addressed_cells_walks_the_matrix():
+    matrix = {"ep1": {"c1": {"status": "vulnerable"}, "c2": {"status": "pending"}},
+              "ep2": {"c3": {"status": "tested_clean"}, "c4": {"status": "not_applicable"}}}
+    assert supervisor._count_addressed_cells(matrix) == 3   # vuln + clean + n/a, not pending
+
+
+def test_output_progress_sig_counts_findings_and_cells(tmp_path):
+    (tmp_path / "findings.json").write_text(json.dumps([{"id": "a"}, {"id": "b"}]), encoding="utf-8")
+    (tmp_path / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": {"c1": {"status": "vulnerable"}, "c2": {"status": "pending"}}}), encoding="utf-8")
+    assert supervisor._output_progress_sig(str(tmp_path)) == (2, 1)
+
+
+def test_output_progress_sig_is_zero_when_absent(tmp_path):
+    assert supervisor._output_progress_sig(str(tmp_path)) == (0, 0)
+
+
+def test_restart_cap_resets_on_output_not_log_churn():
+    # A fast-failing respawn loop bumps the heartbeat + worker.log every cycle. The restart
+    # cap must NOT reset on that churn (or it loops forever) — only on real output progress.
+    state = {"restarts": 5}
+    supervisor._update_progress(state, (1, 100), 0.0, (3, 10))   # first obs: establish baselines
+    assert state["restarts"] == 5
+    supervisor._update_progress(state, (2, 200), 1.0, (3, 10))   # heartbeat/log churn, output frozen
+    assert state["restarts"] == 5                                # NOT reset
+    supervisor._update_progress(state, (3, 300), 2.0, (4, 10))   # a new finding lands
+    assert state["restarts"] == 0                                # reset only now
+
+
+def _seed_output(workdir: Path, findings: int, cells: int) -> None:
+    (workdir / "findings.json").write_text(
+        json.dumps([{"id": f"f{i}"} for i in range(findings)]), encoding="utf-8")
+    (workdir / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": {f"c{i}": {"status": "vulnerable"} for i in range(cells)}}), encoding="utf-8")
+
+
+def _bump_heartbeat(workdir: Path, seq: int, ts: float) -> None:
+    """Advance the heartbeat so the run reads as CHURNING (classified WORKING) — the
+    real stall shape: tools keep firing while output stays frozen."""
+    (workdir / "heartbeat.json").write_text(
+        json.dumps({"seq": seq, "ts": ts, "in_flight": False}), encoding="utf-8")
+
+
+def _make_contained_run(repo, monkeypatch, tmp_path, run_id, *, scan_mode="pentest",
+                        status="running"):
+    """A run whose workdir sits UNDER RUNTIME_ROOT/runs (so orchestrator._contained_workdir
+    accepts it) with a real session.json — needed to exercise raise_run_intervention, which
+    the stall-breaker now uses instead of a hard stop."""
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
+    workdir = tmp_path / "runs" / run_id
+    (workdir / "logs").mkdir(parents=True, exist_ok=True)
+    doc = seed_session_doc(run_id, "http://t", "thorough", workdir=str(workdir), status=status)
+    doc["scan_mode"] = scan_mode
+    (workdir / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    (workdir / "logs" / "worker.log").write_text("nmap ran, testing...", encoding="utf-8")
+    repo.create_run(run_id, doc, str(workdir))
+    repo.save_snapshot(run_id, "session", doc)
+    return repo.get_run(run_id)
+
+
+def _run_intervention(workdir: Path) -> dict:
+    return json.loads((workdir / "session.json").read_text(encoding="utf-8")).get("intervention") or {}
+
+
+def test_stalled_run_raises_operator_hir(repo, monkeypatch, tmp_path):
+    # Mirrors the live 27B stall: alive + churning, but findings/coverage frozen for
+    # hours while it loops on duplicate chains. An operator-attended run is now PAUSED on
+    # a GO-DEEPER/SKIP/COMPLETE/ABORT prompt (not a silent hard stop) — the operator decides.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-stall")
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=15, cells=161)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        assert supervisor.supervise_run(repo, repo.get_run("run-stall"), t0) is None          # arm
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)   # still churning, output frozen
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-stall"), t0 + supervisor._STALL_SECONDS + 1)              # frozen too long
+    assert action["state"] == supervisor.STALLED and action["action"] == "hir_raised"
+    assert stop.called and not rr.called and not end.called      # paused on the HIR, not hard-stopped
+    iv = _run_intervention(wd)
+    assert iv.get("code") == supervisor.HIR_STALLED_DEPTH
+    assert any(o.startswith("GO_DEEPER") for o in iv.get("options", []))
+    assert supervisor._load_state(repo, "run-stall").get("stall_hir_ts")
+
+
+def test_running_half_state_with_unresolved_prompt_is_not_recovered(repo, monkeypatch, tmp_path):
+    # The desync: the worker flipped status back to 'running' while an operator prompt is
+    # still UNRESOLVED and the worker died. Keyed only on status the supervisor would classify
+    # this DEAD and respawn it, re-igniting the self-resume fight that caused the split state.
+    # Keyed on intervention_pending it leaves the run paused for the operator — no resume_run.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-split", status="running")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text(encoding="utf-8"))
+    doc["intervention"] = {"code": supervisor.HIR_STALLED_DEPTH, "situation": "stuck",
+                           "options": ["GO_DEEPER — x", "ABORT — y"], "resolved_at": None}
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run") as rr, \
+         patch.object(orchestrator, "_end_run") as end:
+        action = supervisor.supervise_run(repo, repo.get_run("run-split"), time.time())
+    assert action is None and not rr.called and not end.called   # left paused, not respawned/stopped
+
+
+def test_resolved_run_with_stale_row_is_resumed(repo, monkeypatch, tmp_path):
+    # The live resume bug: the operator answered the HIR, session.json went to 'running' with
+    # the prompt cleared, but the runs-row stayed 'intervention_required' (the respond route
+    # didn't update it). The supervisor reads the run's OWN session.json for the paused
+    # decision, so it must see 'running' and RESUME the dead worker despite the stale row.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-resolved", status="intervention_required")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text(encoding="utf-8"))
+    doc["status"] = "running"
+    doc["intervention"] = None                                   # resolved in session.json only
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert repo.get_run("run-resolved")["status"] == "intervention_required"   # row still stale
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 123}) as rr:
+        action = supervisor.supervise_run(repo, repo.get_run("run-resolved"), time.time())
+    assert rr.called and action and action.get("action") == "resumed"
+
+
+def test_benchmark_stall_hard_stops(repo, monkeypatch, tmp_path):
+    # An autonomous (benchmark) run has no operator to answer an HIR — keep the hard stop.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-bench", scan_mode="benchmark")
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=15, cells=161)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, repo.get_run("run-bench"), t0)
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        action = supervisor.supervise_run(repo, repo.get_run("run-bench"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action["action"] == "paused" and stop.called and not rr.called
+    end.assert_called_once()
+    assert end.call_args.args[1:3] == ("stopped", "stalled_no_output")
+
+
+def test_stall_pause_clears_output_tracker_so_resume_rearms(repo, monkeypatch, tmp_path):
+    # After a pause, the output timer is cleared so an operator resume gets a fresh
+    # window instead of being re-paused instantly off the stale timestamp.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-stall-rearm")
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=3, cells=5)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}), \
+         patch.object(orchestrator, "resume_run"):
+        supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0)
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0 + supervisor._STALL_SECONDS + 1)
+    state = supervisor._load_state(repo, "run-stall-rearm")
+    assert "last_output_ts" not in state and "last_output_sig" not in state
+
+
+def test_unanswered_stall_hir_is_hardstopped_after_grace(repo, monkeypatch, tmp_path):
+    # Backstop: a stall HIR the operator never answers is hard-stopped once the grace passes,
+    # so an unattended run can't sit paused forever.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-unanswered",
+                              status="intervention_required")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text())
+    doc["intervention"] = {"code": supervisor.HIR_STALLED_DEPTH, "options": supervisor._STALL_HIR_OPTIONS}
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    now = time.time()
+    supervisor._save_state(repo, "run-unanswered", {"stall_hir_ts": now - supervisor._STALL_HIR_GRACE - 1})
+    with patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end:
+        action = supervisor.supervise_run(repo, repo.get_run("run-unanswered"), now)
+    assert action["action"] == "hardstopped_unanswered"
+    end.assert_called_once()
+    assert end.call_args.args[1:3] == ("stopped", "stalled_no_output_unanswered")
+
+
+def test_stall_hir_within_grace_is_left_paused(repo, monkeypatch, tmp_path):
+    # Before the grace elapses the backstop does nothing — the operator still gets to answer.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-waiting",
+                              status="intervention_required")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text())
+    doc["intervention"] = {"code": supervisor.HIR_STALLED_DEPTH}
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    now = time.time()
+    supervisor._save_state(repo, "run-waiting", {"stall_hir_ts": now - 60})
+    with patch.object(orchestrator, "_end_run") as end:
+        action = supervisor.supervise_run(repo, repo.get_run("run-waiting"), now)
+    assert action is None and not end.called
+
+
+def test_non_stall_intervention_is_left_alone(repo, monkeypatch, tmp_path):
+    # A DIFFERENT HIR (scope/stuck) is never hard-stopped by the stall backstop, even past grace.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-scope",
+                              status="intervention_required")
+    wd = Path(row["workdir"])
+    doc = json.loads((wd / "session.json").read_text())
+    doc["intervention"] = {"code": "HIR_SCOPE_ADDITION"}
+    (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
+    now = time.time()
+    supervisor._save_state(repo, "run-scope", {"stall_hir_ts": now - supervisor._STALL_HIR_GRACE - 1})
+    with patch.object(orchestrator, "_end_run") as end:
+        action = supervisor.supervise_run(repo, repo.get_run("run-scope"), now)
+    assert action is None and not end.called
+    assert "stall_hir_ts" not in supervisor._load_state(repo, "run-scope")   # stale flag cleared
+
+
+def test_stall_not_triggered_before_threshold(repo, tmp_path):
+    row = _make_run(repo, "run-stall-early", tmp_root=tmp_path)
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=5, cells=10)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, repo.get_run("run-stall-early"), t0)
+        _bump_heartbeat(wd, seq=50, ts=t0 + supervisor._STALL_SECONDS - 100)
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-stall-early"), t0 + supervisor._STALL_SECONDS - 100)
+    assert action is None and not end.called and not rr.called
+
+
+def test_new_output_resets_the_stall_timer(repo, tmp_path):
+    # A run that keeps producing — even slowly — is never paused, no matter the elapsed time.
+    row = _make_run(repo, "run-productive", tmp_root=tmp_path)
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=5, cells=10)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, repo.get_run("run-productive"), t0)
+        _seed_output(wd, findings=6, cells=12)                 # new finding + cells since last tick
+        _bump_heartbeat(wd, seq=40, ts=t0 + supervisor._STALL_SECONDS + 5000)   # still churning, but producing
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-productive"), t0 + supervisor._STALL_SECONDS + 5000)
+    assert action is None and not end.called and not rr.called
+
+
+def test_stall_ignored_while_a_tool_is_in_flight(repo, tmp_path):
+    # A single long-running tool (in-flight heartbeat) is not a stall even if output
+    # has been flat — it's doing legitimate work.
+    row = _make_run(repo, "run-stall-busy", tmp_root=tmp_path)
+    wd = Path(row["workdir"])
+    _seed_output(wd, findings=8, cells=20)
+    t0 = time.time()
+    (wd / "heartbeat.json").write_text(
+        json.dumps({"seq": 9, "ts": t0, "in_flight": True}), encoding="utf-8")
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0)
+        # in_flight_age kept under the WEDGE/MAX_TOOL ceiling so it classifies WORKING
+        action = supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action is None and not end.called and not rr.called
+
+
+def test_stall_not_triggered_when_no_output_yet(repo, tmp_path):
+    # A run still at (0,0) is a recon/zero-endpoint problem other checks own — not an
+    # output stall. Never paused on the (0,0) signal.
+    row = _make_run(repo, "run-recon", tmp_root=tmp_path)   # no findings/coverage written
+    t0 = time.time()
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, repo.get_run("run-recon"), t0)
+        action = supervisor.supervise_run(repo, repo.get_run("run-recon"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action is None and not end.called and not rr.called

@@ -45,6 +45,15 @@ from core.qa_agent import (
 from core.quick_log import QuickLog
 
 
+@pytest.fixture(autouse=True)
+def _hir_supervised_by_default(monkeypatch):
+    """Autonomous (nudge-not-pause) is the production HIR default. Most tests in this module
+    predate it and assert the BLOCKING path (trigger_intervention called). Default them to
+    supervised so they exercise that path; the autonomy-posture tests clear SMITH_HIR_MODE
+    (and patch core.session.get) to get the autonomous behaviour explicitly."""
+    monkeypatch.setenv("SMITH_HIR_MODE", "supervised")
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -1456,14 +1465,17 @@ def test_core_skill_chain_all_skills_present():
 # ---------------------------------------------------------------------------
 
 def test_hir_calls_trigger_intervention_when_no_active():
-    with patch("core.session.get_intervention", return_value=None), \
+    # Supervised mode exercises the blocking path (autonomous is now the default).
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value=None), \
          patch("core.session.trigger_intervention") as mock_trigger:
         _hir("TEST_CODE", "situation", ["tried"], ["option1"])
         mock_trigger.assert_called_once_with("TEST_CODE", "situation", ["tried"], ["option1"])
 
 
 def test_hir_does_not_call_trigger_when_active():
-    with patch("core.session.get_intervention", return_value={"code": "existing"}), \
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value={"code": "existing"}), \
          patch("core.session.trigger_intervention") as mock_trigger:
         _hir("TEST_CODE", "situation", ["tried"], ["option1"])
         mock_trigger.assert_not_called()
@@ -1489,7 +1501,8 @@ def test_hir_min_gap_blocks_second_trigger_within_window(monkeypatch):
     import core.qa_agent as qa_mod
     # Force a clean ledger so prior tests don't poison this one
     monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
-    with patch("core.session.get_intervention", return_value=None), \
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value=None), \
          patch("core.session.trigger_intervention") as mock_trigger:
         qa_mod._hir("BURST_CODE", "s", [], [])
         qa_mod._hir("BURST_CODE", "s", [], [])  # within gap — must be blocked
@@ -1502,7 +1515,8 @@ def test_hir_min_gap_allows_different_codes(monkeypatch):
     one burst-blocked code would suppress all other QA checks for 60s."""
     import core.qa_agent as qa_mod
     monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
-    with patch("core.session.get_intervention", return_value=None), \
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value=None), \
          patch("core.session.trigger_intervention") as mock_trigger:
         qa_mod._hir("CODE_A", "s", [], [])
         qa_mod._hir("CODE_B", "s", [], [])  # different code, allowed
@@ -1516,7 +1530,8 @@ def test_hir_min_gap_allows_retrigger_after_window(monkeypatch):
     import core.qa_agent as qa_mod
     monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts",
                         {"OLD_CODE": 0.0})  # epoch-1970 → way past the gap
-    with patch("core.session.get_intervention", return_value=None), \
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value=None), \
          patch("core.session.trigger_intervention") as mock_trigger:
         qa_mod._hir("OLD_CODE", "s", [], [])
         assert mock_trigger.call_count == 1
@@ -1941,3 +1956,154 @@ async def test_cycle_notify_exception_is_swallowed(tmp_path, monkeypatch):
         await daemon._cycle()  # must not raise
 
     assert qa_state.exists()  # cycle still wrote state despite notification failure
+
+
+# ---------------------------------------------------------------------------
+# Post-resolution cooldown (layer 3) — the fix for "HIRs keep coming back".
+# Once an operator resolves a code, it must not re-fire for
+# _HIR_RESOLVED_COOLDOWN_SECONDS even though the condition is still true.
+# ---------------------------------------------------------------------------
+
+def _iso_ago(seconds):
+    import datetime as dt
+    return (dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=seconds)).isoformat()
+
+
+def test_hir_cooldown_suppresses_recently_resolved_code(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    sess = {"hir_mode": "supervised",
+            "intervention_history": [{"code": "HIR_TOOL_FAILURE", "resolved_at": _iso_ago(120)}]}
+    with patch("core.session.get", return_value=sess), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_TOOL_FAILURE", "s", [], [])
+        mock_trigger.assert_not_called()  # within cooldown → suppressed
+
+
+def test_hir_cooldown_expires_allows_refire(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    sess = {"hir_mode": "supervised",
+            "intervention_history": [{"code": "HIR_TOOL_FAILURE",
+            "resolved_at": _iso_ago(qa_mod._HIR_RESOLVED_COOLDOWN_SECONDS + 60)}]}
+    with patch("core.session.get", return_value=sess), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_TOOL_FAILURE", "s", [], [])
+        mock_trigger.assert_called_once()  # cooldown elapsed → re-fires once
+
+
+def test_hir_cooldown_exempts_stuck_on_target(monkeypatch):
+    # STUCK has its own finer per-target cooldown; the code-only cooldown must not apply.
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    sess = {"hir_mode": "supervised",
+            "intervention_history": [{"code": "HIR_STUCK_ON_TARGET", "resolved_at": _iso_ago(120)}]}
+    with patch("core.session.get", return_value=sess), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_STUCK_ON_TARGET", "s", [], [])
+        mock_trigger.assert_called_once()  # exempt → still fires
+
+
+def test_hir_cooldown_is_per_code(monkeypatch):
+    # A resolved HIR_TOOL_FAILURE must not suppress a DIFFERENT code.
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    sess = {"hir_mode": "supervised",
+            "intervention_history": [{"code": "HIR_TOOL_FAILURE", "resolved_at": _iso_ago(120)}]}
+    with patch("core.session.get", return_value=sess), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_AUTH_FAILURE", "s", [], [])
+        mock_trigger.assert_called_once()  # different code → not suppressed
+
+
+# ---------------------------------------------------------------------------
+# Scope-aware repeated-tool-failure — off-scope SSRF/pivot probe failures must
+# not trip HIR_TOOL_FAILURE (the false "target reachability" HIR).
+# ---------------------------------------------------------------------------
+
+def _fail_entry(target):
+    import datetime as dt
+    return {"type": "TOOL", "name": "http_request", "error": True,
+            "target": target, "ts": dt.datetime.now(dt.timezone.utc).isoformat()}
+
+
+def test_tool_failure_offscope_ssrf_does_not_fire_hir():
+    sess = {"target": "http://t.example:30081", "scope": ["http://t.example:30081"], "out_of_scope": []}
+    r = _check_repeated_tool_failure(
+        [_fail_entry("https://kubernetes.default.svc/api/v1/secrets")] * 3, sess)
+    assert (r or {}).get("code") == "TOOL_OFFSCOPE_PROBES"  # advisory, not an HIR
+    assert (r or {}).get("blocking") is False
+
+
+def test_tool_failure_inscope_still_fires_hir(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    sess = {"target": "http://t.example:30081", "scope": ["http://t.example:30081"], "out_of_scope": []}
+    with patch("core.session.get", return_value={}), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention"):
+        r = _check_repeated_tool_failure([_fail_entry("http://t.example:30081/login")] * 3, sess)
+    assert (r or {}).get("code") == "HIR_TOOL_FAILURE"
+
+
+def test_tool_failure_no_scope_preserves_legacy(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    with patch("core.session.get", return_value={}), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention"):
+        r = _check_repeated_tool_failure([_fail_entry("https://kubernetes.default.svc/x")] * 3, None)
+    assert (r or {}).get("code") == "HIR_TOOL_FAILURE"  # undefined scope → counts (legacy)
+
+
+# ---------------------------------------------------------------------------
+# Autonomy posture — self-resolvable HIRs are non-blocking nudges by DEFAULT;
+# supervised mode (operator opt-in) restores the blocking pause.
+# ---------------------------------------------------------------------------
+
+def test_hir_autonomous_default_downgrades_to_nudge(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    monkeypatch.delenv("SMITH_HIR_MODE", raising=False)
+    # Empty session → no hir_mode → autonomous by default → nudge, not pause.
+    with patch("core.session.get", return_value={}), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger, \
+         patch("core.qa_agent.hir._autoresolve_nudge") as mock_nudge:
+        qa_mod._hir("HIR_STUCK_ON_TARGET", "stuck on /graphql", [], [])
+        mock_trigger.assert_not_called()      # did NOT pause
+        mock_nudge.assert_called_once()        # steered instead
+
+
+def test_hir_supervised_mode_pauses(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    with patch("core.session.get", return_value={"hir_mode": "supervised"}), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_STUCK_ON_TARGET", "s", [], [])
+        mock_trigger.assert_called_once()      # supervised → blocking pause
+
+
+def test_hir_supervised_env_override_pauses(monkeypatch):
+    import core.qa_agent as qa_mod
+    monkeypatch.setattr(qa_mod, "_last_hir_trigger_ts", {})
+    monkeypatch.setenv("SMITH_HIR_MODE", "supervised")
+    with patch("core.session.get", return_value={}), \
+         patch("core.session.get_intervention", return_value=None), \
+         patch("core.session.trigger_intervention") as mock_trigger:
+        qa_mod._hir("HIR_AUTH_FAILURE", "s", [], [])
+        mock_trigger.assert_called_once()      # env forces supervised globally
+
+
+def test_hir_autonomous_helper(monkeypatch):
+    monkeypatch.delenv("SMITH_HIR_MODE", raising=False)
+    from core.qa_agent.hir import _hir_autonomous
+    assert _hir_autonomous({}) is True                               # default autonomous
+    assert _hir_autonomous({"scan_mode": "benchmark"}) is True        # benchmark autonomous
+    assert _hir_autonomous({"hir_mode": "autonomous"}) is True
+    assert _hir_autonomous({"hir_mode": "supervised"}) is False       # operator opt-in to pauses
