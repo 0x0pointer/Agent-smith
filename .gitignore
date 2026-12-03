@@ -65,6 +65,8 @@ SECURITY-REVIEW.md
 analysis/
 run_2/
 runs/
+# Reference/baseline pentest run artifacts (not source; can be 100s of MB)
+data/
 
 # legacy local knowledge-base data from older installs; ignored if present, but
 # runtime no longer depends on it.
