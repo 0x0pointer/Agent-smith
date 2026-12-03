@@ -8,6 +8,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from control_plane import orchestrator
+from core import run_context as _run_context
 
 from ._common import router
 
@@ -193,6 +194,11 @@ def _write_run_session(run_id: str, doc: dict, path) -> None:
     keeps the row in lockstep with the doc so the supervisor sees the resume."""
     from core import db as _db
 
+    # CWE-117 / Sonar S5145: run_id originates from a URL path param. Sanitize it to
+    # the run-id charset ([a-z0-9-]) before it reaches any log line or the run store,
+    # so a crafted value (encoded CR/LF, path chars) can't forge log entries. A real
+    # run-<hex> id is unchanged.
+    run_id = _run_context.sanitize_run_id(run_id)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(doc, fh)
@@ -242,6 +248,8 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
     (ABORT/ACCEPT_PARTIAL/FORCE_COMPLETE) end the run."""
     if not _may_access_run(request, run_id):
         return JSONResponse({"error": "forbidden"}, status_code=403)
+    # CWE-117 / Sonar S5145: neutralize the path param before it feeds logs / the run store.
+    run_id = _run_context.sanitize_run_id(run_id)
     from datetime import datetime, timezone
 
     from core.steering import RESUME_REQUIRED, steering_queue
