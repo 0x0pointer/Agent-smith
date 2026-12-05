@@ -518,7 +518,7 @@
     "kind": "running"
   },
   "status_updated_at": "2026-12-05T01:28:06.357892955Z",
-  "last_event_at": "2026-12-05T01:28:08.655124264Z",
+  "last_event_at": "2026-12-05T01:28:14.471657606Z",
   "pending_control": null,
   "checkpoints": [
     {
@@ -560,9 +560,9 @@
       "diff": {}
     },
     {
-      "seq": 0,
+      "seq": 29,
       "checkpoint": {
-        "timestamp": "2026-12-05T01:28:09.997633572Z",
+        "timestamp": "2026-12-05T01:28:14.471526585Z",
         "current_node": "pick_pr",
         "completed_nodes": [
           "start",
@@ -570,29 +570,25 @@
         ],
         "node_retries": {},
         "context_values": {
-          "internal.run_id": "01M91X1CCVXKJP81N3NP0VWH5J",
-          "failure_signature": "pick_pr|deterministic|script failed with exit code: <n> ## output skipped pull request <n> - its branch dependabot/pip/pip-<hex> is not a fabro run branch skipped pull request <n> - its branch fabro-no-meta-branch is not a fabro run branch nothing to fix: no pul",
-          "outcome": "failed",
-          "graph.rankdir": "LR",
-          "thread.start.current_node": "pick_pr",
-          "command.output": "blob://sha256/e90baa86ab9b9f94a17fabff039ccbc7a2ebe35046e75129d2c248a80353891c",
-          "graph.goal": "Fix the failed CI checks on a Fabro pull request of 0x0pointer/agent-smith and push the fix to the same branch",
-          "current_node": "pick_pr",
           "internal.work_dir": "/workspace/agent-smith",
-          "internal.fidelity": "compact",
-          "internal.retry_count.pick_pr": 0,
-          "internal.thread_id": "start",
-          "failure_class": "deterministic",
+          "thread.start.current_node": "pick_pr",
           "graph.max_node_visits": "12",
           "internal.retry_count.start": 0,
+          "graph.rankdir": "LR",
           "graph.model_stylesheet": "\n            *       { model: gpt-5.4; reasoning_effort: medium; }\n            .strong { model: gpt-5.5; reasoning_effort: high; }\n        ",
-          "internal.node_visit_count": 1
+          "internal.fidelity": "compact",
+          "internal.node_visit_count": 1,
+          "command.output": "blob://sha256/e90baa86ab9b9f94a17fabff039ccbc7a2ebe35046e75129d2c248a80353891c",
+          "current_node": "pick_pr",
+          "graph.goal": "Fix the failed CI checks on a Fabro pull request of 0x0pointer/agent-smith and push the fix to the same branch",
+          "internal.run_id": "01M91X1CCVXKJP81N3NP0VWH5J",
+          "internal.retry_count.pick_pr": 0,
+          "failure_signature": "pick_pr|deterministic|script failed with exit code: <n> ## output skipped pull request <n> - its branch dependabot/pip/pip-<hex> is not a fabro run branch skipped pull request <n> - its branch fabro-no-meta-branch is not a fabro run branch nothing to fix: no pul",
+          "outcome": "failed",
+          "failure_class": "deterministic",
+          "internal.thread_id": "start"
         },
         "node_outcomes": {
-          "start": {
-            "status": "succeeded",
-            "usage": null
-          },
           "pick_pr": {
             "status": "failed",
             "context_updates": {
@@ -609,18 +605,68 @@
               "tool_time_ms": 1316,
               "active_time_ms": 1316
             }
+          },
+          "start": {
+            "status": "succeeded",
+            "usage": null
           }
         },
         "next_node_id": "exit",
+        "git_commit_sha": "acaea8f81f31003f3069a76b376359d3933c898c",
+        "loop_failure_signatures": {
+          "pick_pr|deterministic|script failed with exit code: <n> ## output skipped pull request <n> - its branch dependabot/pip/pip-<hex> is not a fabro run branch skipped pull request <n> - its branch fabro-no-meta-branch is not a fabro run branch nothing to fix: no pul": 1
+        },
         "node_visits": {
           "start": 1,
           "pick_pr": 1
         }
       },
-      "diff": {}
+      "diff": {
+        "summary": {
+          "files_changed": 0,
+          "additions": 0,
+          "deletions": 0
+        }
+      }
     }
   ],
-  "conclusion": null,
+  "conclusion": {
+    "timestamp": "2026-12-05T01:28:14.563042575Z",
+    "status": "succeeded",
+    "timing": {
+      "wall_time_ms": 8119,
+      "inference_time_ms": 0,
+      "tool_time_ms": 1316,
+      "active_time_ms": 1316
+    },
+    "final_git_commit_sha": "acaea8f81f31003f3069a76b376359d3933c898c",
+    "stages": [
+      {
+        "stage_id": "start",
+        "stage_label": "start",
+        "timing": {
+          "wall_time_ms": 0,
+          "inference_time_ms": 0,
+          "tool_time_ms": 0,
+          "active_time_ms": 0
+        },
+        "retries": 0
+      },
+      {
+        "stage_id": "pick_pr",
+        "stage_label": "pick_pr",
+        "timing": {
+          "wall_time_ms": 1338,
+          "inference_time_ms": 0,
+          "tool_time_ms": 1316,
+          "active_time_ms": 1316
+        },
+        "retries": 0
+      }
+    ],
+    "total_retries": 0,
+    "diff": {}
+  },
   "sandbox": {
     "kind": "ready",
     "plan": {
@@ -651,7 +697,12 @@
       "first_event_seq": 21,
       "prompt": null,
       "response": null,
-      "completion": null,
+      "completion": {
+        "outcome": "failed",
+        "notes": null,
+        "failure_reason": "Script failed with exit code: 1\n\n## output\nskipped pull request 287 - its branch dependabot/pip/pip-89390a9de7 is not a fabro run branch\nskipped pull request 317 - its branch fabro-no-meta-branch is not a fabro run branch\nNOTHING TO FIX: no pull request with failed checks is waiting (2 looked at).\n",
+        "timestamp": "2026-12-05T01:28:09.995464724Z"
+      },
       "provider_used": null,
       "diff": null,
       "script_invocation": {
@@ -660,11 +711,27 @@
         "language": "python",
         "timeout_ms": 300000
       },
-      "script_timing": null,
+      "script_timing": {
+        "output": "blob://sha256/e90baa86ab9b9f94a17fabff039ccbc7a2ebe35046e75129d2c248a80353891c",
+        "exit_code": 1,
+        "duration_ms": 1316,
+        "termination": "exited",
+        "output_bytes": 256,
+        "live_streaming": true
+      },
       "parallel_results": null,
       "output": null,
+      "output_bytes": 256,
+      "live_streaming": true,
+      "termination": "exited",
       "started_at": "2026-12-05T01:28:08.654905620Z",
       "handler": "command",
+      "timing": {
+        "wall_time_ms": 1338,
+        "inference_time_ms": 0,
+        "tool_time_ms": 1316,
+        "active_time_ms": 1316
+      },
       "usage": {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -673,7 +740,7 @@
         "cache_read_tokens": 0,
         "cache_write_tokens": 0
       },
-      "state": "running"
+      "state": "failed"
     },
     "start@1": {
       "first_event_seq": 17,
@@ -693,6 +760,40 @@
       "output": null,
       "started_at": "2026-12-05T01:28:08.654372223Z",
       "handler": "start",
+      "timing": {
+        "wall_time_ms": 0,
+        "inference_time_ms": 0,
+        "tool_time_ms": 0,
+        "active_time_ms": 0
+      },
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0
+      },
+      "state": "succeeded"
+    },
+    "exit@1": {
+      "first_event_seq": 32,
+      "prompt": null,
+      "response": null,
+      "completion": {
+        "outcome": "succeeded",
+        "notes": null,
+        "failure_reason": null,
+        "timestamp": "2026-12-05T01:28:14.471657606Z"
+      },
+      "provider_used": null,
+      "diff": null,
+      "script_invocation": null,
+      "script_timing": null,
+      "parallel_results": null,
+      "output": null,
+      "started_at": "2026-12-05T01:28:14.471629071Z",
+      "handler": "exit",
       "timing": {
         "wall_time_ms": 0,
         "inference_time_ms": 0,
