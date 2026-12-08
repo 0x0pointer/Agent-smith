@@ -610,6 +610,63 @@ async def test_cycle_writes_qa_state_with_deterministic_alert(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_cycle_notification_tags_alert_with_run(tmp_path, monkeypatch):
+    """A high-urgency QA alert carries this run's target + run_id, so an operator
+    running several scans at once can tell whose alert a notification is."""
+    import core.steering as st_mod
+    import core.notifiers as _nfr
+    monkeypatch.setattr(st_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
+    _setup_cycle_files(tmp_path, monkeypatch, session_extra={
+        "target": "http://localhost:5000",
+        "run_id": "run-1f8f05f3",
+        "depth": "standard",
+    })
+    monkeypatch.setattr(core.quick_log, "quick_log",
+                        _mock_ql(entries=[_coverage_entry(na_untooled=15)]))
+
+    sent: list[dict] = []
+    monkeypatch.setattr(_nfr, "notify", lambda **kw: sent.append(kw))
+
+    alert = {"code": "DEPTH_AFTER_FINDING", "urgency": "high", "blocking": False,
+             "message": "Finding X (critical) logged 5min ago"}
+    with patch("core.qa_agent._deterministic_qa_checks", return_value=[alert]):
+        await QADaemon()._cycle()
+
+    assert len(sent) == 1
+    call = sent[0]
+    # Compact target on the glanceable first line; code preserved for dedup.
+    assert call["title"] == "[QA] DEPTH_AFTER_FINDING · localhost:5000"
+    assert call["code"] == "DEPTH_AFTER_FINDING"
+    # Full structured header + the original message in the body.
+    assert "🔎 http://localhost:5000 · run-1f8f05f3 · standard" in call["body"]
+    assert "Finding X (critical) logged 5min ago" in call["body"]
+
+
+@pytest.mark.asyncio
+async def test_cycle_notification_untagged_when_session_fields_absent(tmp_path, monkeypatch):
+    """With no target/run_id in session.json the alert is sent unchanged — the tag
+    is additive and never corrupts the message."""
+    import core.steering as st_mod
+    import core.notifiers as _nfr
+    monkeypatch.setattr(st_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
+    _setup_cycle_files(tmp_path, monkeypatch)  # session.json has only {"status": "running"}
+    monkeypatch.setattr(core.quick_log, "quick_log",
+                        _mock_ql(entries=[_coverage_entry(na_untooled=15)]))
+
+    sent: list[dict] = []
+    monkeypatch.setattr(_nfr, "notify", lambda **kw: sent.append(kw))
+
+    alert = {"code": "TOOL_INACTIVITY", "urgency": "high", "blocking": False,
+             "message": "No tool activity for 15min"}
+    with patch("core.qa_agent._deterministic_qa_checks", return_value=[alert]):
+        await QADaemon()._cycle()
+
+    assert len(sent) == 1
+    assert sent[0]["title"] == "[QA] TOOL_INACTIVITY"
+    assert sent[0]["body"] == "No tool activity for 15min"
+
+
+@pytest.mark.asyncio
 async def test_cycle_caps_alerts_at_four(tmp_path, monkeypatch):
     import core.steering as st_mod
     monkeypatch.setattr(st_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")

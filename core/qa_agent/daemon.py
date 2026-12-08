@@ -202,6 +202,45 @@ def _sanitize_history(raw: list) -> list[dict]:
     return result
 
 
+def _compact_target(target: str) -> str:
+    """A short, glanceable form of the target for the alert's first line:
+    scheme and trailing slash stripped, truncated so the title stays readable."""
+    compact = target
+    for pre in ("https://", "http://"):
+        if compact.startswith(pre):
+            compact = compact[len(pre):]
+            break
+    compact = compact.rstrip("/")
+    return (compact[:47] + "…") if len(compact) > 48 else compact
+
+
+def _scan_descriptor(session_data: dict) -> tuple[str, str]:
+    """Identify THIS run so an operator watching several concurrent scans can
+    tell whose alert a notification is.
+
+    Each scan runs its own per-run QA companion process (``SMITH_WORKDIR`` set),
+    so ``session_data`` here is exactly this run's session.json. Returns:
+      • title_suffix — a compact ``· <target>`` appended to the alert's first
+        line (what a phone notification preview shows). Empty when no target.
+      • body_header  — a structured ``🔎 <target> · <run_id> · <depth>`` line
+        prepended to the message body. Empty when nothing is known.
+    Target distinguishes two scans on different hosts; run_id distinguishes two
+    runs against the same target.
+    """
+    if not isinstance(session_data, dict):
+        return "", ""
+    target = str(session_data.get("target") or "").strip()
+    run_id = str(session_data.get("run_id") or "").strip()
+    depth = str(session_data.get("depth") or "").strip()
+
+    compact = _compact_target(target)
+    title_suffix = f" · {compact}" if compact else ""
+
+    bits = [b for b in (target, run_id, depth) if b]
+    body_header = ("🔎 " + " · ".join(bits)) if bits else ""
+    return title_suffix, body_header
+
+
 # ── Daemon ────────────────────────────────────────────────────────────────────
 
 class QADaemon:
@@ -273,15 +312,21 @@ class QADaemon:
 
         _log.info("QA Daemon: %d alert(s) written", len(final_alerts))
 
-        # Out-of-band notification for new high-urgency alerts.
+        # Out-of-band notification for new high-urgency alerts. Each alert is
+        # tagged with THIS run's target + run_id so an operator running several
+        # scans at once can tell the sources apart (see _scan_descriptor).
         # Notifier dedup (30 min window) prevents repeat spam on every cycle.
         try:
             from core.notifiers import notify as _notify
+            title_suffix, body_header = _scan_descriptor(session_data)
             for alert in unique_alerts:
                 if alert.get("urgency") == "high":
+                    message = alert.get("message", "")
+                    if body_header:
+                        message = f"{body_header}\n{message}" if message else body_header
                     _notify(
-                        title=f"[QA] {alert['code']}",
-                        body=alert.get("message", ""),
+                        title=f"[QA] {alert['code']}{title_suffix}",
+                        body=message,
                         urgency="high",
                         code=alert["code"],
                     )
