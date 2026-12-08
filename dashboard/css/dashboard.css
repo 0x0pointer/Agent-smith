@@ -3924,6 +3924,7 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     .sch-form { display:grid; grid-template-columns:1fr 1fr; gap:0.75rem 1rem; max-width:760px; }
     .sch-form .full { grid-column:1 / -1; }
     .sch-field { display:flex; flex-direction:column; gap:0.25rem; min-width:0; }
+    .sch-field[hidden] { display:none !important; }   /* an explicit display beats the `hidden` attr */
     .sch-field label { font-family:var(--font-mono); font-size:var(--fs-2xs); letter-spacing:0.04em; text-transform:uppercase; color:var(--text-dim); }
     .sch-field input, .sch-field select { font-family:var(--font-mono); font-size:var(--fs-sm); color:var(--text); background:var(--bg-deep); border:1px solid var(--border-subtle); border-radius:var(--r-sm); padding:0.45rem 0.55rem; width:100%; }
     .sch-field input:focus, .sch-field select:focus { outline:none; border-color:var(--purple); }
