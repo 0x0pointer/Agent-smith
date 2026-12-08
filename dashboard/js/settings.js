@@ -2,8 +2,11 @@
 // Operator config written to .env: alert channels (Telegram/Slack/Discord) +
 // status pings, the out-of-band callback backend, the Garak AI-scoring provider
 // keys, and how the Smith agent bills its model calls. Reads/writes /api/settings;
-// test sends hit /api/settings/notifications/test. The global fetch wrapper
-// (shared.js) attaches the operator bearer token.
+// test sends hit /api/settings/notifications/test. These endpoints are
+// operator-only, so every call sends the OPERATOR token explicitly (via
+// _opHeaders) — the shared.js wrapper would otherwise attach the page's ambient
+// token, which is a run-scoped token whenever a scan is open, and the server
+// rejects that with 403.
 //
 // Secrets are never returned in full: the GET view gives a `set` flag + a masked
 // preview, shown as the input placeholder. A blank secret on save keeps the
@@ -28,6 +31,21 @@
 
   function $(id) { return document.getElementById(id); }
   function _val(id) { var e = $(id); return e ? (e.value || '').trim() : ''; }
+
+  // Settings is an operator capability. When a scan is open the page's ambient
+  // token (smith_dash_token) is that run's run-scoped token, which the
+  // operator-only /api/settings endpoints reject (403). Send the OPERATOR token
+  // explicitly — same pattern as the other operator actions (e.g. removeRun) —
+  // and it overrides the ambient token the shared.js wrapper would attach, since
+  // the wrapper only sets Authorization when the request doesn't already carry it.
+  function _opHeaders(extra) {
+    var h = Object.assign({}, extra || {});
+    try {
+      var t = (typeof _operatorToken === 'function') ? _operatorToken() : '';
+      if (t) h['Authorization'] = 'Bearer ' + t;
+    } catch (e) { /* fall back to the wrapper's ambient token */ }
+    return h;
+  }
 
   function _saveStatus(msg, kind) {
     var el = $('set-save-status');
@@ -107,7 +125,7 @@
   function loadSettings() {
     _saveStatus('Loading…', '');
     _clearFieldErrors();
-    fetch('/api/settings?_=' + Date.now())
+    fetch('/api/settings?_=' + Date.now(), { headers: _opHeaders() })
       .then(function (r) {
         if (r.status === 403) { _saveStatus('Operator access required to view settings.', 'err'); return null; }
         if (!r.ok) { _saveStatus('Could not load settings.', 'err'); return null; }
@@ -185,7 +203,7 @@
     _saveStatus('Saving…', '');
     fetch('/api/settings', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _opHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(settingsCollect())
     })
       .then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); })
@@ -213,7 +231,7 @@
     if (el) { el.textContent = 'Sending…'; el.className = 'settings-test-result'; }
     fetch('/api/settings/notifications/test', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: _opHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ channel: channel })
     })
       .then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); })
