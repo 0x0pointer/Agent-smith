@@ -167,9 +167,9 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
     primary = index[index.index('id="rail-items-primary"'):index.index('</nav>')]
 
     # Pages about all scans come first...
-    assert [t for t in ("home", "sessions", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
-        ["home", "sessions", "all-findings", "apps", "knowledge"]
-    assert platform.count('class="tab-btn') == 5
+    assert [t for t in ("home", "sessions", "scheduler", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
+        ["home", "sessions", "scheduler", "all-findings", "apps", "knowledge"]
+    assert platform.count('class="tab-btn') == 6
     # ...then ALL the open scan's pages, flat.
     assert [t for t in ("findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log")
             if f'id="tab-btn-{t}"' in primary] == \
