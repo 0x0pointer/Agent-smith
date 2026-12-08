@@ -3841,6 +3841,12 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     @media (max-width:1100px){ .theme-toggle-btn { font-size:0; gap:0; padding:0.45rem 0; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
     @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
 
+/* ── Settings: footer nav button (operator only) ────────────────────────────── */
+/* Lives in .rail-footer next to Theme; shown only to the operator, like the
+   platform rail. Inherits the .theme-toggle-btn look. */
+.rail-settings-btn { display: none; }
+body.cp-operator .rail-settings-btn { display: inline-flex; }
+
 /* ── Settings tab (operator: alert channels + status pings) ─────────────────── */
 .settings-wrap { display: grid; gap: var(--sp-5); max-width: 720px; }
 .settings-card {

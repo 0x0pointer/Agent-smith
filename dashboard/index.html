@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=81">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=82">
 </head>
 <body>
 <div class="app-shell">
@@ -49,7 +49,6 @@
         <button class="tab-btn" id="tab-btn-all-findings" onclick="switchTab('all-findings')">All findings</button>
         <button class="tab-btn" id="tab-btn-apps" onclick="switchTab('apps')">Apps</button>
         <button class="tab-btn" id="tab-btn-knowledge" onclick="switchTab('knowledge')">Knowledge</button>
-        <button class="tab-btn" id="tab-btn-settings" onclick="switchTab('settings')">Settings</button>
       </div>
     </div>
     <!-- The open scan: its name, and below it the pages scoped to it. With no
@@ -81,6 +80,10 @@
   </nav>
 
   <div class="rail-footer">
+    <!-- Operator settings (alert channels, status pings) — a footer action, shown
+         only to the operator (body.cp-operator). Keeps id tab-btn-settings so
+         switchTab()'s active-state toggle still finds it. -->
+    <button type="button" class="theme-toggle-btn rail-settings-btn" id="tab-btn-settings" onclick="switchTab('settings')" aria-label="Open settings" title="Settings"><span class="tt-ico" aria-hidden="true">⚙</span> Settings</button>
     <button type="button" class="theme-toggle-btn" id="theme-toggle" onclick="toggleTheme()" aria-label="Toggle light or dark theme" title="Toggle light / dark theme"><span class="tt-ico" aria-hidden="true">◑</span> Theme</button>
     <p class="ai-disclaimer">⚠ AI-generated content may be incorrect. It should always be validated by a person.</p>
   </div>
@@ -293,7 +296,7 @@
 </div>
 
 <script src="/static/js/shared.js"></script>
-<script src="/static/js/common.js?v=14"></script>
+<script src="/static/js/common.js?v=15"></script>
 <script src="/static/js/overview.js"></script>
 <script src="/static/js/findings.js?v=11"></script>
 <script src="/static/js/coverage.js?v=3"></script>
@@ -304,7 +307,7 @@
 <script src="/static/js/sessions.js?v=10"></script>
 <script src="/static/js/platform.js?v=6"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
-<script src="/static/js/settings.js?v=1"></script>
+<script src="/static/js/settings.js?v=2"></script>
 <script src="/static/js/skills.js?v=2"></script>
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/setup-gates.js?v=6"></script>
