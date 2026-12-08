@@ -59,6 +59,21 @@ class _FieldError(ValueError):
         self.field = field
 
 
+def _block(value: object, name: str) -> dict:
+    """A settings group must be a JSON object; reject anything else cleanly
+    (a non-dict would otherwise crash dict(...) with an unhandled 500)."""
+    if not isinstance(value, dict):
+        raise _FieldError(name, f"'{name}' must be an object.")
+    return value
+
+
+def _reject_newlines(set_map: dict) -> None:
+    """No value may carry a line break — it would inject extra .env lines."""
+    for v in set_map.values():
+        if "\n" in str(v) or "\r" in str(v):
+            raise _FieldError("", "A value can’t contain line breaks.")
+
+
 def _mask(value: str) -> str:
     """A non-reversible preview of a secret: the last 4 chars only."""
     v = str(value or "")
@@ -159,12 +174,13 @@ def _resolve_webhook(
     # else: blank but already stored — keep the existing URL.
 
 
-def _resolve_interval(body: dict, set_map: dict) -> None:
+def _resolve_interval(body: dict, set_map: dict, clear: list) -> None:
     if "status_update_interval_minutes" not in body:
         return
     raw = str(body.get("status_update_interval_minutes", "") or "").strip()
     if raw == "":
-        raw = str(_STATUS_DEFAULT_MINUTES)
+        clear.append(_K_INTERVAL)  # unset → inherit the default, don't materialize 30
+        return
     try:
         minutes = int(raw)
     except ValueError:
@@ -185,21 +201,21 @@ def _resolve_changes(body: dict, env: dict) -> tuple[dict, list]:
     set_map: dict[str, str] = {}
     clear: list[str] = []
     if "telegram" in body:
-        _resolve_telegram(dict(body.get("telegram") or {}), env, set_map, clear)
+        _resolve_telegram(_block(body["telegram"], "telegram"), env, set_map, clear)
     if "slack" in body:
         _resolve_webhook(
-            dict(body.get("slack") or {}), env, set_map, clear,
+            _block(body["slack"], "slack"), env, set_map, clear,
             key=_K_SLACK, field="slack.webhook_url",
             prefixes=("https://hooks.slack.com/",), label="Slack",
         )
     if "discord" in body:
         _resolve_webhook(
-            dict(body.get("discord") or {}), env, set_map, clear,
+            _block(body["discord"], "discord"), env, set_map, clear,
             key=_K_DISCORD, field="discord.webhook_url",
             prefixes=("https://discord.com/api/webhooks/", "https://discordapp.com/api/webhooks/"),
             label="Discord",
         )
-    _resolve_interval(body, set_map)
+    _resolve_interval(body, set_map, clear)
     return set_map, clear
 
 
@@ -218,6 +234,7 @@ async def api_save_notification_settings(request: Request) -> JSONResponse:
     try:
         env = env_file.read_env()
         set_map, clear = _resolve_changes(body, env)
+        _reject_newlines(set_map)
     except _FieldError as exc:
         return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
 
@@ -266,7 +283,9 @@ async def api_test_notification(request: Request) -> JSONResponse:
         body = await request.json()
     except json.JSONDecodeError:
         body = {}
-    channel = str((body or {}).get("channel", "all") or "all").strip().lower()
+    if not isinstance(body, dict):
+        body = {}
+    channel = str(body.get("channel", "all") or "all").strip().lower()
 
     from core import notifiers
     notifiers.reset_notifiers()  # honour any just-saved change
@@ -315,7 +334,7 @@ def _apply_secret(block: dict, field: str, env_key: str, set_map: dict, clear: l
         set_map[env_key] = val
 
 
-def _require_url_or_blank(block: dict, field_name: str, value: str) -> None:
+def _require_url_or_blank(field_name: str, value: str) -> None:
     if value and not value.startswith(("http://", "https://")):
         raise _FieldError(field_name, "Must start with http:// or https:// (or be left blank).")
 
@@ -349,16 +368,25 @@ def _resolve_oob(block: dict, env: dict, set_map: dict, clear: list) -> None:
         mode = str(block.get("mode") or "").strip().lower()
         if mode and mode not in ("interactsh", "http"):
             raise _FieldError("oob.mode", "OOB mode must be 'interactsh' or 'http'.")
-        (set_map.__setitem__("OOB_MODE", mode) if mode else clear.append("OOB_MODE"))
+        if mode == "http":
+            set_map["OOB_MODE"] = "http"
+        else:
+            clear.append("OOB_MODE")  # interactsh is the blank default — don't materialize it
     if "server_url" in block:
         url = str(block.get("server_url") or "").strip()
-        _require_url_or_blank(block, "oob.server_url", url)
-        (set_map.__setitem__("OOB_SERVER_URL", url) if url else clear.append("OOB_SERVER_URL"))
+        _require_url_or_blank("oob.server_url", url)
+        if url:
+            set_map["OOB_SERVER_URL"] = url
+        else:
+            clear.append("OOB_SERVER_URL")
     _apply_secret(block, "server_token", "OOB_SERVER_TOKEN", set_map, clear)
     if "poll_url" in block:
         poll = str(block.get("poll_url") or "").strip()
-        _require_url_or_blank(block, "oob.poll_url", poll)
-        (set_map.__setitem__("OOB_POLL_URL", poll) if poll else clear.append("OOB_POLL_URL"))
+        _require_url_or_blank("oob.poll_url", poll)
+        if poll:
+            set_map["OOB_POLL_URL"] = poll
+        else:
+            clear.append("OOB_POLL_URL")
     # http mode is useless without a logger URL (mirrors oob_actions.py).
     final_mode = "" if "OOB_MODE" in clear else set_map.get("OOB_MODE", env.get("OOB_MODE", "")).strip().lower()
     final_url = "" if "OOB_SERVER_URL" in clear else set_map.get("OOB_SERVER_URL", env.get("OOB_SERVER_URL", ""))
@@ -373,6 +401,7 @@ def _resolve_scoring(block: dict, env: dict, set_map: dict, clear: list) -> None
 
 
 def _resolve_agent(block: dict, env: dict, set_map: dict, clear: list) -> None:
+    was_api = str(env.get("SMITH_USE_API_KEY", "")).strip().lower() == "yes"
     if bool(block.get("use_api_key")):
         set_map["SMITH_USE_API_KEY"] = "yes"
         set_map["SMITH_SPAWN_USE_API_KEY"] = "1"
@@ -387,9 +416,13 @@ def _resolve_agent(block: dict, env: dict, set_map: dict, clear: list) -> None:
         elif not env.get("ANTHROPIC_API_KEY"):
             raise _FieldError("agent.anthropic_api_key", "An API key (sk-ant-…) is required to bill the agent to an API key.")
     else:
-        # Subscription: never leave a billable key behind (matches the installer).
         set_map["SMITH_USE_API_KEY"] = "no"
-        clear.extend(["SMITH_SPAWN_USE_API_KEY", "ANTHROPIC_API_KEY"])
+        # Only remove the billable key when actually switching AWAY from API mode,
+        # so a routine save in (already) Subscription mode never deletes a key the
+        # operator set up out of band. Matches the UI's "switching to Subscription
+        # removes the key".
+        if was_api:
+            clear.extend(["SMITH_SPAWN_USE_API_KEY", "ANTHROPIC_API_KEY"])
 
 
 def _full_view(env: dict) -> dict:
@@ -405,11 +438,11 @@ def _resolve_full(body: dict, env: dict) -> tuple[dict, list]:
     """Resolve every group present in the body into one (set_map, clear) delta."""
     set_map, clear = _resolve_changes(body, env)  # notification fields, top level
     if "oob" in body:
-        _resolve_oob(dict(body.get("oob") or {}), env, set_map, clear)
+        _resolve_oob(_block(body["oob"], "oob"), env, set_map, clear)
     if "scoring" in body:
-        _resolve_scoring(dict(body.get("scoring") or {}), env, set_map, clear)
+        _resolve_scoring(_block(body["scoring"], "scoring"), env, set_map, clear)
     if "agent" in body:
-        _resolve_agent(dict(body.get("agent") or {}), env, set_map, clear)
+        _resolve_agent(_block(body["agent"], "agent"), env, set_map, clear)
     return set_map, clear
 
 
@@ -440,6 +473,7 @@ async def api_save_settings(request: Request) -> JSONResponse:
     try:
         env = env_file.read_env()
         set_map, clear = _resolve_full(body, env)
+        _reject_newlines(set_map)
     except _FieldError as exc:
         return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
     if not _persist(set_map, clear):

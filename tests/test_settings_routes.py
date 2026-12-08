@@ -311,6 +311,52 @@ def test_post_settings_agent_subscription_clears_billable_key(env):
     assert "SMITH_SPAWN_USE_API_KEY" not in on_disk
 
 
+def test_routine_subscription_save_keeps_a_stray_api_key(env):
+    # Already subscription + a stray ANTHROPIC_API_KEY. A save that only touches
+    # Telegram must NOT delete the key (the frontend always sends the agent block).
+    env.write_text("SMITH_USE_API_KEY=no\nANTHROPIC_API_KEY=sk-ant-keepme\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={
+        "telegram": {"enabled": False},
+        "agent": {"use_api_key": False},  # subscription, same as stored
+    })
+    assert r.status_code == 200, r.text
+    assert env_file.read_env(env)["ANTHROPIC_API_KEY"] == "sk-ant-keepme"
+
+
+def test_newline_in_value_is_rejected(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={
+        "slack": {"enabled": True, "webhook_url": "https://hooks.slack.com/x\nSMITH_DASHBOARD_AUTH=0"}
+    })
+    assert r.status_code == 400
+    assert "line break" in r.json()["error"].lower()
+    # The injected key must NOT have reached .env.
+    assert "SMITH_DASHBOARD_AUTH" not in env_file.read_env(env)
+
+
+def test_non_dict_group_is_rejected_not_500(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"oob": "not-an-object"})
+    assert r.status_code == 400
+    assert r.json()["field"] == "oob"
+
+
+def test_oob_interactsh_does_not_materialize_the_default(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"oob": {"mode": "interactsh"}})
+    assert r.status_code == 200, r.text
+    assert "OOB_MODE" not in env_file.read_env(env)  # default stays unset, not written
+
+
+def test_blank_interval_clears_rather_than_writing_default(env):
+    env.write_text("STATUS_UPDATE_INTERVAL_MINUTES=45\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"status_update_interval_minutes": ""})
+    assert r.status_code == 200, r.text
+    assert "STATUS_UPDATE_INTERVAL_MINUTES" not in env_file.read_env(env)
+
+
 def test_settings_requires_operator(env):
     client = TestClient(app)
     run_token = dashboard_auth.mint_run_token("run-xyz")

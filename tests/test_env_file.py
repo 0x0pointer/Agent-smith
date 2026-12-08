@@ -100,6 +100,22 @@ def test_value_with_spaces_round_trips(tmp_path):
     assert env_file.read_env(p)["MSG"] == "hello world # not a comment"
 
 
+def test_update_rejects_newline_in_value(tmp_path):
+    import pytest
+    p = tmp_path / ".env"
+    p.write_text("KEEP=1\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        env_file.update_env({"X": "a\nINJECTED=1"}, path=p)
+    # Nothing injected — the failed write leaves the file as it was.
+    assert env_file.read_env(p) == {"KEEP": "1"}
+
+
+def test_value_with_inner_quote_round_trips(tmp_path):
+    p = tmp_path / ".env"
+    env_file.update_env({"Q": 'ab"cd'}, path=p)
+    assert env_file.read_env(p)["Q"] == 'ab"cd'
+
+
 def test_file_mode_is_0600(tmp_path):
     p = tmp_path / ".env"
     env_file.update_env({"TELEGRAM_CHAT_ID": "123"}, path=p)

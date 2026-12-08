@@ -60,8 +60,15 @@ def _format_value(val: str) -> str:
     recovers it intact.
     """
     v = str(val)
+    # A newline would let a single value inject extra KEY=value lines when the
+    # file is read back (read_env splits on physical lines, inside quotes too),
+    # so refuse it outright rather than try to quote around it.
+    if "\n" in v or "\r" in v:
+        raise ValueError("env value cannot contain a newline")
+    # Quote (without backslash-escaping, which read_env would not undo) when the
+    # value is empty or holds a char that the bare-line reader would mangle.
     if v == "" or any(c in v for c in ' \t#"'):
-        return '"' + v.replace('"', '\\"') + '"'
+        return '"' + v + '"'
     return v
 
 
