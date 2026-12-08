@@ -221,14 +221,23 @@ async def api_save_notification_settings(request: Request) -> JSONResponse:
     except _FieldError as exc:
         return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
 
+    if not _persist(set_map, clear):
+        return JSONResponse({"error": "could not save settings"}, status_code=500)
+    return JSONResponse(_channels_view(env_file.read_env()))
+
+
+def _persist(set_map: dict, clear: list) -> bool:
+    """Write the delta to .env and reflect it into the live process.
+
+    Returns False only when the .env write fails. The os.environ update lets
+    the dashboard's own code (notify(), OOB, Garak forwarding) use the new
+    values at once; freshly spawned scan workers re-read .env on startup.
+    """
     try:
         env_file.update_env(set_map, clear)
     except OSError as exc:
         _LOG.warning("settings: could not write .env: %s", exc)
-        return JSONResponse({"error": "could not save settings"}, status_code=500)
-
-    # Reflect into the live process so the dashboard's own notify() picks it up
-    # at once; newly spawned scan workers re-read .env on startup.
+        return False
     for k, v in set_map.items():
         os.environ[k] = str(v)
     for k in clear:
@@ -238,8 +247,7 @@ async def api_save_notification_settings(request: Request) -> JSONResponse:
         notifiers.reset_notifiers()
     except Exception:
         _LOG.debug("settings: notifier cache reset failed", exc_info=True)
-
-    return JSONResponse(_channels_view(env_file.read_env()))
+    return True
 
 
 # ── POST (test send) ─────────────────────────────────────────────────────────
@@ -288,3 +296,152 @@ async def api_test_notification(request: Request) -> JSONResponse:
     if not results:
         return JSONResponse({"error": "no notification channels are configured"}, status_code=400)
     return JSONResponse({"results": results})
+
+
+# ── Scanning / tooling groups: OOB, AI-scoring keys, agent billing ────────────
+
+def _apply_secret(block: dict, field: str, env_key: str, set_map: dict, clear: list) -> None:
+    """Set/keep/clear a secret env var from a form block.
+
+    * ``field`` listed in ``block['clear']`` → remove the key.
+    * non-empty ``block[field]``             → set it.
+    * empty / absent                          → leave the stored value untouched.
+    """
+    if field in set(block.get("clear") or []):
+        clear.append(env_key)
+        return
+    val = str(block.get(field, "") or "").strip()
+    if val:
+        set_map[env_key] = val
+
+
+def _require_url_or_blank(block: dict, field_name: str, value: str) -> None:
+    if value and not value.startswith(("http://", "https://")):
+        raise _FieldError(field_name, "Must start with http:// or https:// (or be left blank).")
+
+
+def _oob_view(env: dict) -> dict:
+    return {
+        "mode": env.get("OOB_MODE", ""),
+        "server_url": env.get("OOB_SERVER_URL", ""),
+        "server_token": _secret_view(env, "OOB_SERVER_TOKEN"),
+        "poll_url": env.get("OOB_POLL_URL", ""),
+    }
+
+
+def _scoring_view(env: dict) -> dict:
+    return {
+        "openai_api_key": _secret_view(env, "OPENAI_API_KEY"),
+        "anthropic_api_key": _secret_view(env, "AITEST_ANTHROPIC_API_KEY"),
+        "azure_openai_api_key": _secret_view(env, "AZURE_OPENAI_API_KEY"),
+    }
+
+
+def _agent_view(env: dict) -> dict:
+    return {
+        "use_api_key": str(env.get("SMITH_USE_API_KEY", "")).strip().lower() == "yes",
+        "anthropic_api_key": _secret_view(env, "ANTHROPIC_API_KEY"),
+    }
+
+
+def _resolve_oob(block: dict, env: dict, set_map: dict, clear: list) -> None:
+    if "mode" in block:
+        mode = str(block.get("mode") or "").strip().lower()
+        if mode and mode not in ("interactsh", "http"):
+            raise _FieldError("oob.mode", "OOB mode must be 'interactsh' or 'http'.")
+        (set_map.__setitem__("OOB_MODE", mode) if mode else clear.append("OOB_MODE"))
+    if "server_url" in block:
+        url = str(block.get("server_url") or "").strip()
+        _require_url_or_blank(block, "oob.server_url", url)
+        (set_map.__setitem__("OOB_SERVER_URL", url) if url else clear.append("OOB_SERVER_URL"))
+    _apply_secret(block, "server_token", "OOB_SERVER_TOKEN", set_map, clear)
+    if "poll_url" in block:
+        poll = str(block.get("poll_url") or "").strip()
+        _require_url_or_blank(block, "oob.poll_url", poll)
+        (set_map.__setitem__("OOB_POLL_URL", poll) if poll else clear.append("OOB_POLL_URL"))
+    # http mode is useless without a logger URL (mirrors oob_actions.py).
+    final_mode = "" if "OOB_MODE" in clear else set_map.get("OOB_MODE", env.get("OOB_MODE", "")).strip().lower()
+    final_url = "" if "OOB_SERVER_URL" in clear else set_map.get("OOB_SERVER_URL", env.get("OOB_SERVER_URL", ""))
+    if final_mode == "http" and not final_url:
+        raise _FieldError("oob.server_url", "HTTP mode needs a logger base URL in Server URL.")
+
+
+def _resolve_scoring(block: dict, env: dict, set_map: dict, clear: list) -> None:
+    _apply_secret(block, "openai_api_key", "OPENAI_API_KEY", set_map, clear)
+    _apply_secret(block, "anthropic_api_key", "AITEST_ANTHROPIC_API_KEY", set_map, clear)
+    _apply_secret(block, "azure_openai_api_key", "AZURE_OPENAI_API_KEY", set_map, clear)
+
+
+def _resolve_agent(block: dict, env: dict, set_map: dict, clear: list) -> None:
+    if bool(block.get("use_api_key")):
+        set_map["SMITH_USE_API_KEY"] = "yes"
+        set_map["SMITH_SPAWN_USE_API_KEY"] = "1"
+        if "anthropic_api_key" in set(block.get("clear") or []):
+            raise _FieldError(
+                "agent.anthropic_api_key",
+                "An API key is required while billing the agent to an API key — switch to Subscription to remove it.",
+            )
+        key = str(block.get("anthropic_api_key", "") or "").strip()
+        if key:
+            set_map["ANTHROPIC_API_KEY"] = key
+        elif not env.get("ANTHROPIC_API_KEY"):
+            raise _FieldError("agent.anthropic_api_key", "An API key (sk-ant-…) is required to bill the agent to an API key.")
+    else:
+        # Subscription: never leave a billable key behind (matches the installer).
+        set_map["SMITH_USE_API_KEY"] = "no"
+        clear.extend(["SMITH_SPAWN_USE_API_KEY", "ANTHROPIC_API_KEY"])
+
+
+def _full_view(env: dict) -> dict:
+    """The whole Settings page: notification fields (top level) + the groups."""
+    view = dict(_channels_view(env))
+    view["oob"] = _oob_view(env)
+    view["scoring"] = _scoring_view(env)
+    view["agent"] = _agent_view(env)
+    return view
+
+
+def _resolve_full(body: dict, env: dict) -> tuple[dict, list]:
+    """Resolve every group present in the body into one (set_map, clear) delta."""
+    set_map, clear = _resolve_changes(body, env)  # notification fields, top level
+    if "oob" in body:
+        _resolve_oob(dict(body.get("oob") or {}), env, set_map, clear)
+    if "scoring" in body:
+        _resolve_scoring(dict(body.get("scoring") or {}), env, set_map, clear)
+    if "agent" in body:
+        _resolve_agent(dict(body.get("agent") or {}), env, set_map, clear)
+    return set_map, clear
+
+
+@router.get("/api/settings")
+async def api_get_settings(request: Request) -> JSONResponse:
+    """The whole Settings page (operator only). Secrets masked."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        env = env_file.read_env()
+    except OSError as exc:
+        _LOG.warning("settings: could not read .env: %s", exc)
+        return JSONResponse({"error": "could not read settings"}, status_code=500)
+    return JSONResponse(_full_view(env))
+
+
+@router.post("/api/settings")
+async def api_save_settings(request: Request) -> JSONResponse:
+    """Validate + persist any subset of the Settings groups (operator only)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except json.JSONDecodeError:
+        return JSONResponse({"error": "malformed json"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "expected a settings object"}, status_code=400)
+    try:
+        env = env_file.read_env()
+        set_map, clear = _resolve_full(body, env)
+    except _FieldError as exc:
+        return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
+    if not _persist(set_map, clear):
+        return JSONResponse({"error": "could not save settings"}, status_code=500)
+    return JSONResponse(_full_view(env_file.read_env()))

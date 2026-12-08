@@ -18,6 +18,16 @@ _NOTIFIER_KEYS = (
     "SLACK_WEBHOOK_URL",
     "DISCORD_WEBHOOK_URL",
     "STATUS_UPDATE_INTERVAL_MINUTES",
+    "OOB_MODE",
+    "OOB_SERVER_URL",
+    "OOB_SERVER_TOKEN",
+    "OOB_POLL_URL",
+    "OPENAI_API_KEY",
+    "AITEST_ANTHROPIC_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "SMITH_USE_API_KEY",
+    "SMITH_SPAWN_USE_API_KEY",
 )
 
 
@@ -205,6 +215,107 @@ def test_test_send_not_configured(env):
     )
     assert r.status_code == 400
     assert "not configured" in r.json()["error"]
+
+
+# ── unified /api/settings: OOB + scoring + agent ─────────────────────────────
+
+def test_get_settings_returns_all_groups_masked(env):
+    env.write_text(
+        "OOB_MODE=http\nOOB_SERVER_URL=https://logger.example/in\nOOB_SERVER_TOKEN=supersecrettoken\n"
+        "OPENAI_API_KEY=sk-openaiSECRET\nSMITH_USE_API_KEY=yes\nANTHROPIC_API_KEY=sk-ant-AGENTSECRET\n",
+        encoding="utf-8",
+    )
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings", headers=_headers(op))
+    assert r.status_code == 200, r.text
+    # No full secret leaks.
+    for leak in ("supersecrettoken", "sk-openaiSECRET", "sk-ant-AGENTSECRET"):
+        assert leak not in r.text
+    body = r.json()
+    assert body["oob"]["mode"] == "http"
+    assert body["oob"]["server_url"] == "https://logger.example/in"
+    assert body["oob"]["server_token"]["set"] is True
+    assert body["scoring"]["openai_api_key"]["set"] is True
+    assert body["scoring"]["azure_openai_api_key"]["set"] is False
+    assert body["agent"]["use_api_key"] is True
+    assert body["agent"]["anthropic_api_key"]["set"] is True
+    # Notification fields are still present at the top level.
+    assert "telegram" in body and "status_update_interval_minutes" in body
+
+
+def test_post_settings_writes_oob(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={
+        "oob": {"mode": "http", "server_url": "https://logger.example/in", "server_token": "tok123", "poll_url": "https://logger.example/log/{id}"}
+    })
+    assert r.status_code == 200, r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["OOB_MODE"] == "http"
+    assert on_disk["OOB_SERVER_URL"] == "https://logger.example/in"
+    assert on_disk["OOB_SERVER_TOKEN"] == "tok123"
+    assert on_disk["OOB_POLL_URL"] == "https://logger.example/log/{id}"
+
+
+def test_post_settings_oob_http_without_url_is_rejected(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"oob": {"mode": "http", "server_url": ""}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "oob.server_url"
+
+
+def test_post_settings_oob_bad_url_rejected(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"oob": {"server_url": "ftp://nope"}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "oob.server_url"
+
+
+def test_post_settings_scoring_keys_and_clear(env):
+    env.write_text("AZURE_OPENAI_API_KEY=existingazure\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={
+        "scoring": {"openai_api_key": "sk-new", "anthropic_api_key": "", "azure_openai_api_key": "", "clear": ["azure_openai_api_key"]}
+    })
+    assert r.status_code == 200, r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["OPENAI_API_KEY"] == "sk-new"          # set
+    assert on_disk.get("AITEST_ANTHROPIC_API_KEY") is None  # blank + none = untouched
+    assert "AZURE_OPENAI_API_KEY" not in on_disk            # explicitly cleared
+
+
+def test_post_settings_agent_api_mode_requires_key(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"agent": {"use_api_key": True, "anthropic_api_key": ""}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "agent.anthropic_api_key"
+
+
+def test_post_settings_agent_api_mode_sets_keys(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"agent": {"use_api_key": True, "anthropic_api_key": "sk-ant-xyz"}})
+    assert r.status_code == 200, r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["SMITH_USE_API_KEY"] == "yes"
+    assert on_disk["SMITH_SPAWN_USE_API_KEY"] == "1"
+    assert on_disk["ANTHROPIC_API_KEY"] == "sk-ant-xyz"
+
+
+def test_post_settings_agent_subscription_clears_billable_key(env):
+    env.write_text("SMITH_USE_API_KEY=yes\nSMITH_SPAWN_USE_API_KEY=1\nANTHROPIC_API_KEY=sk-ant-old\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"agent": {"use_api_key": False}})
+    assert r.status_code == 200, r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["SMITH_USE_API_KEY"] == "no"
+    assert "ANTHROPIC_API_KEY" not in on_disk
+    assert "SMITH_SPAWN_USE_API_KEY" not in on_disk
+
+
+def test_settings_requires_operator(env):
+    client = TestClient(app)
+    run_token = dashboard_auth.mint_run_token("run-xyz")
+    assert client.get("/api/settings", headers=_headers(run_token)).status_code == 403
+    assert client.post("/api/settings", headers=_headers(run_token), json={}).status_code == 403
 
 
 def test_test_send_delivers_to_configured_channel(env, monkeypatch):

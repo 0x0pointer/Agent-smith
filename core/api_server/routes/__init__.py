@@ -98,4 +98,6 @@ from .settings_routes import (  # noqa: E402,F401
     api_get_notification_settings,
     api_save_notification_settings,
     api_test_notification,
+    api_get_settings,
+    api_save_settings,
 )

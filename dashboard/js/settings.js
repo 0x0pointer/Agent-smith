@@ -1,25 +1,33 @@
 // ── Settings tab ─────────────────────────────────────────────────────────────
-// Operator config for alert channels (Telegram / Slack / Discord) and the
-// periodic status-update interval. Reads/writes /api/settings/*; the global
-// fetch wrapper (shared.js) attaches the operator bearer token.
+// Operator config written to .env: alert channels (Telegram/Slack/Discord) +
+// status pings, the out-of-band callback backend, the Garak AI-scoring provider
+// keys, and how the Smith agent bills its model calls. Reads/writes /api/settings;
+// test sends hit /api/settings/notifications/test. The global fetch wrapper
+// (shared.js) attaches the operator bearer token.
 //
-// Secrets are never returned in full: the GET view gives a `set` flag + a
-// masked preview, which we surface as the input's placeholder. A blank secret
-// field on save means "keep the stored value"; unchecking a channel clears it.
+// Secrets are never returned in full: the GET view gives a `set` flag + a masked
+// preview, shown as the input placeholder. A blank secret on save keeps the
+// stored value; a channel's Enabled toggle or a secret's "Remove" checkbox clears it.
 
 (function () {
   'use strict';
 
-  // field-path (as the API reports it) → input element id
+  // field-path (as the API reports it) → input element id, for error highlighting
   var FIELD_INPUTS = {
     'telegram.bot_token': 'set-tg-token',
     'telegram.chat_id': 'set-tg-chat',
     'slack.webhook_url': 'set-slack-url',
     'discord.webhook_url': 'set-discord-url',
-    'status_update_interval_minutes': 'set-status-interval'
+    'status_update_interval_minutes': 'set-status-interval',
+    'oob.mode': 'set-oob-mode',
+    'oob.server_url': 'set-oob-url',
+    'oob.poll_url': 'set-oob-poll',
+    'oob.server_token': 'set-oob-token',
+    'agent.anthropic_api_key': 'set-agent-key'
   };
 
   function $(id) { return document.getElementById(id); }
+  function _val(id) { var e = $(id); return e ? (e.value || '').trim() : ''; }
 
   function _saveStatus(msg, kind) {
     var el = $('set-save-status');
@@ -33,51 +41,73 @@
       .forEach(function (f) { f.classList.remove('has-error'); });
   }
 
-  // Apply a secret field: when already configured, show the masked preview as a
-  // placeholder and leave the value empty (blank = keep on save).
+  // Secret field: when configured, show a masked placeholder + reveal the
+  // "Remove" checkbox; blank value on save = keep. Captures the original
+  // placeholder once so it can be restored when the secret is cleared.
   function _applySecret(inputId, view) {
     var el = $(inputId);
     if (!el) return;
-    // Capture the original HTML placeholder once, before we ever overwrite it,
-    // so we can restore it when the secret is later cleared.
     if (el.dataset.hintPlaceholder == null) el.dataset.hintPlaceholder = el.getAttribute('placeholder') || '';
     el.value = '';
-    if (view && view.set) {
-      el.placeholder = 'configured (' + (view.preview || '••••') + ') — leave blank to keep';
-      el.dataset.configured = '1';
-    } else {
-      el.dataset.configured = '';
-      el.placeholder = el.dataset.hintPlaceholder;
+    var configured = !!(view && view.set);
+    el.placeholder = configured
+      ? 'configured (' + (view.preview || '••••') + ') — leave blank to keep'
+      : el.dataset.hintPlaceholder;
+    var clearWrap = $('clear-' + inputId);
+    if (clearWrap) {
+      clearWrap.hidden = !configured;
+      var cb = clearWrap.querySelector('input');
+      if (cb) cb.checked = false;
     }
+  }
+
+  function _clearChecked(inputId) {
+    var cb = document.querySelector('#clear-' + inputId + ' input');
+    return !!(cb && cb.checked);
   }
 
   function _applyView(data) {
     data = data || {};
-    var tg = data.telegram || {};
-    var slack = data.slack || {};
-    var discord = data.discord || {};
+    var tg = data.telegram || {}, slack = data.slack || {}, discord = data.discord || {};
 
+    // Notifications
     $('set-tg-enabled').checked = !!tg.enabled;
     _applySecret('set-tg-token', tg.bot_token);
     $('set-tg-chat').value = tg.chat_id || '';
-
     $('set-slack-enabled').checked = !!slack.enabled;
     _applySecret('set-slack-url', slack.webhook_url);
-
     $('set-discord-enabled').checked = !!discord.enabled;
     _applySecret('set-discord-url', discord.webhook_url);
-
     var interval = data.status_update_interval_minutes;
     $('set-status-interval').value = (interval === '' || interval == null) ? '' : interval;
     $('set-status-interval').placeholder = String(data.status_update_default || 30);
 
+    // Out-of-band
+    var oob = data.oob || {};
+    $('set-oob-mode').value = (oob.mode === 'http') ? 'http' : 'interactsh';
+    $('set-oob-url').value = oob.server_url || '';
+    _applySecret('set-oob-token', oob.server_token);
+    $('set-oob-poll').value = oob.poll_url || '';
+
+    // AI red-team scoring keys
+    var sc = data.scoring || {};
+    _applySecret('set-score-openai', sc.openai_api_key);
+    _applySecret('set-score-anthropic', sc.anthropic_api_key);
+    _applySecret('set-score-azure', sc.azure_openai_api_key);
+
+    // Agent billing
+    var ag = data.agent || {};
+    $('set-agent-mode').value = ag.use_api_key ? 'api' : 'subscription';
+    _applySecret('set-agent-key', ag.anthropic_api_key);
+
     ['telegram', 'slack', 'discord'].forEach(settingsSyncChannel);
+    settingsSyncAgent();
   }
 
   function loadSettings() {
     _saveStatus('Loading…', '');
     _clearFieldErrors();
-    fetch('/api/settings/notifications?_=' + Date.now())
+    fetch('/api/settings?_=' + Date.now())
       .then(function (r) {
         if (r.status === 403) { _saveStatus('Operator access required to view settings.', 'err'); return null; }
         if (!r.ok) { _saveStatus('Could not load settings.', 'err'); return null; }
@@ -93,23 +123,58 @@
     if (!on) return;
     var wrap = document.querySelector('[data-channel-fields="' + channel + '"]');
     if (!wrap) return;
-    var enabled = on.checked;
-    wrap.classList.toggle('is-disabled', !enabled);
-    wrap.querySelectorAll('input').forEach(function (i) { i.disabled = !enabled; });
+    wrap.classList.toggle('is-disabled', !on.checked);
+    wrap.querySelectorAll('input').forEach(function (i) { i.disabled = !on.checked; });
+  }
+
+  // Grey out the agent API-key field unless "API key" billing is selected.
+  function settingsSyncAgent() {
+    var api = $('set-agent-mode').value === 'api';
+    var wrap = document.querySelector('[data-agent-key-wrap]');
+    if (!wrap) return;
+    wrap.classList.toggle('is-disabled', !api);
+    var i = $('set-agent-key');
+    if (i) i.disabled = !api;
   }
 
   function _channelBlock(enabledId, fields) {
     var block = { enabled: !!$(enabledId).checked };
-    Object.keys(fields).forEach(function (k) { block[k] = ($(fields[k]).value || '').trim(); });
+    Object.keys(fields).forEach(function (k) { block[k] = _val(fields[k]); });
     return block;
   }
 
   function settingsCollect() {
+    // Secret "Remove" checkboxes → per-group clear lists.
+    var oobClear = _clearChecked('set-oob-token') ? ['server_token'] : [];
+    var scoringClear = [];
+    [['set-score-openai', 'openai_api_key'],
+     ['set-score-anthropic', 'anthropic_api_key'],
+     ['set-score-azure', 'azure_openai_api_key']].forEach(function (p) {
+      if (_clearChecked(p[0])) scoringClear.push(p[1]);
+    });
+
     return {
       telegram: _channelBlock('set-tg-enabled', { bot_token: 'set-tg-token', chat_id: 'set-tg-chat' }),
       slack: _channelBlock('set-slack-enabled', { webhook_url: 'set-slack-url' }),
       discord: _channelBlock('set-discord-enabled', { webhook_url: 'set-discord-url' }),
-      status_update_interval_minutes: ($('set-status-interval').value || '').trim()
+      status_update_interval_minutes: _val('set-status-interval'),
+      oob: {
+        mode: $('set-oob-mode').value,
+        server_url: _val('set-oob-url'),
+        server_token: _val('set-oob-token'),
+        poll_url: _val('set-oob-poll'),
+        clear: oobClear
+      },
+      scoring: {
+        openai_api_key: _val('set-score-openai'),
+        anthropic_api_key: _val('set-score-anthropic'),
+        azure_openai_api_key: _val('set-score-azure'),
+        clear: scoringClear
+      },
+      agent: {
+        use_api_key: $('set-agent-mode').value === 'api',
+        anthropic_api_key: _val('set-agent-key')
+      }
     };
   }
 
@@ -118,16 +183,16 @@
     var btn = $('set-save-btn');
     if (btn) btn.disabled = true;
     _saveStatus('Saving…', '');
-    fetch('/api/settings/notifications', {
+    fetch('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(settingsCollect())
     })
-      .then(function (r) { return r.json().then(function (body) { return { ok: r.ok, status: r.status, body: body }; }); })
+      .then(function (r) { return r.json().then(function (body) { return { ok: r.ok, body: body }; }); })
       .then(function (res) {
         if (res.ok) {
           _applyView(res.body);
-          _saveStatus('Saved. New alerts use these settings immediately; the status-ping interval applies after the next dashboard restart.', 'ok');
+          _saveStatus('Saved. Alert and tool settings apply to new scans immediately (the dashboard’s own alerts update now); the status-ping interval applies after the next dashboard restart.', 'ok');
           return;
         }
         var msg = (res.body && res.body.error) || 'Could not save settings.';
@@ -173,10 +238,9 @@
       });
   }
 
-  // Save with unsaved secrets intact only — a test should run against what is
-  // stored, so remind the operator to Save first if they typed a new secret.
   window.loadSettings = loadSettings;
   window.settingsSave = settingsSave;
   window.settingsTest = settingsTest;
   window.settingsSyncChannel = settingsSyncChannel;
+  window.settingsSyncAgent = settingsSyncAgent;
 })();

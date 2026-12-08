@@ -3873,3 +3873,7 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
 .settings-save-status.is-ok  { color: var(--green); }
 .settings-save-status.is-err { color: var(--danger); }
 .settings-card .scan-field.has-error input { border-color: var(--danger); outline-color: var(--danger); }
+.settings-clear { display: flex; align-items: center; gap: 0.4rem; margin-top: calc(-1 * var(--sp-2));
+  font-size: var(--fs-xs); color: var(--text-dim); cursor: pointer; }
+.settings-clear[hidden] { display: none; }   /* class display:flex would otherwise beat the [hidden] UA rule */
+.settings-clear input { width: auto; cursor: pointer; }

@@ -110,6 +110,98 @@
       </div>
     </section>
 
+    <!-- Out-of-band callbacks ─────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-oob-title">
+      <div class="settings-card-head">
+        <h3 id="set-oob-title" class="settings-card-title">Out-of-band callbacks</h3>
+      </div>
+      <p class="settings-card-hint">
+        The callback server Smith uses to confirm blind vulns (blind SSRF/RCE/XXE/OAST-SQLi, DNS exfil).
+        <strong>Interactsh</strong> (default) uses public oast.fun unless you point it at your own server;
+        <strong>HTTP logger</strong> uses any request-logging URL (e.g. webhook.site). Applies to new scans.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field settings-field-narrow">
+          <span>Backend</span>
+          <select id="set-oob-mode">
+            <option value="interactsh">Interactsh (default)</option>
+            <option value="http">HTTP logger</option>
+          </select>
+        </label>
+        <label class="scan-field">
+          <span>Server URL <em>optional</em></span>
+          <input type="text" id="set-oob-url" autocomplete="off" spellcheck="false"
+                 placeholder="blank = interactsh public (oast.fun); or your logger / self-hosted URL">
+        </label>
+        <label class="scan-field">
+          <span>Server token <em>optional</em></span>
+          <input type="password" id="set-oob-token" autocomplete="off" spellcheck="false"
+                 placeholder="auth token for a protected self-hosted interactsh server">
+        </label>
+        <label class="settings-clear" id="clear-set-oob-token" hidden><input type="checkbox"> Remove the stored token</label>
+        <label class="scan-field">
+          <span>Poll URL <em>http mode</em></span>
+          <input type="text" id="set-oob-poll" autocomplete="off" spellcheck="false"
+                 placeholder="log read endpoint, supports {id} (blank = interactsh / manual)">
+        </label>
+      </div>
+    </section>
+
+    <!-- AI red-team scoring keys ───────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-score-title">
+      <div class="settings-card-head">
+        <h3 id="set-score-title" class="settings-card-title">AI red-team scoring keys</h3>
+      </div>
+      <p class="settings-card-hint">
+        Provider keys the Garak LLM scanner uses to score red-team probes. Leave a key blank to keep the
+        stored one. The Anthropic key here is stored separately so it never bills your Smith agent.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field">
+          <span>OpenAI API key</span>
+          <input type="password" id="set-score-openai" autocomplete="off" spellcheck="false" placeholder="sk-…">
+        </label>
+        <label class="settings-clear" id="clear-set-score-openai" hidden><input type="checkbox"> Remove the stored key</label>
+        <label class="scan-field">
+          <span>Anthropic API key <em>Garak</em></span>
+          <input type="password" id="set-score-anthropic" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+        </label>
+        <label class="settings-clear" id="clear-set-score-anthropic" hidden><input type="checkbox"> Remove the stored key</label>
+        <label class="scan-field">
+          <span>Azure OpenAI API key</span>
+          <input type="password" id="set-score-azure" autocomplete="off" spellcheck="false" placeholder="Azure OpenAI key">
+        </label>
+        <label class="settings-clear" id="clear-set-score-azure" hidden><input type="checkbox"> Remove the stored key</label>
+      </div>
+    </section>
+
+    <!-- Smith agent model billing ─────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-agent-title">
+      <div class="settings-card-head">
+        <h3 id="set-agent-title" class="settings-card-title">Smith agent model billing</h3>
+      </div>
+      <p class="settings-card-hint">
+        How the Smith agent bills its own model calls. <strong>Subscription</strong> uses your Claude plan;
+        <strong>API key</strong> bills a Claude API key. Switching to Subscription removes the stored key.
+        Applies to scans started after you save.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field settings-field-narrow">
+          <span>Bill to</span>
+          <select id="set-agent-mode" onchange="settingsSyncAgent()">
+            <option value="subscription">Subscription (default)</option>
+            <option value="api">API key</option>
+          </select>
+        </label>
+        <div class="settings-fields" data-agent-key-wrap>
+          <label class="scan-field">
+            <span>Claude API key</span>
+            <input type="password" id="set-agent-key" autocomplete="off" spellcheck="false" placeholder="sk-ant-…">
+          </label>
+        </div>
+      </div>
+    </section>
+
   </div>
 
   <div class="settings-actions">
