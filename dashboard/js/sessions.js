@@ -374,7 +374,11 @@ async function startRunFromForm(ev) {
     status.textContent = text;
     status.classList.toggle('is-error', !!isError);
   };
-  if (!body.target) { setStatus('Enter a target.', true); return; }
+  // Target is optional for a code-only (white-box) review — but a scan needs one of them.
+  if (!body.target && !body.codebase) {
+    setStatus('Enter a target, or add a source-code folder for a code-only review.', true);
+    return;
+  }
   _startRunBusy = true;
   setStatus('Starting the agent…', false);
   try {

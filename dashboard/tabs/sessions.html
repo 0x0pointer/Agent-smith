@@ -72,10 +72,10 @@
     <section class="wiz-step" data-step="1">
       <h4>What should Smith test?</h4>
       <label class="scan-field">
-        <span>Target</span>
-        <input id="start-run-target" name="target" type="text" placeholder="https://example.com" required spellcheck="false">
+        <span>Target <em>optional for a code-only review</em></span>
+        <input id="start-run-target" name="target" type="text" placeholder="https://example.com" spellcheck="false">
       </label>
-      <p class="scan-field-hint">A website or API address, a domain, or an IP address. Smith tests this target and nothing else unless you widen the scope in step 3.</p>
+      <p class="scan-field-hint">A website or API address, a domain, or an IP address. Smith tests this target and nothing else unless you widen the scope in step 3. Leave it empty to review only a source-code folder (add it in step 3).</p>
       <div id="wiz-recent" class="wiz-recent" hidden>
         <span class="wiz-recent-label">Tested before</span>
         <div id="wiz-recent-chips" class="wiz-recent-chips"></div>

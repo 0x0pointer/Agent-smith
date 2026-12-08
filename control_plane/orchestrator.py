@@ -96,8 +96,9 @@ def _validate(payload: object) -> tuple[str, str, list[str], list[str]]:
         raise ValueError("request body must be an object")
     target = str(payload.get("target") or "").strip()
     depth = str(payload.get("depth") or "standard").strip() or "standard"
-    if not target:
-        raise ValueError("target required")
+    # target is OPTIONAL here — a codebase-only white-box scan has no live target.
+    # create_run() requires EITHER a target OR a code folder, enforced once the
+    # codebase has also been validated (so the two are reconciled in one place).
     if len(target) > _TARGET_MAX_LENGTH:
         raise ValueError("target too long")
     if depth not in _DEPTHS:
@@ -167,6 +168,7 @@ def _contained_workdir(run_id: str, recorded: str | None = None) -> Path:
 PUBLIC_VALIDATION_ERRORS = (
     "request body must be an object",
     "target required",
+    "target or code folder required",
     "target too long",
     "invalid depth",
     "invalid client",
@@ -1153,6 +1155,16 @@ def create_run(payload: object) -> dict:
         if source_instance is None:
             raise ValueError("unknown source")
     extras = _validate_extras(payload)
+    # Target is OPTIONAL: a codebase-only white-box scan has no live target. Require
+    # EITHER a target OR a code folder; when only a folder was given, it becomes the
+    # effective target, so the seed session doc, start options and dashboard all treat
+    # the run as white-box (classify_target returns kind='codebase' for a path, and the
+    # worker's session(start) auto-pins it). A live target + a folder stays grey-box.
+    if not target:
+        codebase = str(extras.get("codebase") or "")
+        if not codebase:
+            raise ValueError("target or code folder required")
+        target = codebase
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
     # Seed the run's session with a limits block up front: the worker is supposed to

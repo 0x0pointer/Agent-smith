@@ -541,8 +541,10 @@ function _wizShow(step) {
 function _wizValidate(step) {
   if (step === 1) {
     const target = _wizVal('start-run-target');
-    if (!target) { _wizStatus('Enter what you want to test, for example https://example.com.', true); return false; }
-    if (/\s/.test(target)) { _wizStatus('A target is one address with no spaces. Add more in “Also in scope” in step 3.', true); return false; }
+    // Target is OPTIONAL: a code-only (white-box) review needs none. Let an empty
+    // target proceed to step 3 (where the source-code folder is added); the final
+    // step requires a target OR a folder. A typed target must be one token.
+    if (target && /\s/.test(target)) { _wizStatus('A target is one address with no spaces. Add more in “Also in scope” in step 3.', true); return false; }
   }
   if (step === 3) {
     const cost = _wizVal('start-run-cost-limit');
@@ -655,6 +657,11 @@ function wizardBack() { _wizShow(_wizStep - 1); }
 function wizardCanSubmit() {
   if (_wizStep < _WIZ_LAST) { wizardNext(); return false; }
   if (!_wizValidate(1) || !_wizValidate(3)) return false;
+  // A scan needs something to test: a target OR a source-code folder (code-only review).
+  if (!_wizVal('start-run-target') && !_wizVal('start-run-codebase')) {
+    _wizStatus('Enter a target in step 1, or add a source-code folder in step 3 for a code-only review.', true);
+    return false;
+  }
   const auth = document.getElementById('wiz-authorized');
   if (auth && !auth.checked) {
     _wizStatus('Tick the box to confirm you are authorized to test this target.', true);
@@ -672,6 +679,7 @@ function _wizRenderReview() {
   const dl = document.getElementById('wiz-review');
   if (!dl) return;
   const target = _wizVal('start-run-target');
+  const codebase = _wizVal('start-run-codebase');
   const depth = _wizVal('start-run-depth') || 'standard';
   const scope = _wizLines('start-run-scope');
   const out = _wizLines('start-run-out-of-scope');
@@ -679,11 +687,12 @@ function _wizRenderReview() {
   const time = timeSel && timeSel.value ? timeSel.options[timeSel.selectedIndex].text : '';
   const cost = _wizVal('start-run-cost-limit');
   const limits = [time && `stop after ${time}`, cost && `at most $${cost}`].filter(Boolean).join(', ');
+  const inScope = (target ? [target] : []).concat(scope).join(', ');
   const rows = [
-    ['Target', target],
+    ['Target', target || (codebase ? 'Code-only review (no live target)' : '')],
     ['Depth', _WIZ_DEPTHS[depth] || depth],
-    ['Source code', _wizVal('start-run-codebase') || 'None (black-box test)'],
-    ['In scope', [target].concat(scope).join(', ')],
+    ['Source code', codebase || 'None (black-box test)'],
+    ['In scope', inScope || (codebase ? 'Source code only' : '')],
     ['Never touch', out.join(', ') || 'Nothing listed'],
     ['Limits', limits || 'The depth’s default'],
     ['Knowledge vault', _wizVal('start-run-source') || 'None'],

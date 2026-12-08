@@ -132,8 +132,9 @@ def _read(*parts: str) -> str:
 
 
 def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional():
-    """Four short steps: only the target is required, depth has a safe default,
-    and nothing starts until the operator confirms they are authorized."""
+    """Four short steps: the target is OPTIONAL (a code-only white-box review needs
+    none), depth has a safe default, and nothing starts until the operator confirms
+    they are authorized and has given a target OR a source-code folder."""
     markup = _read("tabs", "sessions.html")
     platform = _read("js", "platform.js")
     script = _read("js", "sessions.js")
@@ -142,7 +143,11 @@ def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional(
         start = markup.index(f'<section class="wiz-step" data-step="{n}"')
         return markup[start:markup.index("</section>", start)]
 
-    assert 'id="start-run-target"' in step(1) and "required" in step(1)
+    # Target is optional now — the input must NOT carry `required`, which would block
+    # a code-only scan (and throw on a hidden field at submit).
+    target_input = step(1)[step(1).index('id="start-run-target"'):]
+    target_input = target_input[:target_input.index(">")]
+    assert "required" not in target_input
     assert 'id="start-run-depth" name="depth" type="hidden" value="standard"' in step(2)
     assert [d for d in ("recon", "standard", "thorough", "danger") if f'data-depth="{d}"' in step(2)] == \
         ["recon", "standard", "thorough", "danger"]
@@ -156,6 +161,9 @@ def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional(
     assert "if (typeof wizardCanSubmit === 'function' && !wizardCanSubmit()) return;" in script
     for field in ("body.codebase", "body.notes", "body.max_time_minutes", "body.max_cost_usd"):
         assert field in script
+    # A scan needs a target OR a code folder — enforced both at submit (wizard) and in the POST body.
+    assert "!_wizVal('start-run-target') && !_wizVal('start-run-codebase')" in platform
+    assert "!body.target && !body.codebase" in script
 
 
 def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id():
@@ -333,4 +341,5 @@ def test_wizard_takes_a_source_code_folder_through_a_server_side_folder_picker()
     # Leaving Details checks the folder; a bad one keeps the operator on the step.
     nxt = platform[platform.index("async function wizardNext"):platform.index("function wizardBack")]
     assert "if (!(await _wizCheckCode())) return;" in nxt
-    assert "['Source code', _wizVal('start-run-codebase')" in platform
+    assert "const codebase = _wizVal('start-run-codebase')" in platform
+    assert "['Source code', codebase" in platform

@@ -1,4 +1,6 @@
 """session(action='start') — scan bootstrap + human-facing start message."""
+import os
+
 from core import logger as log
 from core import session as scan_session
 from core.sources import resolve_source
@@ -63,12 +65,7 @@ def _start_response(cfg: dict, classification: dict, target: str, scan_mode: str
         "  report(action='dashboard', data={'port': 7777})",
         first_move if not is_resume else "  Continue from recovery state above — follow EXECUTE_NOW field.",
         "",
-        "Then in order (skip steps in tools_already_run if this is a resume):",
-        f"  scan(tool='naabu', target='{target}')",
-        f"  scan(tool='spider', target='{target}')",
-        "  Register endpoints with report(action='coverage', data=...)",
-        f"  scan(tool='nuclei', target='{target}')",
-        "  Test each coverage cell with http() or kali()",
+        *_start_next_steps(classification, target),
         "",
         "Skills available for full workflow automation (invoke instead of improvising):",
         "  /pentester /web-exploit /param-fuzz /business-logic /codebase /ai-redteam",
@@ -86,6 +83,29 @@ def _start_response(cfg: dict, classification: dict, target: str, scan_mode: str
         "matrix is mostly untested.",
     ]
     return "\n".join(lines)
+
+
+def _start_next_steps(classification: dict, target: str) -> list[str]:
+    """The 'Then in order' boot sequence, tailored to the target kind. A white-box
+    codebase review boots with the static analysers, not a web/port sweep — so a
+    codebase-only scan isn't greeted with naabu/spider/nuclei steps that make no
+    sense against a local path."""
+    if classification.get("kind") == "codebase":
+        return [
+            "Then in order (skip steps already done if this is a resume):",
+            f"  scan(tool='semgrep', target='{target}')",
+            f"  scan(tool='trufflehog', target='{target}')",
+            "  Invoke /codebase for the full OWASP ASVS white-box workflow",
+            "  File each issue with report(action='finding', ...) — cite file:line in trace=",
+        ]
+    return [
+        "Then in order (skip steps in tools_already_run if this is a resume):",
+        f"  scan(tool='naabu', target='{target}')",
+        f"  scan(tool='spider', target='{target}')",
+        "  Register endpoints with report(action='coverage', data=...)",
+        f"  scan(tool='nuclei', target='{target}')",
+        "  Test each coverage cell with http() or kali()",
+    ]
 
 
 def _optional_start_lines(cfg: dict, depth: str, scan_mode: str, target: str, is_resume: bool) -> list[str]:
@@ -333,6 +353,64 @@ def _running_scan_refusal(live: dict, requested: str) -> str:
     ])
 
 
+def _resolve_start_target(opts: dict) -> tuple[str, str]:
+    """Resolve the effective target and codebase path for a start().
+
+    The target is OPTIONAL — a white-box codebase review has no live target. The
+    codebase path is taken from an explicit ``codebase`` / ``codebase_path`` /
+    ``path`` option, or, when neither a target nor a codebase option is given, from
+    an already-pinned ``PENTEST_TARGET_PATH`` (a prior set_codebase). When no live
+    target is supplied but a codebase is, the codebase path BECOMES the effective
+    target so classification ('codebase'), scope, and the start message all treat
+    the run as white-box. Returns ``(effective_target, codebase_path)``; both are
+    '' when the caller gave neither.
+    """
+    target = str(opts.get("target", "") or "").strip()
+    codebase = ""
+    for key in ("codebase", "codebase_path", "path"):
+        v = opts.get(key)
+        if v:
+            codebase = str(v).strip()
+            break
+    if not codebase and not target:
+        codebase = os.environ.get("PENTEST_TARGET_PATH", "").strip()
+    if codebase:
+        codebase = os.path.abspath(codebase)
+    if not target and codebase:
+        target = codebase
+    return target, codebase
+
+
+def _pin_codebase(codebase: str) -> str | None:
+    """Pin ``PENTEST_TARGET_PATH`` to the codebase dir (same effect as
+    session(action='set_codebase')) so semgrep/trufflehog and white-box finding
+    validation resolve against it. Returns an error string if it is not a
+    directory, else None."""
+    if not os.path.isdir(codebase):
+        return (
+            f"REFUSED: codebase path {codebase!r} is not a directory. "
+            "Pass a valid local path in options={'codebase': '/path/to/repo'}."
+        )
+    os.environ["PENTEST_TARGET_PATH"] = codebase
+    log.note(f"codebase target set to {codebase}")
+    return None
+
+
+def _no_target_response() -> str:
+    """No live target AND no codebase — there is nothing to scan."""
+    return "\n".join([
+        "REFUSED: nothing to scan — give a target or a codebase.",
+        "",
+        "The target is OPTIONAL (a white-box codebase review needs none), but a scan",
+        "needs ONE of:",
+        "  • a live target — session(action='start', options={'target': 'https://app.example.com'})",
+        "  • a codebase    — session(action='start', options={'codebase': '/path/to/repo'})",
+        "",
+        "For a grey-box run, pass BOTH (target + codebase), or add source review after",
+        "starting with session(action='set_codebase', options={'path': '/path/to/repo'}).",
+    ])
+
+
 def _do_start(opts):
     # Reconcile with disk FIRST (IMPROVEMENT-PLAN 1.1): a RESPAWNED MCP process has an
     # empty in-memory cache, so without this a re-issued start would see no session and
@@ -348,7 +426,11 @@ def _do_start(opts):
             "Respond via session(action='resume', options={choice: '...', message: '...'}) "
             "before starting a new scan."
         )
-    target = opts.get("target", "")
+    # Target is OPTIONAL — a codebase-only (white-box) scan has no live target. Resolve
+    # the effective target from either a live target or a codebase path (option, or an
+    # already-pinned PENTEST_TARGET_PATH); when only a codebase is given it becomes the
+    # effective target so classification/scope/display treat the run as white-box.
+    target, codebase = _resolve_start_target(opts)
     force_restart = bool(opts.get("force_restart"))
     # Live-scan guard: never silently re-initialise over a running scan. Resume it in
     # place when the same target is re-issued (the respawn case); refuse a different
@@ -360,12 +442,22 @@ def _do_start(opts):
             if target and _norm_target(live.get("target")) != _norm_target(target):
                 return _running_scan_refusal(live, target)
             return _resume_in_place_response(live)
+    # Nothing to scan (no live target AND no codebase) → refuse with guidance rather
+    # than start an empty-target web scan.
+    if not target:
+        return _no_target_response()
+    # White-box: pin the codebase (if one was given) so semgrep/trufflehog and the
+    # finding-validation file:line resolver use it — same effect as a separate
+    # session(action='set_codebase'). A non-directory is a hard error here.
+    if codebase:
+        err = _pin_codebase(codebase)
+        if err:
+            return err
     _prev_complete_attempts, _prev_analysis_passes, _prev_scan_phase = _prior_progress(existing)
     _st._complete_attempts = 0
     _st._analysis_passes = 0
     _st._last_blocker_count = None
     _session_tools_called.clear()
-    target = opts.get("target", "")
 
     # Coverage matrix lifecycle: only reset when the target changes.
     # Same target = keep matrix (resume interrupted scan or view completed results).
@@ -403,6 +495,16 @@ def _do_start(opts):
     # path or an IP range with a web scan. Stored for the dashboard too.
     from core.target_class import classify_target
     classification = classify_target(target)
+    # White-box convenience: a bare codebase PATH passed as the target pins itself, so
+    # semgrep/trufflehog and white-box finding validation resolve against it without a
+    # separate set_codebase call. Only when it's a real directory and nothing is pinned
+    # yet; fail-soft.
+    if (classification.get("kind") == "codebase"
+            and not codebase
+            and not os.environ.get("PENTEST_TARGET_PATH")
+            and os.path.isdir(target)):
+        os.environ["PENTEST_TARGET_PATH"] = os.path.abspath(target)
+        log.note(f"codebase target auto-pinned to {os.path.abspath(target)}")
     _apply_classification_and_resume(
         classification, is_resume,
         _prev_complete_attempts, _prev_analysis_passes, _prev_scan_phase,

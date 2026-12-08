@@ -556,6 +556,43 @@ def test_create_run_with_a_code_folder_starts_a_white_box_scan(monkeypatch, tmp_
     assert "codebase" not in options
 
 
+def test_create_run_code_folder_only_no_target_starts_white_box(monkeypatch, tmp_path):
+    """Target is OPTIONAL: a code folder with no live target starts a white-box scan,
+    with the folder as the effective target."""
+    _configure_db(monkeypatch, tmp_path)
+    code = tmp_path / "app code"
+    code.mkdir()
+    real = orchestrator.os.path.realpath(str(code))
+    captured = {}
+
+    def _capture(args, **kwargs):
+        captured["args"] = [str(a) for a in args]
+        captured["env"] = kwargs["env"]
+        return MagicMock(pid=4321)
+
+    with patch("subprocess.Popen", side_effect=_capture):
+        created = orchestrator.create_run({"depth": "standard", "codebase": str(code)})
+
+    assert created["status"] == "running"
+    workdir = Path(captured["env"]["SMITH_WORKDIR"])
+    # The code folder became the effective target (env + start options) and is recorded.
+    assert captured["env"]["SMITH_RUN_TARGET"] == real
+    assert orchestrator.run_codebase(workdir) == real
+    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    assert options["target"] == real
+    prompt = " ".join(captured["args"])
+    assert "set_codebase" in prompt and "/codebase" in prompt
+
+
+def test_create_run_without_target_or_code_folder_is_rejected(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen") as popen, pytest.raises(ValueError) as err:
+        orchestrator.create_run({"depth": "recon"})
+    assert orchestrator.public_validation_error(err.value) == "target or code folder required"
+    assert popen.call_count == 0
+    assert orchestrator.list_runs() == []
+
+
 def test_a_black_box_run_records_no_code_folder(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
     captured = {}
