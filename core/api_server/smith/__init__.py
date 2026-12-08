@@ -102,6 +102,7 @@ from .progress import (  # noqa: E402,F401
     _scan_progress_snapshot,
     _watchdog_should_escalate_no_progress,
     _escalate_no_progress_hir,
+    _pending_cell_count,
 )
 from .spawn import (  # noqa: E402,F401
     _spawn_source_tag,

@@ -4,7 +4,7 @@
   // the finding detail page). Do NOT redefine them here — the sanitizer's
   // top-level consts would collide across the two <script> scopes.
 
-  const POLL_MS   = 5000;
+  const POLL_MS   = 30000;
   const SEV_ORDER = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
 
   let filter     = 'all';
@@ -903,7 +903,7 @@
         scanDone = false;
         if (s.status === 'running') {
           document.getElementById('status').innerHTML =
-            '<span class="dot"></span>Live · refreshes every 5 s';
+            '<span class="dot"></span>Live · refreshes every 30 s';
         }
       }
 

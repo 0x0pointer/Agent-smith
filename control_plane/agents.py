@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import time
 from pathlib import Path
 
 # The agent CLIs a run can be driven by, in UI order. Kept in sync with
@@ -74,10 +76,122 @@ def _static_models(ids: tuple[str, ...], group: str) -> list[dict]:
     return [{"id": mid, "label": mid, "group": group} for mid in ids]
 
 
+# `opencode models` output is stable for the process lifetime; cache it briefly so
+# repeated /api/agents calls don't re-spawn the CLI (a new provider still appears
+# within the TTL of a dashboard restart or this window).
+_CATALOG_TTL = 300.0
+_catalog_cache: dict = {"ts": 0.0, "ids": []}
+
+
+def _opencode_catalog_ids() -> list[str]:
+    """Every ``provider/model`` id ``opencode models`` knows (the models.dev catalog
+    plus the operator's configured providers). Cached; fail-soft ``[]`` when opencode
+    is not installed, errors, or times out — the config-derived models still stand.
+    """
+    now = time.monotonic()
+    if now - _catalog_cache["ts"] < _CATALOG_TTL and _catalog_cache["ids"]:
+        return list(_catalog_cache["ids"])
+    binary = shutil.which("opencode")
+    if not binary:
+        return []
+    try:
+        proc = subprocess.run([binary, "models"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    ids: list[str] = []
+    for line in proc.stdout.splitlines():
+        s = line.strip()
+        # ids are exactly `provider/model`: one slash, no spaces, no decoration.
+        if s and " " not in s and s.count("/") == 1 and not s.startswith("/") and not s.endswith("/"):
+            ids.append(s)
+    _catalog_cache.update(ts=now, ids=ids)
+    return ids
+
+
+def _opencode_all_models() -> list[dict]:
+    """Config-derived opencode models (accurate local/remote by baseURL) PLUS every
+    other model ``opencode models`` knows. A catalog id already configured keeps its
+    config group; a catalog-only id is ``local`` when its provider is a configured
+    local one, else ``remote`` (the models.dev cloud catalog). Local models first.
+    """
+    config = _opencode_models()
+    have = {m["id"] for m in config}
+    local_providers = {m["id"].split("/", 1)[0] for m in config if m["group"] == "local"}
+    extra: list[dict] = []
+    for mid in _opencode_catalog_ids():
+        if mid in have:
+            continue
+        provider = mid.split("/", 1)[0]
+        group = "local" if provider in local_providers else "remote"
+        extra.append({"id": mid, "label": mid, "group": group})
+    extra.sort(key=lambda m: (m["group"] != "local", m["id"]))
+    return config + extra
+
+
 def default_client() -> str:
     """The client a scan uses when the request names none (``SMITH_WORKER_CLIENT``)."""
     chosen = os.environ.get("SMITH_WORKER_CLIENT", "").strip().lower()
     return chosen if chosen in CLIENTS else "claude"
+
+
+def _list_runs() -> list[dict]:
+    """Prior runs from the control-plane DB, or ``[]`` if it is unavailable.
+
+    Best-effort and isolated here so model enumeration never fails on a DB hiccup
+    (and so tests can stub it)."""
+    try:
+        from core import db as _db
+        return list(_db.list_runs() or [])
+    except Exception:
+        return []
+
+
+def _recent_models_by_client(limit: int = 6) -> dict[str, list[str]]:
+    """Distinct models the operator picked in prior scans, per client, newest first.
+
+    Sourced from the control-plane run history (each run records its ``client`` +
+    ``model`` in its payload), so the wizard can re-offer a model used before even
+    when it is not in the local opencode config. Best-effort: no DB, unreadable
+    rows, or a run with no model → simply contributes nothing.
+    """
+    rows = sorted(
+        _list_runs(),
+        key=lambda r: str((r or {}).get("updated_at") or (r or {}).get("created_at") or ""),
+        reverse=True,
+    )
+    recent: dict[str, list[str]] = {c: [] for c in CLIENTS}
+    seen: dict[str, set] = {c: set() for c in CLIENTS}
+    for r in rows:
+        payload = r.get("payload_json") if isinstance(r, dict) else None
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                continue
+        if not isinstance(payload, dict):
+            continue
+        client = str(payload.get("client") or "").strip().lower()
+        model = str(payload.get("model") or "").strip()
+        if client in recent and model and model not in seen[client] and len(recent[client]) < limit:
+            recent[client].append(model)
+            seen[client].add(model)
+    return recent
+
+
+def _merge_recent(models: list[dict], recent_ids: list[str]) -> list[dict]:
+    """Prepend a ``recent`` group (newest-picked first) and show each recent model
+    once: a recent id that is also a configured/curated model is pulled up into the
+    Recent group and dropped from its Local/Remote group, so the picker has no dupes.
+    A recent id not otherwise known is labelled by its id (we have no nicer name)."""
+    if not recent_ids:
+        return models
+    by_id = {m["id"]: m for m in models}
+    recent = [{"id": mid, "label": (by_id.get(mid) or {}).get("label", mid), "group": "recent"}
+              for mid in recent_ids]
+    rest = [m for m in models if m["id"] not in set(recent_ids)]
+    return recent + rest
 
 
 def list_agents() -> dict:
@@ -88,16 +202,17 @@ def list_agents() -> dict:
     is set up. Model ``group`` is ``local`` or ``remote``.
     """
     models_by_client = {
-        "opencode": _opencode_models(),
+        "opencode": _opencode_all_models(),
         "claude": _static_models(_CLAUDE_MODELS, "remote"),
         "codex": _static_models(_CODEX_MODELS, "remote"),
     }
+    recent = _recent_models_by_client()
     clients = [
         {
             "id": cid,
             "label": _CLIENT_LABELS.get(cid, cid),
             "installed": shutil.which(cid) is not None,
-            "models": models_by_client.get(cid, []),
+            "models": _merge_recent(models_by_client.get(cid, []), recent.get(cid, [])),
         }
         for cid in CLIENTS
     ]

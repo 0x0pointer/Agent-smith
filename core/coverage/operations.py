@@ -28,6 +28,8 @@ from .validation import (
     _validate_artifact,
     _validate_auth_response,
     _validate_finding_link,
+    reclassify_unverified_na,
+    unverified_na_warning,
 )
 
 _CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
@@ -348,7 +350,11 @@ def _find_cell(matrix: list[dict], cell_id: str) -> dict | None:
 # agent_policy_block: the orchestrating agent's own safety classifier stopped the
 # payload client-side, so nothing reached the target (issue #249).
 SKIP_REASONS = {"agent_policy_block", "operator_declined", "out_of_scope",
-                "needs_tooling", "needs_credentials", "rate_limited"}
+                "needs_tooling", "needs_credentials", "rate_limited",
+                # WS-A2: an N/A on a probeable injection class with neither an
+                # app-wide fact basis nor a probe artifact — reclassified from
+                # not_applicable so an unproven claim can't count as addressed.
+                "unverified_na"}
 
 
 def _write_cell_fields(
@@ -359,6 +365,7 @@ def _write_cell_fields(
     artifact_id: str,
     finding_id: str | None,
     reason: str = "",
+    na_basis: str = "",
 ) -> None:
     """Write a closure's fields onto a cell in-place (shared by single + bulk update).
 
@@ -372,6 +379,15 @@ def _write_cell_fields(
     if finding_id:
         cell["finding_id"] = finding_id
     cell["tested_at"] = datetime.now(timezone.utc).isoformat()
+    # na_basis (plan WS-A1): a not_applicable closure the SYSTEM reached from an
+    # app-wide fact (e.g. "SQL-only datastore → NoSQLi inapplicable"). It marks the
+    # N/A as EVIDENCED by that fact (not a hand-waved drain), so it doesn't count as
+    # untooled and the honesty gates treat it as legitimate. Only meaningful on N/A;
+    # cleared on any other status so a reused cell can't carry a stale basis.
+    if status == "not_applicable" and na_basis:
+        cell["na_basis"] = na_basis
+    elif cell.get("na_basis"):
+        cell.pop("na_basis", None)
     # A `skipped` cell records WHY it's a gap (issue #249) — an agent-policy block,
     # declined setup, missing tooling, etc. — so the matrix/report shows it as an
     # explicit gap, not as untested or clean. Reason falls back to a token in notes.
@@ -483,6 +499,15 @@ async def update_cell(
         if gate_reject:
             return gate_reject
 
+        # WS-A2: a bare N/A on a probeable injection class (no fact basis, no artifact)
+        # is reclassified `skipped` — an unproven claim can't count as addressed. The
+        # single-cell path carries no na_basis (only the system sets that via bulk).
+        a2_warn = ""
+        reclass = reclassify_unverified_na(status, cell.get("injection_type", ""), artifact_id, "")
+        if reclass:
+            status, reason = reclass
+            a2_warn = unverified_na_warning(cell_id, cell.get("injection_type", ""))
+
         warning = _integrity_warning_for_status(
             cell_id, cell["status"], status,
             cell.get("injection_type", ""), notes,
@@ -500,18 +525,32 @@ async def update_cell(
                 f"advancing — this is a store/wiring failure, not the target. Do NOT re-test; "
                 f"raise it to the operator via session(action='intervene')."
             )
-        combined = "; ".join(w for w in (warning, repro_warn) if w)
+        combined = "; ".join(w for w in (warning, a2_warn, repro_warn) if w)
         return combined if combined else True
 
 
-def _apply_bulk_cell(cell: dict, upd: dict, warnings: list[str]) -> None:
+def _apply_bulk_cell(cell: dict, upd: dict, warnings: list[str]) -> str:
     """Apply one bulk-update entry to a cell in-place, appending any warnings.
 
     Caller is expected to have already vetted the (artifact, auth, finding-link)
     gates in bulk_update — this only handles the mutation + integrity warning.
+    Returns the EFFECTIVE status written (which differs from ``upd['status']`` when a
+    WS-A2 reclassification downgraded the N/A to `skipped`), so the caller records the
+    real persisted status for the read-back durability check.
     """
     st = upd.get("status", "")
     notes_text = upd.get("notes", "")
+    reason = upd.get("reason", "")
+    na_basis = upd.get("na_basis", "")
+    # WS-A2: reclassify a bare N/A on a probeable injection class to `skipped` (unless
+    # it carries an app-wide fact basis or a probe artifact). A fact-basis structural
+    # closure (na_basis="fact") and a method-basis CSRF-on-GET N/A (na_basis="method")
+    # are exempt — they ARE evidenced.
+    reclass = reclassify_unverified_na(
+        st, cell.get("injection_type", ""), upd.get("artifact_id", ""), na_basis)
+    if reclass:
+        st, reason = reclass
+        warnings.append(unverified_na_warning(cell["id"], cell.get("injection_type", "")))
     warning = _integrity_warning_for_status(
         cell["id"], cell["status"], st,
         cell.get("injection_type", ""), notes_text,
@@ -521,11 +560,12 @@ def _apply_bulk_cell(cell: dict, upd: dict, warnings: list[str]) -> None:
     _write_cell_fields(
         cell, st, notes_text,
         upd.get("tested_by", ""), upd.get("artifact_id", ""), upd.get("finding_id", ""),
-        upd.get("reason", ""),
+        reason, na_basis,
     )
     repro_warn = _reproduction_warning(cell, st)
     if repro_warn:
         warnings.append(repro_warn)
+    return st
 
 
 def _reject_bulk_final_update(
@@ -594,8 +634,8 @@ async def bulk_update(updates: list[dict]) -> dict:
                     warnings.append(f"REJECTED cell {cid}: {rejection}")
                     rejected += 1
                     continue
-            _apply_bulk_cell(cell_map[cid], upd, warnings)
-            applied[cid] = st
+            eff_status = _apply_bulk_cell(cell_map[cid], upd, warnings)
+            applied[cid] = eff_status      # WS-A2 may downgrade N/A -> skipped
             count += 1
         _cov._recount(data)
         _cov._save(data)

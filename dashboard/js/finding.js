@@ -4,7 +4,7 @@
 //  Wrapped in an IIFE; copy buttons use event delegation (no globals needed).
 // ============================================================================
 (function () {
-  const POLL_MS = 5000;
+  const POLL_MS = 30000;
   const shell    = document.querySelector('.dossier-shell');
   const fid      = shell ? shell.getAttribute('data-finding-id') : '';
   const root     = document.getElementById('dossier-root');
@@ -261,7 +261,7 @@
 
     document.title = `${f.title ? f.title.slice(0, 60) : 'Finding'} · Agent-Smith Pentester Platform`;
     if (statusEl) {
-      statusEl.innerHTML = `<span class="dot"></span>Live · refreshes every 5 s`
+      statusEl.innerHTML = `<span class="dot"></span>Live · refreshes every 30 s`
         + (data.archived ? ' · <strong style="color:#faad14">archived</strong>' : '');
     }
 

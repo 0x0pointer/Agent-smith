@@ -464,6 +464,120 @@ def test_stalled_run_raises_operator_hir(repo, monkeypatch, tmp_path):
     assert supervisor._load_state(repo, "run-stall").get("stall_hir_ts")
 
 
+def _seed_output_pending(workdir: Path, findings: int, addressed: int, pending: int) -> None:
+    """Like _seed_output but leaves `pending` cells OPEN — the real stall shape the user
+    hit: findings/addressed frozen while ~1000 cells remain to test."""
+    (workdir / "findings.json").write_text(
+        json.dumps([{"id": f"f{i}"} for i in range(findings)]), encoding="utf-8")
+    matrix = ([{"status": "vulnerable"} for _ in range(addressed)]
+              + [{"status": "pending"} for _ in range(pending)])
+    (workdir / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": matrix}), encoding="utf-8")
+
+
+def test_stalled_run_with_pending_cells_steers_not_pauses(repo, monkeypatch, tmp_path):
+    # The user-reported misfire: output frozen, but cells are STILL OPEN. The answer is
+    # obviously "keep going", so the supervisor must STEER the alive worker (a run-scoped
+    # GO_DEEPER directive) and keep it running — never pause the operator with complete/abort.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-steer")
+    wd = Path(row["workdir"])
+    _seed_output_pending(wd, findings=5, addressed=20, pending=800)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run") as rr, \
+         patch.object(orchestrator, "raise_run_intervention") as hir, \
+         patch("core.steering.steering_queue.add_directive", return_value="steer-1") as steer:
+        assert supervisor.supervise_run(repo, repo.get_run("run-steer"), t0) is None          # arm
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)   # churning, output frozen
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-steer"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action["action"] == "steered_deeper" and action["pending"] == 800
+    steer.assert_called_once()
+    assert steer.call_args.kwargs["run_id"] == "run-steer"
+    assert steer.call_args.kwargs["trigger"] == "SUPERVISOR_STALL_GO_DEEPER"
+    # Kept running: no HIR, no stop, no end, no resume.
+    assert not hir.called and not stop.called and not end.called and not rr.called
+    assert supervisor._load_state(repo, "run-steer").get("stall_steers") == 1
+    assert not _run_intervention(wd)   # nothing raised on the operator
+
+
+def test_stall_kept_alive_when_budget_spent_but_cells_pending(repo, monkeypatch, tmp_path):
+    # The user complaint in full: output frozen AND the GO_DEEPER steer budget is already
+    # spent, but ~800 cells are STILL pending. A complete/skip/abort HIR here asks a question
+    # whose answer is obviously "keep going" — so the supervisor must NOT pause. It keeps the
+    # run alive, re-arms the steer budget, and sends a NON-blocking looping notice instead.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-loop")
+    wd = Path(row["workdir"])
+    _seed_output_pending(wd, findings=5, addressed=20, pending=800)
+    st = supervisor._load_state(repo, "run-loop")
+    st["stall_steers"] = supervisor._STALL_MAX_STEERS      # budget already spent
+    supervisor._save_state(repo, "run-loop", st)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr, \
+         patch.object(orchestrator, "raise_run_intervention") as hir, \
+         patch.object(supervisor, "_notify") as notify, \
+         patch("core.steering.steering_queue.add_directive") as steer:
+        assert supervisor.supervise_run(repo, repo.get_run("run-loop"), t0) is None          # arm
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-loop"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action["state"] == supervisor.WORKING and action["action"] == "stall_looping_kept_alive"
+    assert action["pending"] == 800
+    steer.assert_not_called()                      # budget spent → no steer this window
+    assert not hir.called and not stop.called and not end.called and not rr.called  # NOT paused
+    assert notify.called and notify.call_args.kwargs.get("urgency") == "low"   # non-blocking notice
+    assert notify.call_args.args[2] == "SUPERVISOR_STALL_LOOPING"
+    assert supervisor._load_state(repo, "run-loop").get("stall_steers") == 0    # re-armed
+    assert not _run_intervention(wd)               # nothing raised on the operator
+
+
+def test_stall_raises_hir_only_when_coverage_exhausted(repo, monkeypatch, tmp_path):
+    # The blocking HIR is reserved for GENUINE exhaustion: budget spent AND no pending cells
+    # left (pending <= floor). A run churning with nothing left to test IS the operator's call.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-exhaust")
+    wd = Path(row["workdir"])
+    _seed_output_pending(wd, findings=5, addressed=20, pending=0)   # nothing left to test
+    st = supervisor._load_state(repo, "run-exhaust")
+    st["stall_steers"] = supervisor._STALL_MAX_STEERS
+    supervisor._save_state(repo, "run-exhaust", st)
+    t0 = time.time()
+    _bump_heartbeat(wd, seq=10, ts=t0)
+    with patch.object(orchestrator, "_worker_alive", return_value=True), \
+         patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}), \
+         patch.object(orchestrator, "resume_run"), \
+         patch("core.steering.steering_queue.add_directive") as steer:
+        assert supervisor.supervise_run(repo, repo.get_run("run-exhaust"), t0) is None          # arm
+        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        action = supervisor.supervise_run(
+            repo, repo.get_run("run-exhaust"), t0 + supervisor._STALL_SECONDS + 1)
+    assert action["state"] == supervisor.STALLED and action["action"] == "hir_raised"
+    steer.assert_not_called()
+    assert stop.called
+    assert _run_intervention(wd).get("code") == supervisor.HIR_STALLED_DEPTH
+
+
+def test_pending_cell_count_walks_list_and_dict_matrix(tmp_path):
+    (tmp_path / "coverage_matrix.json").write_text(json.dumps({"matrix": [
+        {"status": "pending"}, {"status": "in_progress"}, {"status": "vulnerable"},
+    ]}), encoding="utf-8")
+    assert supervisor._pending_cell_count(str(tmp_path)) == 2
+    # dict-shaped matrix (the _seed_output form) is walked too.
+    (tmp_path / "coverage_matrix.json").write_text(json.dumps({"matrix": {
+        "c0": {"status": "pending"}, "c1": {"status": "tested_clean"},
+    }}), encoding="utf-8")
+    assert supervisor._pending_cell_count(str(tmp_path)) == 1
+    # unreadable → 0 (fail-soft to the blocking HIR)
+    assert supervisor._pending_cell_count(str(tmp_path / "missing")) == 0
+
+
 def test_running_half_state_with_unresolved_prompt_is_not_recovered(repo, monkeypatch, tmp_path):
     # The desync: the worker flipped status back to 'running' while an operator prompt is
     # still UNRESOLVED and the worker died. Keyed only on status the supervisor would classify

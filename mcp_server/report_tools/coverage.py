@@ -804,15 +804,25 @@ async def _do_coverage_sweep(data, cov):
     max_cells = max(1, min(int(data.get("max_cells", 25) or 25), 60))
     ep_filter = data.get("endpoint_id")
 
+    # WS-A1: before probing, pre-close stack-impossible injection cells N/A with a
+    # fact basis (evidenced) so the model never drains them by hand. Fail-soft no-op
+    # when the stack is unknown.
+    from .coverage_extra import propagate_structural_na
+    struct = await propagate_structural_na(cov)
+
     m = cov.get_matrix()
     eps = {e["id"]: e for e in m.get("endpoints", [])}
     cells = [c for c in m.get("matrix", [])
              if c.get("status") == "pending"
              and c.get("injection_type") in _sweep.SWEEPABLE
              and (not ep_filter or c.get("endpoint_id") == ep_filter)][:max_cells]
+    struct_note = (f" Pre-closed {struct['applied']} stack-impossible cell(s) N/A (fact basis): "
+                   f"{', '.join(sorted(struct.get('ruled_out', {})))}."
+                   if struct.get("applied") else "")
     if not cells:
         return ("Sweep: no pending server-side-sweepable injection cells "
-                "(ssti/xss/cmdi/traversal/sqli). Other types need OOB/diffing/judgment — test those manually.")
+                "(ssti/xss/cmdi/traversal/sqli). Other types need OOB/diffing/judgment — "
+                "test those manually." + struct_note)
 
     closures: list[dict] = []
     candidates: list[dict] = []
@@ -846,7 +856,8 @@ async def _do_coverage_sweep(data, cov):
     # otherwise hand-runs and drops. Fail-soft; appends OOB candidates + a note.
     oob_note = await _sweep_oob_ssrf(target, m, eps, ep_filter, max_cells, candidates)
 
-    return _format_sweep_report(cells, applied, candidates, blocked, inconclusive, oob_note)
+    return _format_sweep_report(cells, applied, candidates, blocked, inconclusive,
+                                (oob_note + struct_note) if oob_note else struct_note.strip())
 
 
 def _phase_a_deepwork_redirect(cov_type: str) -> str:
@@ -1029,7 +1040,7 @@ async def _emit_coverage_event() -> None:
         # a tool ran) AND without legacy tested_by. Keying these counts on
         # artifact_id keeps the QA completion gates satisfiable: a cell closed
         # with a real artifact but empty tested_by is evidenced, not orphaned.
-        from core.coverage import cell_has_test_evidence
+        from core.coverage import cell_has_test_evidence, na_is_evidenced
         await _qlog.append({
             "type":           "COVERAGE",
             "registered":     len(matrix.get("endpoints", [])),
@@ -1038,9 +1049,12 @@ async def _emit_coverage_event() -> None:
             "vulnerable":     meta.get("vulnerable", 0),
             "not_applicable": sum(1 for c in all_cells if c["status"] == "not_applicable"),
             "skipped":        sum(1 for c in all_cells if c["status"] == "skipped"),
+            # WS-A4: an N/A is "untooled" unless backed by a probe artifact or an
+            # app-wide fact/method basis — free-text tested_by no longer counts, so it
+            # can't be used to slip the BULK_MARKING gate.
             "na_untooled":    sum(1 for c in all_cells
                                   if c["status"] == "not_applicable"
-                                  and not cell_has_test_evidence(c)),
+                                  and not na_is_evidenced(c)),
             "untooled":       sum(1 for c in all_cells
                                   if c["status"] in ("tested_clean", "vulnerable")
                                   and not cell_has_test_evidence(c)),

@@ -311,6 +311,68 @@ def test_api_skill_usage_shape(tmp_path, monkeypatch):
     assert data["pentester"]["pending"] == []
 
 
+# ── 7. GET /api/skill-endpoints — which endpoints each skill worked ──────────────
+
+def test_norm_endpoint_normalizes_targets():
+    from core.api_server.routes import skill_usage_routes as sur
+    assert sur._norm_endpoint("http://h:30081/login?x=1") == "h:30081/login"   # query stripped
+    assert sur._norm_endpoint("https://host/a/b?q=1#f") == "host/a/b"
+    assert sur._norm_endpoint("http://h") == "h/"                               # empty path → "/"
+    assert sur._norm_endpoint("  raw-target  ") == "raw-target"                 # trimmed, kept raw
+    assert sur._norm_endpoint("z" * 200) == "z" * 120                           # bounded
+    assert sur._norm_endpoint("") is None and sur._norm_endpoint(None) is None
+    assert sur._norm_endpoint("   ") is None                                   # whitespace-only → None
+
+
+def test_derive_skill_endpoints_interleaves_skill_and_tool():
+    from core.api_server.routes import skill_usage_routes as sur
+    events = [
+        {"type": "TOOL", "ts": "t1", "target": "http://h/recon"},        # before any skill → (recon)
+        {"type": "SKILL", "ts": "t2", "name": "web-exploit"},
+        {"type": "TOOL", "ts": "t3", "target": "http://h/login"},
+        {"type": "TOOL", "ts": "t4", "target": "http://h/login?x=1"},    # same endpoint → 2 calls
+        {"type": "TOOL", "ts": "t5", "target": "http://h/admin"},
+        {"type": "SKILL", "ts": "t6", "name": "web-exploit"},            # re-invoked → invocations=2
+        {"type": "TOOL", "ts": "t7", "target": None},                    # no endpoint → counts, unmapped
+        {"type": "NOTE", "ts": "t8"},                                    # ignored (not SKILL/TOOL)
+    ]
+    res = sur._derive_skill_endpoints(events)
+    assert res["recon_label"] == sur._RECON
+    we = res["by_skill"]["web-exploit"]
+    assert we["invocations"] == 2 and we["tool_calls"] == 4 and we["endpoint_count"] == 2
+    assert we["endpoints"][0] == {"endpoint": "h/login", "calls": 2}     # busiest endpoint first
+    assert res["by_skill"][sur._RECON]["tool_calls"] == 1                # the pre-skill recon call
+    be = {row["endpoint"]: row for row in res["by_endpoint"]}
+    assert be["h/login"]["calls"] == 2 and be["h/login"]["skills"] == ["web-exploit"]
+    assert be["h/recon"]["skills"] == [sur._RECON]
+
+
+def test_api_skill_endpoints_route(tmp_path, monkeypatch):
+    import core.api_server as srv
+    from core.api_server import app
+    ql = tmp_path / "quick_log.json"
+    ql.write_text("\n".join(json.dumps(e) for e in [
+        {"type": "SKILL", "ts": "a", "name": "web-exploit"},
+        {"type": "TOOL", "ts": "b", "target": "http://h/login"},
+    ]), encoding="utf-8")
+    monkeypatch.setattr(srv, "_QUICK_LOG_FILE", ql)
+    r = TestClient(app).get("/api/skill-endpoints")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["by_skill"]["web-exploit"]["endpoints"][0]["endpoint"] == "h/login"
+
+
+def test_api_skill_endpoints_fail_soft(monkeypatch):
+    from core.api_server import app
+    from core.api_server.routes import misc_routes
+    def _boom(_path):
+        raise RuntimeError("quick_log unreadable")
+    monkeypatch.setattr(misc_routes, "_read_jsonl", _boom)
+    r = TestClient(app).get("/api/skill-endpoints")
+    assert r.status_code == 200
+    assert r.json() == {"by_skill": {}, "by_endpoint": [], "recon_label": "(recon)"}
+
+
 def test_host_covered_and_unreachable_are_mutually_exclusive(monkeypatch):
     """Fix 3: a host is NEVER both covered and unreachable. A later reach flips unreachable→covered
     across every host-unit skill that discovered it; a confirmed reach is not downgraded by a later

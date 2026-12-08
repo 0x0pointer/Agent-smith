@@ -20,6 +20,10 @@ SSRF_TEXT = ("SSRF via /upload_profile_picture_url reached https://10.110.32.1:4
 @pytest.fixture
 def danger_session(tmp_path, monkeypatch):
     monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+    # WS-B1 fires an in-flight steer at promotion; keep that write off the real repo
+    # steering file during tests.
+    import core.steering as _steering
+    monkeypatch.setattr(_steering, "_STEERING_FILE", tmp_path / "steering_queue.json")
     scan_session._current = None
     scan_session.start("http://perimeter.test:30081", depth="danger")
     yield
@@ -328,4 +332,47 @@ def test_do_complete_blocks_danger_on_unscanned_hosts(danger_session):
     assert "DEEP-PIVOT" in resp and "reached yet" in resp         # blocked (tunnel-first, no reach)
     for h in ("10.110.32.1", "10.150.0.158"):
         ledger.record_covered("network-assess", h)                # scan each host
-    assert "DEEP-PIVOT" not in _do_complete()                     # deep-pivot block cleared
+    # The deep-pivot host BLOCKER clears once hosts are scanned. (The WS-B1 in-flight
+    # steer fired at promotion persists as a pending directive, so assert the blocker
+    # function itself — not a raw string match on the whole completion output.)
+    assert _deep_pivot_host_blocker() is None                     # deep-pivot block cleared
+
+
+# ── WS-B1 — drive the pivot early (steer at promotion, shared guidance) ────────
+
+def test_deep_pivot_guidance_unreached_leads_with_escape_hatch():
+    g = pivot.deep_pivot_guidance(["10.1.1.1", "10.1.1.2"], reachable=False)
+    assert "NONE reached" in g
+    # The one-probe dead-end escape hatch must come BEFORE the tunnel option, so a
+    # no-shell / NAT foothold can clear the obligation instead of stalling.
+    assert g.index("nc -zv") < g.index("chisel")
+    assert "(a)" in g and "(b)" in g
+
+
+def test_deep_pivot_guidance_reached_says_scan_through():
+    g = pivot.deep_pivot_guidance(["10.1.1.1"], reachable=True)
+    assert "pivot path EXISTS" in g
+    assert "/network-assess" in g
+
+
+def test_promotion_fires_inflight_steer(danger_session, monkeypatch):
+    calls = []
+    from core import steering
+    monkeypatch.setattr(steering.steering_queue, "add_directive",
+                        lambda **kw: calls.append(kw) or "steer-test")
+    promoted = pivot.promote_internal_hosts("SSRF reached pod 10.77.0.9:5000", source="ssrf")
+    assert promoted == ["10.77.0.9"]
+    assert len(calls) == 1
+    assert calls[0]["trigger"] == "DEEP_PIVOT"
+    assert calls[0]["skill"] == "network-assess"
+    assert "DEEP-PIVOT" in calls[0]["message"]
+
+
+def test_blocker_uses_shared_guidance(danger_session):
+    # The completion blocker and the in-flight steer must render identical text.
+    pivot.promote_internal_hosts("SSRF reached pod 10.88.0.9:5000", source="ssrf")
+    blocker = _deep_pivot_host_blocker()
+    assert blocker is not None
+    expected = pivot.deep_pivot_guidance(ledger.host_scan_pending(),
+                                         reachable=pivot.pivot_reachable(scan_session.get()))
+    assert blocker == expected

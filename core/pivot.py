@@ -84,6 +84,50 @@ def pivot_reachable(cur: dict) -> bool:
         return False
 
 
+def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
+    """Shared deep-pivot action text (plan WS-B1) — used BOTH as the in-flight steer
+    fired the moment a host is promoted AND as the completion blocker, so the agent
+    gets the same concrete next step early instead of only hitting it as a wall at
+    `complete`. Leads with the can't-tunnel single-probe escape hatch when nothing is
+    reached yet, so a no-shell / NAT foothold documents the set dead in ONE probe
+    rather than stalling."""
+    shown = ", ".join(pending[:8]) + (f" (+{len(pending) - 8} more)" if len(pending) > 8 else "")
+    if not reachable:
+        return (
+            f"DEEP-PIVOT — {len(pending)} internal host(s) discovered but NONE reached yet: {shown}. "
+            "They sit on the pod/cluster network, reachable only through the foothold — a direct scan "
+            "from Kali WILL time out, so do NOT retry them individually. Do ONE of: "
+            "(a) if no foothold supports a tunnel (no shell / NAT-blocked), probe them ALL in ONE kali "
+            "command (a shell loop: `for h in <hosts>; do nc -zv -w2 $h <port>; done`) — the timeouts "
+            "auto-record every host as a documented dead-end in a single artifact, clearing the pivot "
+            "obligation without a per-host retry loop; or "
+            "(b) stand up a SINGLE pivot — kali: `chisel server` + a client launched via your RCE/SSRF "
+            "foothold, or `ssh -D 1080 user@PIVOT` + proxychains4 — then scan THROUGH it. "
+            "(depth=danger / benchmark only.)"
+        )
+    return (
+        f"DEEP-PIVOT — {len(pending)} discovered internal host(s) not yet scanned: {shown}. "
+        "A pivot path EXISTS (a host was reached), so scan each THROUGH it with /network-assess: "
+        "naabu/nmap top-ports -> httpx -> nuclei, then spider + register endpoints (pass host=) for any "
+        "web service found. A host clears when a scan actually REACHES it; a genuinely unreachable host "
+        "is auto-recorded a documented dead-end and no longer blocks. (depth=danger / benchmark only.)"
+    )
+
+
+def _steer_deep_pivot(new: list[str]) -> None:
+    """Fire the pivot guidance as an in-flight steering directive at promotion time
+    (WS-B1), so the agent drives the pivot NOW instead of discovering the completion
+    wall later. Dedup on code+skill keeps it to one active directive. Fail-soft."""
+    try:
+        from core.steering import RESUME_TESTING, steering_queue
+        steering_queue.add_directive(
+            code=RESUME_TESTING,
+            message=deep_pivot_guidance(new, reachable=pivot_reachable(scan_session.get())),
+            priority="high", skill="network-assess", trigger="DEEP_PIVOT")
+    except Exception:
+        pass
+
+
 def promote_internal_hosts(text: str, source: str = "") -> list[str]:
     """DEEP-PIVOT: promote newly-seen internal hosts in `text` into known_assets
     (ips/domains), record each for per-host scanning in the surface ledger, and open
@@ -129,6 +173,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
         except Exception:
             pass
         _notify_operator_pivot(new, source)
+        _steer_deep_pivot(new)
         return new
     except Exception:
         return []

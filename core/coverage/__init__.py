@@ -205,7 +205,10 @@ from .validation import (  # noqa: E402
     _validate_auth_response,
     _validate_finding_link,
     cell_has_test_evidence,
+    na_is_evidenced,
+    reclassify_unverified_na,
     unregistered_finding_paths,
+    unverified_na_warning,
 )
 from .operations import (  # noqa: E402
     _apply_bulk_cell,
@@ -225,6 +228,7 @@ from .autoclose import (  # noqa: E402
     parse_artifact_headers,
     pick_representative_artifact,
     plan_crosscutting_closures,
+    plan_structural_na_closures,
 )
 
 __all__ = [
