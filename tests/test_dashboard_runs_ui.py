@@ -79,8 +79,13 @@ def test_scan_pages_are_gated_until_a_scan_is_open_but_platform_pages_are_not():
     # Gating is driven by one body class and enforced in switchTab; the pages
     # about all scans stay reachable, the pages of one scan fall back to Home.
     assert "'scan-gated'" in script
-    assert "const _PLATFORM_TABS = ['home', 'sessions', 'all-findings', 'apps', 'knowledge'];" in script
+    # Settings is a cross-scan operator page, so it is in the allow-list too —
+    # otherwise the gate below redirects it to Home while no scan is open.
+    assert "const _PLATFORM_TABS = ['home', 'sessions', 'all-findings', 'apps', 'knowledge', 'settings'];" in script
     assert "if (_cpGated && !_isPlatformTab(name))" in script
+    # The settings tab content carries the class the gate exempts.
+    settings_markup = (REPO_ROOT / "dashboard" / "tabs" / "settings.html").read_text(encoding="utf-8")
+    assert '<div id="tab-settings" class="tab-content tab-platform">' in settings_markup
     assert "body.scan-gated .main > *:not(#scan-bar):not(.tab-platform):not(dialog)" in css
     assert 'body.scan-gated .rail-section[data-group="primary"]' in css
     # Every platform page carries the class the gate exempts.
@@ -182,6 +187,11 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
     assert 'id="tab-btn-settings"' not in platform
     footer = index[index.index('rail-footer'):index.index("</aside>")]
     assert 'id="tab-btn-settings"' in footer and "rail-settings-btn" in footer
+    # …and it MUST be in the platform-tab allow-list, or switchTab's gate redirects
+    # it back to Home while no scan is open (the default gated landing state).
+    sessions_js = _read("js", "sessions.js")
+    platform_tabs_line = sessions_js[sessions_js.index("_PLATFORM_TABS ="):sessions_js.index("_PLATFORM_TABS =") + 160]
+    assert "'settings'" in platform_tabs_line
     # ...then ALL the open scan's pages, flat.
     assert [t for t in ("findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log")
             if f'id="tab-btn-{t}"' in primary] == \
