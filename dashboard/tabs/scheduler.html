@@ -1,0 +1,136 @@
+<!-- ── Tab: Scheduler (platform) ───────────────────────────────────────────────
+     Plan scans ahead; the control plane fires them on time. Views: Year planner,
+     Month, Queue, New schedule. Data from /api/planner + /api/schedules. -->
+<div id="tab-scheduler" class="tab-content tab-platform">
+  <div class="tab-head pf-head-row">
+    <div>
+      <h2>Scheduler</h2>
+      <p>Plan scans ahead and watch the control plane run them on time. Source &amp; CI can queue scans here too.</p>
+    </div>
+    <button type="button" class="btn btn-primary btn-sm" id="sch-new-btn" onclick="schSetView('new')">+ New schedule</button>
+  </div>
+
+  <div class="sch-views" role="tablist" aria-label="Scheduler view">
+    <button class="active" data-v="year" onclick="schSetView('year')">Year</button>
+    <button data-v="month" onclick="schSetView('month')">Month</button>
+    <button data-v="queue" onclick="schSetView('queue')">Queue</button>
+    <button data-v="new" onclick="schSetView('new')">New schedule</button>
+  </div>
+
+  <!-- YEAR -->
+  <div id="sch-view-year">
+    <div class="sch-toolbar">
+      <span class="sch-filter">Year
+        <select id="sch-year" aria-label="Planner year" onchange="schSetYear(this.value)"></select>
+      </span>
+      <div class="sch-legend">
+        <span class="sch-lg"><span class="sch-d manual"></span>Manual</span>
+        <span class="sch-lg"><span class="sch-d recurring"></span>Recurring</span>
+        <span class="sch-lg"><span class="sch-d source"></span>Source / automated</span>
+        <span class="sch-lg"><span class="sch-d running"></span>Running</span>
+        <span class="sch-lg"><span class="sch-d skipped"></span>Skipped</span>
+      </div>
+    </div>
+    <div class="sch-year-grid" id="sch-year-grid"><div class="empty-placeholder">Loading…</div></div>
+  </div>
+
+  <!-- MONTH -->
+  <div id="sch-view-month" hidden>
+    <div class="sch-month-head">
+      <button class="btn btn-sm btn-ghost" onclick="schShiftMonth(-1)" aria-label="Previous month">‹</button>
+      <h3 id="sch-month-title">—</h3>
+      <button class="btn btn-sm btn-ghost" onclick="schShiftMonth(1)" aria-label="Next month">›</button>
+    </div>
+    <div class="sch-mgrid" id="sch-month-grid"></div>
+  </div>
+
+  <!-- QUEUE -->
+  <div id="sch-view-queue" hidden>
+    <div class="sch-toolbar">
+      <span class="sch-filter dim" id="sch-queue-note">Upcoming &amp; recent scheduled scans</span>
+    </div>
+    <div class="sch-q" id="sch-queue-list"></div>
+  </div>
+
+  <!-- NEW -->
+  <div id="sch-view-new" hidden>
+    <form class="sch-form" id="sch-form" onsubmit="return schSubmit(event)">
+      <div class="sch-field full"><label for="sch-f-target">Target</label>
+        <input id="sch-f-target" value="https://staging.example.test" required></div>
+      <div class="sch-field"><label for="sch-f-depth">Depth</label>
+        <select id="sch-f-depth">
+          <option value="recon">Recon</option>
+          <option value="standard" selected>Standard</option>
+          <option value="thorough">Thorough · runs until you stop it</option>
+          <option value="danger">Danger · thorough + internal hosts</option>
+        </select></div>
+      <div class="sch-field"><label for="sch-f-client">Platform</label>
+        <select id="sch-f-client">
+          <option value="">Server default</option>
+          <option value="opencode">opencode</option>
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+        </select></div>
+      <div class="sch-field full"><label for="sch-f-model">Model <span class="sch-hint">(optional — client's default if blank)</span></label>
+        <input id="sch-f-model" placeholder="e.g. claude-opus-5-5 or provider/model"></div>
+      <div class="sch-field"><label for="sch-f-scope">Scope <span class="sch-hint">(comma-separated)</span></label>
+        <input id="sch-f-scope" placeholder="*.example.test"></div>
+      <div class="sch-field"><label for="sch-f-oos">Out of scope</label>
+        <input id="sch-f-oos" placeholder="billing.example.test"></div>
+      <div class="sch-field"><label for="sch-f-cost">Max cost (USD)</label>
+        <input id="sch-f-cost" placeholder="unlimited" inputmode="decimal"></div>
+      <div class="sch-field"><label for="sch-f-time">Max time (min)</label>
+        <input id="sch-f-time" placeholder="unlimited" inputmode="numeric"></div>
+      <div class="sch-field full"><label for="sch-f-label">Label <span class="sch-hint">(optional)</span></label>
+        <input id="sch-f-label" placeholder="e.g. pre-release regression"></div>
+
+      <div class="sch-field full"><label>Schedule</label>
+        <div class="sch-seg" id="sch-seg">
+          <button type="button" class="active" data-s="once" onclick="schSetSched('once')">One-off</button>
+          <button type="button" data-s="repeat" onclick="schSetSched('repeat')">Repeat</button>
+        </div>
+      </div>
+
+      <div class="sch-field" id="sch-f-date-wrap"><label for="sch-f-date">Date (UTC)</label>
+        <input id="sch-f-date" type="date"></div>
+      <div class="sch-field" id="sch-f-time-wrap"><label for="sch-f-starttime">Start time (UTC)</label>
+        <input id="sch-f-starttime" type="time" value="02:00"></div>
+
+      <div class="sch-field" id="sch-f-rec-wrap" hidden><label for="sch-f-rec">Repeats</label>
+        <select id="sch-f-rec" onchange="schRecKind(this.value)">
+          <option value="daily">Daily</option>
+          <option value="weekly" selected>Weekly</option>
+          <option value="monthly">Monthly</option>
+        </select></div>
+      <div class="sch-field" id="sch-f-weekday-wrap" hidden><label for="sch-f-weekday">On</label>
+        <select id="sch-f-weekday">
+          <option value="mon" selected>Monday</option><option value="tue">Tuesday</option>
+          <option value="wed">Wednesday</option><option value="thu">Thursday</option>
+          <option value="fri">Friday</option><option value="sat">Saturday</option><option value="sun">Sunday</option>
+        </select></div>
+      <div class="sch-field" id="sch-f-dom-wrap" hidden><label for="sch-f-dom">Day of month</label>
+        <input id="sch-f-dom" type="number" min="1" max="31" value="1"></div>
+
+      <div class="sch-field"><label for="sch-f-grace">Grace (min) <span class="sch-hint">miss → skip after</span></label>
+        <input id="sch-f-grace" type="number" min="0" value="120"></div>
+      <div class="sch-field"><label for="sch-f-tz">Time zone</label>
+        <input id="sch-f-tz" value="UTC"></div>
+
+      <div id="sch-form-err" class="sch-form-err" hidden></div>
+      <div class="sch-form-foot">
+        <button type="button" class="btn" onclick="schSetView('year')">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="sch-save-btn">Save to planner</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- day overlay -->
+<div class="sch-overlay" id="sch-overlay" onclick="if(event.target===this)schCloseDay()">
+  <div class="sch-sheet">
+    <button class="sch-sheet-close" onclick="schCloseDay()" aria-label="Close">×</button>
+    <h3 id="sch-day-title">Day</h3>
+    <div class="sch-sheet-sub" id="sch-day-sub"></div>
+    <div id="sch-day-items"></div>
+  </div>
+</div>

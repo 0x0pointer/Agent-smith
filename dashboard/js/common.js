@@ -114,6 +114,7 @@
     if (name === 'logs')          pollLogs();
     if (name === 'session-log')   pollSessionLog();
     if (name === 'sessions')      pollSessions();
+    if (name === 'scheduler')     pollScheduler();
   }
 
   // ── Collapsible rail groups ────────────────────────────────────────────────
