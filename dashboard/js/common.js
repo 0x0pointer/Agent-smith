@@ -73,7 +73,7 @@
 
   // ── Tab switching ─────────────────────────────────────────────────────────
   // Order MUST match the .tab-btn DOM order in index.html's sidebar (switchTab maps by index).
-  const TAB_NAMES = ['home', 'all-findings', 'apps', 'knowledge', 'findings', 'coverage', 'skills', 'activity', 'world-model', 'threat-model', 'setup-gates', 'logs', 'session-log', 'sessions'];
+  const TAB_NAMES = ['home', 'scheduler', 'all-findings', 'apps', 'knowledge', 'findings', 'coverage', 'skills', 'activity', 'world-model', 'threat-model', 'setup-gates', 'logs', 'session-log', 'sessions'];
   // (AI Red Team is no longer a tab — AI/LLM findings appear as normal findings.)
 
   function switchTab(name) {

@@ -18,7 +18,7 @@ const _TAB_SEEN_KEY = 'smith_tab_seen';
 const _LOCAL_RUN_ID = 'local';
 // Pages about ALL scans. They stay open when no scan is selected; every other
 // page shows one scan and is locked until one is opened.
-const _PLATFORM_TABS = ['home', 'sessions', 'all-findings', 'apps', 'knowledge'];
+const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge'];
 function _isPlatformTab(name) { return _PLATFORM_TABS.indexOf(name) !== -1; }
 
 function _sessEsc(s) {
