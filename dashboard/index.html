@@ -49,6 +49,7 @@
         <button class="tab-btn" id="tab-btn-all-findings" onclick="switchTab('all-findings')">All findings</button>
         <button class="tab-btn" id="tab-btn-apps" onclick="switchTab('apps')">Apps</button>
         <button class="tab-btn" id="tab-btn-knowledge" onclick="switchTab('knowledge')">Knowledge</button>
+        <button class="tab-btn" id="tab-btn-settings" onclick="switchTab('settings')">Settings</button>
       </div>
     </div>
     <!-- The open scan: its name, and below it the pages scoped to it. With no
@@ -254,6 +255,7 @@
 {% include 'tabs/session-log.html' %}
 {% include 'tabs/timeline.html' %}
 {% include 'tabs/sessions.html' %}
+{% include 'tabs/settings.html' %}
 
 <!-- Shared confirmation dialog (confirmAction() in ux.js). Replaces native
      confirm(), which browsers let users suppress, and the old click-twice buttons. -->
@@ -302,6 +304,7 @@
 <script src="/static/js/sessions.js?v=10"></script>
 <script src="/static/js/platform.js?v=6"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
+<script src="/static/js/settings.js?v=1"></script>
 <script src="/static/js/skills.js?v=2"></script>
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/setup-gates.js?v=6"></script>

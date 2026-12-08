@@ -160,20 +160,10 @@ Set-EnvKey 'AITEST_ANTHROPIC_API_KEY'  'Anthropic API key (sk-ant-...) — Garak
 Set-EnvKey 'AZURE_OPENAI_API_KEY'      'Azure OpenAI key — Garak azure provider'
 
 Write-Host ''
-Write-Host '  Telegram bridge (optional) — HIR / status alerts on your phone.'
-Set-EnvKey 'TELEGRAM_BOT_TOKEN' 'Bot token from @BotFather (format 123456:ABC-...)'
-Set-EnvKey 'TELEGRAM_CHAT_ID'   'Your Telegram chat ID — only this chat is allowlisted'
-
-Write-Host ''
-Write-Host '  Slack bridge (optional)'
-Set-EnvKey 'SLACK_WEBHOOK_URL' 'Slack incoming webhook URL — https://hooks.slack.com/...'
-
-Write-Host ''
-Write-Host '  Discord bridge (optional)'
-Set-EnvKey 'DISCORD_WEBHOOK_URL' 'Discord webhook URL — https://discord.com/api/webhooks/...'
-
-Write-Host ''
-Set-EnvKey 'STATUS_UPDATE_INTERVAL_MINUTES' 'Status update interval (default 30; 0 disables)'
+Write-Host '  Alert channels (Telegram / Slack / Discord) and periodic status pings are'
+Write-Host '  now configured in the dashboard — no need to set them up here.'
+Write-Host '  Open the dashboard (smith start → :7777) → Settings to add a bot token or'
+Write-Host '  webhook, then send a test alert to confirm delivery. Change them any time.'
 
 # ── Docker images ────────────────────────────────────────────────────────────
 #

@@ -1,0 +1,119 @@
+<!-- ── Tab: Settings (platform) ─────────────────────────────────────────────── -->
+<!-- Operator settings: the alert sinks (Telegram / Slack / Discord) and the
+     periodic status-update interval that used to be prompted for by the
+     installer. Rendered + saved by settings.js against /api/settings/*.
+     Secrets are shown masked; leave a secret field blank to keep the stored one. -->
+<div id="tab-settings" class="tab-content tab-platform">
+  <div class="tab-head">
+    <h2>Settings</h2>
+    <p>Alert channels and status pings for every scan. Configured here instead of during install — change them any time, then send a test to confirm delivery.</p>
+  </div>
+
+  <div id="settings-output" class="settings-wrap">
+
+    <!-- Telegram ──────────────────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-tg-title">
+      <div class="settings-card-head">
+        <h3 id="set-tg-title" class="settings-card-title">Telegram</h3>
+        <label class="settings-toggle">
+          <input type="checkbox" id="set-tg-enabled" onchange="settingsSyncChannel('telegram')">
+          <span>Enabled</span>
+        </label>
+      </div>
+      <p class="settings-card-hint">
+        HIR / scan-complete / status alerts to a Telegram chat. In Telegram: @BotFather → <code>/newbot</code> for the token;
+        message your bot, then open <code>api.telegram.org/bot&lt;TOKEN&gt;/getUpdates</code> for the chat ID.
+      </p>
+      <div class="settings-fields" data-channel-fields="telegram">
+        <label class="scan-field">
+          <span>Bot token</span>
+          <input type="password" id="set-tg-token" autocomplete="off" spellcheck="false"
+                 placeholder="123456:ABC-DEF…">
+        </label>
+        <label class="scan-field">
+          <span>Chat ID</span>
+          <input type="text" id="set-tg-chat" autocomplete="off" spellcheck="false"
+                 placeholder="e.g. 123456789 (negative for a group)">
+        </label>
+      </div>
+      <div class="settings-card-foot">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="settingsTest('telegram')">Send test alert</button>
+        <span class="settings-test-result" id="set-tg-test"></span>
+      </div>
+    </section>
+
+    <!-- Slack ─────────────────────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-slack-title">
+      <div class="settings-card-head">
+        <h3 id="set-slack-title" class="settings-card-title">Slack</h3>
+        <label class="settings-toggle">
+          <input type="checkbox" id="set-slack-enabled" onchange="settingsSyncChannel('slack')">
+          <span>Enabled</span>
+        </label>
+      </div>
+      <p class="settings-card-hint">
+        Same alerts in a Slack channel. In Slack: create an app → Incoming Webhooks → Add to Workspace → copy the webhook URL.
+      </p>
+      <div class="settings-fields" data-channel-fields="slack">
+        <label class="scan-field">
+          <span>Webhook URL</span>
+          <input type="password" id="set-slack-url" autocomplete="off" spellcheck="false"
+                 placeholder="https://hooks.slack.com/services/…">
+        </label>
+      </div>
+      <div class="settings-card-foot">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="settingsTest('slack')">Send test alert</button>
+        <span class="settings-test-result" id="set-slack-test"></span>
+      </div>
+    </section>
+
+    <!-- Discord ───────────────────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-discord-title">
+      <div class="settings-card-head">
+        <h3 id="set-discord-title" class="settings-card-title">Discord</h3>
+        <label class="settings-toggle">
+          <input type="checkbox" id="set-discord-enabled" onchange="settingsSyncChannel('discord')">
+          <span>Enabled</span>
+        </label>
+      </div>
+      <p class="settings-card-hint">
+        Same alerts in a Discord channel. In Discord: channel settings → Integrations → Webhooks → New Webhook → copy the URL.
+      </p>
+      <div class="settings-fields" data-channel-fields="discord">
+        <label class="scan-field">
+          <span>Webhook URL</span>
+          <input type="password" id="set-discord-url" autocomplete="off" spellcheck="false"
+                 placeholder="https://discord.com/api/webhooks/…">
+        </label>
+      </div>
+      <div class="settings-card-foot">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="settingsTest('discord')">Send test alert</button>
+        <span class="settings-test-result" id="set-discord-test"></span>
+      </div>
+    </section>
+
+    <!-- Status pings ──────────────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-status-title">
+      <div class="settings-card-head">
+        <h3 id="set-status-title" class="settings-card-title">Periodic status updates</h3>
+      </div>
+      <p class="settings-card-hint">
+        A short scan summary sent to every enabled channel. Counts only — no target, no finding titles.
+        <strong>0</strong> disables. Takes effect on the next dashboard restart.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field settings-field-narrow">
+          <span>Interval <em>minutes</em></span>
+          <input type="number" id="set-status-interval" min="0" step="1" inputmode="numeric"
+                 placeholder="30">
+        </label>
+      </div>
+    </section>
+
+  </div>
+
+  <div class="settings-actions">
+    <button type="button" class="btn btn-primary" id="set-save-btn" onclick="settingsSave()">Save settings</button>
+    <span class="settings-save-status" id="set-save-status" role="status"></span>
+  </div>
+</div>

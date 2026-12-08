@@ -3840,3 +3840,30 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); line-height:1; }
     @media (max-width:1100px){ .theme-toggle-btn { font-size:0; gap:0; padding:0.45rem 0; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
     @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
+
+/* ── Settings tab (operator: alert channels + status pings) ─────────────────── */
+.settings-wrap { display: grid; gap: var(--sp-5); max-width: 720px; }
+.settings-card {
+  background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: var(--r-lg); padding: var(--sp-5);
+}
+.settings-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.settings-card-title { font-family: var(--font-display); font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0; }
+.settings-card-hint { margin: var(--sp-2) 0 var(--sp-4); font-size: var(--fs-xs); line-height: 1.5; color: var(--text-dim); }
+.settings-card-hint code { font-family: var(--font-mono); font-size: 0.85em; color: var(--text-muted);
+  background: var(--bg-raised); padding: 0.05rem 0.3rem; border-radius: var(--r-sm); }
+.settings-toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: var(--fs-xs);
+  font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); cursor: pointer; }
+.settings-toggle input { width: auto; cursor: pointer; }
+.settings-fields { display: grid; gap: var(--sp-4); }
+.settings-fields.is-disabled { opacity: 0.45; }
+.settings-field-narrow { max-width: 180px; }
+.settings-card-foot { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); flex-wrap: wrap; }
+.settings-test-result { font-size: var(--fs-xs); color: var(--text-dim); }
+.settings-test-result.is-ok  { color: var(--green); }
+.settings-test-result.is-err { color: var(--danger); }
+.settings-actions { display: flex; align-items: center; gap: var(--sp-4); margin-top: var(--sp-5); max-width: 720px; flex-wrap: wrap; }
+.settings-save-status { font-size: var(--fs-xs); line-height: 1.5; color: var(--text-dim); }
+.settings-save-status.is-ok  { color: var(--green); }
+.settings-save-status.is-err { color: var(--danger); }
+.settings-card .scan-field.has-error input { border-color: var(--danger); outline-color: var(--danger); }
