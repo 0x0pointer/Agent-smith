@@ -203,14 +203,26 @@ def _sanitize_history(raw: list) -> list[dict]:
 
 
 def _compact_target(target: str) -> str:
-    """A short, glanceable form of the target for the alert's first line:
-    scheme and trailing slash stripped, truncated so the title stays readable."""
-    compact = target
-    for pre in ("https://", "http://"):
-        if compact.startswith(pre):
-            compact = compact[len(pre):]
-            break
-    compact = compact.rstrip("/")
+    """A short, glanceable form of the target for the alert's first line.
+
+    For a URL: scheme and trailing slash stripped (host[:port]/path). For a
+    local codebase path (white-box run): just the basename — the meaningful
+    part — rather than a long absolute path front-truncated into noise.
+    Truncated either way so the title line stays readable.
+    """
+    compact = target.strip()
+    if not compact:
+        return ""
+    if "://" not in compact and compact[0] in ("/", "~", "."):
+        base = compact.rstrip("/").rsplit("/", 1)[-1]
+        if base:
+            compact = base
+    else:
+        for pre in ("https://", "http://"):
+            if compact.startswith(pre):
+                compact = compact[len(pre):]
+                break
+        compact = compact.rstrip("/")
     return (compact[:47] + "…") if len(compact) > 48 else compact
 
 

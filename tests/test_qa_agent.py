@@ -609,6 +609,24 @@ async def test_cycle_writes_qa_state_with_deterministic_alert(tmp_path, monkeypa
     assert "history" in data
 
 
+def test_compact_target_forms():
+    from core.qa_agent.daemon import _compact_target, _scan_descriptor
+    # URL: scheme + trailing slash stripped.
+    assert _compact_target("http://localhost:5000/") == "localhost:5000"
+    assert _compact_target("https://api.example.com/v1") == "api.example.com/v1"
+    # Local codebase path: basename, not a front-truncated absolute path.
+    assert _compact_target("/Users/jay/Documents/Null/nullbox-go") == "nullbox-go"
+    assert _compact_target("~/code/my-service/") == "my-service"
+    assert _compact_target("") == ""
+    # Descriptor wires the compact target into the title and the full target
+    # + run_id into the body header.
+    suffix, header = _scan_descriptor({
+        "target": "/Users/jay/Documents/Null/nullbox-go",
+        "run_id": "run-1f8f05f3", "depth": "danger"})
+    assert suffix == " · nullbox-go"
+    assert header == "🔎 /Users/jay/Documents/Null/nullbox-go · run-1f8f05f3 · danger"
+
+
 @pytest.mark.asyncio
 async def test_cycle_notification_tags_alert_with_run(tmp_path, monkeypatch):
     """A high-urgency QA alert carries this run's target + run_id, so an operator
