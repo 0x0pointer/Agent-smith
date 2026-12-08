@@ -107,8 +107,31 @@ _STALL_SECONDS = _int_env("SMITH_SUPERVISOR_STALL_SECONDS", 2700)             # 
 # a silent hard stop (the operator decides). This is the backstop behind THAT: a stall HIR
 # left UNANSWERED for this long is hard-stopped, so an unattended run can't sit paused forever.
 _STALL_HIR_GRACE = _int_env("SMITH_SUPERVISOR_STALL_HIR_GRACE", 3600)         # 60 min
+# Capability-honest escalation: when output is frozen but coverage cells are STILL PENDING,
+# the answer is obviously "keep going", not an operator decision — so the supervisor first
+# STEERS the alive worker back to the open cells (a run-scoped GO_DEEPER directive its MCP
+# server injects on the next tool call) and rebases the stall timer, rather than pausing with
+# a complete/skip/abort HIR. Only after this many consecutive steers fail to move output — or
+# when NO cell is left to test (coverage genuinely exhausted) — does the HIR fire. This removes
+# the "why ask me, there are still open cells?" pause the operator kept answering GO_DEEPER to.
+_STALL_MAX_STEERS = _int_env("SMITH_SUPERVISOR_STALL_MAX_STEERS", 3)
+# When the GO_DEEPER steer budget is spent but coverage still has real pending work, the
+# honest state is "the worker (often a weak local model) is LOOPING unproductively", NOT
+# "the operator must make a complete/skip/abort decision". The operator keeps answering
+# GO_DEEPER to exactly that question — so while cells remain, do NOT pause them. Keep the
+# run alive, re-arm the steer budget so the worker keeps getting nudged, and tell the
+# operator ONCE per cooldown (a NON-blocking, low-urgency notice) that the run is looping
+# with N cells pending, so they can switch the model or Complete at their leisure. The
+# blocking HIR is reserved for genuine coverage EXHAUSTION: pending <= this floor (default
+# 0 → pause only when there is truly nothing left to test).
+_STALL_PENDING_FLOOR = _int_env("SMITH_SUPERVISOR_STALL_PENDING_FLOOR", 0)
+# Don't re-notify the operator about a looping-but-alive run more often than this.
+_STALL_LOOP_NOTICE_COOLDOWN = _int_env("SMITH_SUPERVISOR_STALL_LOOP_NOTICE_COOLDOWN", 3600)  # 60 min
 # Coverage cell statuses that count as "addressed" (real work done on the cell).
 _ADDRESSED_STATUSES = frozenset({"vulnerable", "tested_clean", "not_applicable", "skipped"})
+# Statuses that mean a cell is still OPEN to autonomous testing — the signal that an
+# output-frozen stall is self-resolvable work, not a dead end for the operator.
+_PENDING_STATUSES = frozenset({"pending", "in_progress"})
 
 # The intervention code the stall-breaker raises (distinguishes OUR HIR from a stuck/scope one).
 HIR_STALLED_DEPTH = "HIR_STALLED_DEPTH"
@@ -197,6 +220,89 @@ def _count_addressed_cells(node: object) -> int:
         for v in node:
             n += _count_addressed_cells(v)
     return n
+
+
+def _count_pending_cells(node: object) -> int:
+    """Count coverage cells still OPEN to testing (pending/in_progress) anywhere in the
+    matrix tree — the same walk as _count_addressed_cells, so it handles both the list
+    and dict matrix shapes. >0 means an output stall is self-resolvable testing work."""
+    n = 0
+    if isinstance(node, dict):
+        status = node.get("status")
+        if isinstance(status, str):
+            return 1 if status in _PENDING_STATUSES else 0
+        for v in node.values():
+            n += _count_pending_cells(v)
+    elif isinstance(node, list):
+        for v in node:
+            n += _count_pending_cells(v)
+    return n
+
+
+def _pending_cell_count(workdir: str) -> int:
+    """Open (pending/in_progress) cells in the run's coverage matrix, or 0 if unreadable.
+
+    Fail-soft on 0 (unreadable → fall back to the blocking HIR, the safe old behaviour),
+    so a transient read error never silences the operator pause. Mirrors
+    _output_progress_sig's read of the same file."""
+    try:
+        with open(os.path.join(workdir, "coverage_matrix.json"), encoding="utf-8") as fh:
+            cov = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    return _count_pending_cells(cov.get("matrix", cov) if isinstance(cov, dict) else cov)
+
+
+def _steer_stalled_deeper(run_id: str, pending: int, findings_n: int, cells_n: int) -> bool:
+    """Inject a run-scoped GO_DEEPER steer for an alive-but-output-frozen worker that still
+    has open coverage, so it keeps going instead of pausing the operator. The run's MCP
+    server delivers the directive on the worker's next tool call. Returns True if queued.
+
+    force=True so each new stall window SUPERSEDES the prior steer (one active directive,
+    not a growing pile). Fail-soft: any error returns False and the caller pauses as before.
+    """
+    try:
+        from core.steering import steering_queue, RESUME_TESTING
+    except Exception:
+        return False
+    msg = (
+        f"[AUTONOMOUS] You've kept making tool calls but filed no new finding and closed no "
+        f"new coverage cell (held at {findings_n} findings / {cells_n} addressed), yet "
+        f"{pending} cell(s) are still PENDING — that is testable work, not a dead end, so do "
+        "NOT stop or wait for the operator. Close the open cells: fastest is "
+        "report(action='coverage', type='sweep') to server-probe and auto-close the injection "
+        "cells, then test the rest and close each with its artifact_id. If a cell is genuinely "
+        "blocked on operator-only input (credentials/scope), record it with "
+        "session(action='wishlist_add') and move on. Use session(action='intervene') only if "
+        "you truly cannot proceed without a human."
+    )
+    try:
+        return bool(steering_queue.add_directive(
+            code=RESUME_TESTING, message=msg, priority="high", skill=None,
+            trigger="SUPERVISOR_STALL_GO_DEEPER", force=True, run_id=run_id))
+    except Exception:
+        return False
+
+
+def _notify_stall_looping(state: dict, run_id: str, model: str, pending: int,
+                          findings_n: int, cells_n: int, now: float) -> None:
+    """Tell the operator — NON-blocking — that an output-frozen run with pending cells is
+    being kept alive and auto-steered, not paused. Throttled to one notice per
+    _STALL_LOOP_NOTICE_COOLDOWN so a long loop doesn't spam. No HIR, no stop: the operator
+    is informed, never gated, while there is still testable coverage (see _maybe_pause_stalled).
+    """
+    last = float(state.get("last_loop_notice_ts") or 0.0)
+    if now - last < _STALL_LOOP_NOTICE_COOLDOWN:
+        return
+    state["last_loop_notice_ts"] = now
+    _notify(
+        "Scan looping — no action needed",
+        f"Run {run_id} has kept making tool calls without a new finding or closed cell "
+        f"(held at {findings_n} findings / {cells_n} cells) while {pending} coverage cell(s) "
+        "are still pending. It's being auto-steered to keep testing and is NOT paused — no "
+        f"decision needed. For faster progress you can switch its model ({model}) to a "
+        "stronger one from the dashboard, or Complete the run to accept the current coverage.",
+        "SUPERVISOR_STALL_LOOPING", urgency="low")
 
 
 def _output_progress_sig(workdir: str) -> tuple | None:
@@ -299,10 +405,10 @@ def _save_state(repo, run_id: str, state: dict) -> None:
         _log.debug("supervisor: could not save state for %s", run_id, exc_info=True)
 
 
-def _notify(title: str, body: str, code: str) -> None:
+def _notify(title: str, body: str, code: str, urgency: str = "high") -> None:
     try:
         from core import notifiers as _nfr
-        _nfr.notify(title=title, body=body, urgency="high", code=code)
+        _nfr.notify(title=title, body=body, urgency=urgency, code=code)
     except Exception:
         pass
 
@@ -569,10 +675,43 @@ def _maybe_pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
     if first or advanced:
         state["last_output_sig"] = list(sig)
         state["last_output_ts"] = now
+        if advanced:
+            state.pop("stall_steers", None)   # output moved → the steer worked; fresh budget
         return None
     frozen_for = now - float(state.get("last_output_ts") or now)
     if in_flight_age is None and tuple(sig) != (0, 0) and frozen_for >= _STALL_SECONDS:
-        return _pause_stalled(repo, run_id, row, state, alive, now, frozen_for, sig)
+        # Output is frozen on an alive, churning worker.
+        pending = _pending_cell_count(workdir)
+        findings_n, cells_n = (tuple(sig) + (0, 0))[:2]
+        # Coverage genuinely EXHAUSTED (nothing left to test) → the run churning with no
+        # work left IS the operator's call: pause on the complete/skip/abort HIR.
+        if pending <= _STALL_PENDING_FLOOR:
+            return _pause_stalled(repo, run_id, row, state, alive, now, frozen_for, sig)
+        # Real pending work remains → NEVER pause the operator (the answer is obviously "keep
+        # going"). First preference: STEER the alive worker back to the open cells while the
+        # budget lasts (its MCP server injects the GO_DEEPER directive on the next tool call).
+        steers = int(state.get("stall_steers") or 0)
+        if steers < _STALL_MAX_STEERS and _steer_stalled_deeper(run_id, pending, findings_n, cells_n):
+            state["stall_steers"] = steers + 1
+            state["last_output_ts"] = now         # rebase the stall window for the next cycle
+            _log.info("supervisor: steered stalled run %s GO_DEEPER (%d pending cells, "
+                      "steer #%d) instead of pausing — %dmin frozen at %s findings / %s cells",
+                      run_id, pending, steers + 1, int(frozen_for // 60), findings_n, cells_n)
+            return {"run_id": run_id, "state": WORKING, "action": "steered_deeper",
+                    "pending": pending, "steer": steers + 1}
+        # Budget spent (repeated GO_DEEPER steers didn't move output) but cells still pending —
+        # the worker is LOOPING, not finished. Keep it ALIVE, re-arm a fresh steer budget, rebase
+        # the window, and tell the operator ONCE per cooldown (non-blocking). Do NOT raise the
+        # blocking HIR: a complete/skip/abort question whose answer is "keep going, there's work
+        # left" is exactly the pause the operator kept dismissing.
+        model = str(_read_run_session(workdir).get("model") or row.get("model") or "the worker model")
+        _notify_stall_looping(state, run_id, model, pending, findings_n, cells_n, now)
+        state["stall_steers"] = 0                 # re-arm: keep nudging on the next window
+        state["last_output_ts"] = now
+        _log.info("supervisor: run %s looping with %d pending cells after steer budget spent "
+                  "— kept alive (non-blocking notice), not paused", run_id, pending)
+        return {"run_id": run_id, "state": WORKING, "action": "stall_looping_kept_alive",
+                "pending": pending}
     return None
 
 
@@ -596,6 +735,7 @@ def _pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
     # re-pausing the run before it has produced anything.
     state.pop("last_output_sig", None)
     state.pop("last_output_ts", None)
+    state.pop("stall_steers", None)      # resumed run re-arms a fresh steer budget
     state["stalled"] = True
     state["last_restart_ts"] = now
 

@@ -815,9 +815,14 @@ class TestWatchdogNoProgressBackoff:
         api._watchdog_should_escalate_no_progress()      # changed → count 0
         assert api.smith._watchdog_no_progress_count == 0
 
-    def test_escalate_triggers_hir_and_notifies_and_resets(self, monkeypatch):
+    def test_escalate_triggers_hir_when_coverage_exhausted(self, monkeypatch):
+        # Capability-honest: the blocking HIR fires only when nothing is left to test
+        # (0 pending cells) and the worker is NOT infra-blocked — then complete/guide/
+        # abort is genuinely the operator's decision.
         monkeypatch.setattr(api.smith, "_watchdog_no_progress_count", 3)
         monkeypatch.setattr(api.smith, "_watchdog_last_progress", (1, 5))
+        monkeypatch.setattr(api.smith, "_last_spawn_failure", "", raising=False)
+        monkeypatch.setattr(api.smith, "_pending_cell_count", lambda: 0)
         with patch("core.session.trigger_intervention") as mock_hir, \
              patch("core.notifiers.notify") as mock_notify:
             api._escalate_no_progress_hir()
@@ -826,6 +831,61 @@ class TestWatchdogNoProgressBackoff:
         # Globals reset so a resolved HIR starts the backoff clean.
         assert api.smith._watchdog_no_progress_count == 0
         assert api.smith._watchdog_last_progress is None
+
+    def test_escalate_autoresolves_go_deeper_when_cells_pending(self, monkeypatch):
+        # The user-reported misfire: respawns made no progress but cells are STILL OPEN.
+        # The answer is obviously "keep going", so we must NOT pause the operator — steer
+        # GO_DEEPER and reset the counter so the autonomous respawn loop continues.
+        monkeypatch.setattr(api.smith, "_watchdog_no_progress_count", 3)
+        monkeypatch.setattr(api.smith, "_watchdog_last_progress", (1, 5))
+        monkeypatch.setattr(api.smith, "_last_spawn_failure", "", raising=False)
+        monkeypatch.setattr(api.smith, "_pending_cell_count", lambda: 42)
+        with patch("core.session.trigger_intervention") as mock_hir, \
+             patch("core.steering.steering_queue.add_directive") as mock_directive, \
+             patch("core.notifiers.notify"):
+            api._escalate_no_progress_hir()
+        mock_hir.assert_not_called()                     # no blocking pause
+        mock_directive.assert_called_once()              # autonomous GO_DEEPER steer
+        assert mock_directive.call_args.kwargs["trigger"] == "NO_PROGRESS_GO_DEEPER"
+        # Counter reset so the watchdog respawns again instead of staying wedged.
+        assert api.smith._watchdog_no_progress_count == 0
+        assert api.smith._watchdog_last_progress is None
+
+    def test_escalate_hir_when_blocked_even_with_pending_cells(self, monkeypatch):
+        # An infra launch block (usage/credit/auth/disk) is a real dead end even with
+        # cells open — the worker can't run — so it must still pause with the REAL cause,
+        # never be auto-resolved into a futile respawn loop.
+        monkeypatch.setattr(api.smith, "_watchdog_no_progress_count", 3)
+        monkeypatch.setattr(api.smith, "_watchdog_last_progress", (1, 5))
+        monkeypatch.setattr(api.smith, "_last_spawn_failure",
+                            "write error: no space left on device", raising=False)
+        monkeypatch.setattr(api.smith, "_pending_cell_count", lambda: 99)
+        with patch("core.session.trigger_intervention") as mock_hir, \
+             patch("core.steering.steering_queue.add_directive") as mock_directive, \
+             patch("core.notifiers.notify"):
+            api._escalate_no_progress_hir()
+        assert mock_hir.call_args.kwargs["code"] == "HIR_NO_PROGRESS"
+        assert "disk space" in mock_hir.call_args.kwargs["situation"]
+        mock_directive.assert_not_called()
+
+    def test_classify_spawn_failure_detects_disk(self):
+        from core.api_server.smith import progress
+        kind, remedy = progress._classify_spawn_failure("OSError: [Errno 28] No space left on device")
+        assert kind == "disk"
+        assert "disk space" in remedy
+        # A subscription-usage block is still classified as usage, not disk.
+        assert progress._classify_spawn_failure("usage limit reached")[0] == "usage"
+
+    def test_pending_cell_count_reads_matrix(self, tmp_path, monkeypatch):
+        cov = tmp_path / "coverage.json"
+        cov.write_text(json.dumps({"matrix": [
+            {"status": "pending"}, {"status": "in_progress"}, {"status": "pending"},
+            {"status": "tested_clean"}, {"status": "not_applicable"},  # not counted
+        ]}))
+        monkeypatch.setattr(api, "_COVERAGE_FILE", cov)
+        assert api._pending_cell_count() == 3
+        monkeypatch.setattr(api, "_COVERAGE_FILE", tmp_path / "missing.json")
+        assert api._pending_cell_count() == 0     # fail-soft
 
     @pytest.mark.asyncio
     async def test_respawn_flow_escalates_instead_of_spawning_at_cap(self, monkeypatch):

@@ -59,10 +59,34 @@ def _watchdog_should_escalate_no_progress() -> bool:
     return _smith._watchdog_no_progress_count >= _WATCHDOG_MAX_NO_PROGRESS
 
 
+def _pending_cell_count() -> int:
+    """Number of coverage cells still OPEN to autonomous testing (pending / in_progress).
+
+    >0 means a no-progress respawn run is self-resolvable work, not a dead end that
+    needs the operator. Fail-soft: any read error returns 0, which falls back to the
+    blocking HIR (the safe / old behaviour) rather than silently looping forever.
+    Mirrors _scan_has_pending_cells()'s status set so the two agree on 'work remains'.
+    """
+    import json
+    try:
+        cov = json.loads(_api._COVERAGE_FILE.read_text())
+    except Exception:
+        return 0
+    return sum(1 for c in cov.get("matrix", [])
+               if c.get("status") in ("pending", "in_progress"))
+
+
 def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:
     """If ``reason`` (a failed respawn's own exit line) indicates a billing / usage /
-    auth block rather than a stuck agent, return (kind, operator-facing remedy)."""
+    auth / disk block rather than a stuck agent, return (kind, operator-facing remedy)."""
     r = (reason or "").lower()
+    # Disk FIRST — a "disk quota exceeded" line would otherwise match the broad
+    # "quota" usage pattern below and be mislabelled a subscription-usage block.
+    if any(p in r for p in ("no space left", "enospc", "disk full", "disk quota",
+                            "out of disk", "write error")):
+        return ("disk", "The machine is out of disk space, so the agent can't persist "
+                "findings/coverage (writes fail or truncate, which looks like 'no progress'). "
+                "Free space on the volume holding the run workspace, then resume.")
     if any(p in r for p in ("out of extra usage", "usage limit", "usage_limit",
                             "rate limit", "rate_limit", "429", "quota")):
         return ("usage", "Your Claude subscription hit its usage limit. Wait for the "
@@ -79,11 +103,61 @@ def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:
     return None
 
 
+def _autoresolve_go_deeper(n: int, pending: int) -> None:
+    """Non-blocking GO_DEEPER steer: the no-progress respawn run still has testable
+    coverage open, so keep going autonomously instead of pausing the operator with a
+    complete/abort/deeper question whose answer is obviously 'keep going'. Fail-soft."""
+    try:
+        from core.steering import steering_queue, RESUME_TESTING
+        steering_queue.add_directive(
+            code=RESUME_TESTING,
+            message=(
+                f"[AUTONOMOUS] The last {n} respawns closed no cells and filed no findings, "
+                f"but {pending} coverage cell(s) are still PENDING — that is testable work, "
+                "not a dead end. Resume and close them: call session(action='recovery'), then "
+                "test the pending cells (close each with its artifact_id). If every remaining "
+                "cell is genuinely blocked on something only the operator can provide "
+                "(credentials / scope), record it with session(action='wishlist_add') and call "
+                "session(action='intervene') — otherwise keep testing."
+            ),
+            priority="high", skill=None, trigger="NO_PROGRESS_GO_DEEPER",
+        )
+    except Exception:
+        pass
+    # One low-urgency heads-up with a FIXED body so the notifier's (code, body) dedup
+    # collapses a burst into a single alert — the operator learns the watchdog is
+    # auto-continuing without being pinged on every cycle.
+    try:
+        from core import notifiers as _nfr
+        _nfr.notify(
+            title="Smith auto-continuing (coverage still open)",
+            body=("Respawns made no new findings/cells, but testable cells remain — the watchdog "
+                  "is steering the scan to keep going instead of pausing for you."),
+            urgency="low", code="WATCHDOG_NO_PROGRESS_AUTO",
+        )
+    except Exception:
+        pass
+
+
 def _escalate_no_progress_hir() -> None:
-    """Pause the scan for a human instead of respawning into the same dead end."""
+    """Escalate a futile respawn run — but only pause the operator for a genuine
+    DECISION. Capability-honest: when the worker launches fine AND testable coverage
+    still remains, 'closed no cells' is self-resolvable work, so steer GO_DEEPER and
+    let the autonomous respawn loop continue (still bounded by the per-hour / per-scan
+    caps). Pause for a complete/guide/abort decision only when the respawn can't launch
+    (an infra block — usage/credit/auth/disk) OR there is nothing left to test."""
     n = _smith._watchdog_no_progress_count
     reason = (getattr(_smith, "_last_spawn_failure", "") or "").strip()
     blocked = _classify_spawn_failure(reason)
+    pending = _smith._pending_cell_count()
+    if not blocked and pending > 0:
+        # The worker CAN launch and there is untested coverage — this is not an
+        # operator decision. Keep going autonomously; reset the counter so the loop
+        # resumes (a true runaway is still caught by the per-scan cap upstream).
+        _autoresolve_go_deeper(n, pending)
+        _smith._watchdog_no_progress_count = 0
+        _smith._watchdog_last_progress = None
+        return
     if blocked:
         # A respawn couldn't LAUNCH (billing/usage/auth) — NOT a coverage/logic dead
         # end. Report the real cause + the actual remedy so the operator doesn't chase
@@ -101,15 +175,18 @@ def _escalate_no_progress_hir() -> None:
             "ABORT: stop the scan",
         ]
     else:
+        # Reached only when the worker CAN launch yet nothing is left to steer toward —
+        # no pending/in_progress cells remain (coverage exhausted), so the complete /
+        # guide / abort decision is genuinely the operator's, not a premature question.
         situation = (
-            f"The scan respawned {n}× with no new findings, no newly-closed cells, and no MCP "
-            "activity — the agent loop keeps exiting without testing. Pausing instead of "
-            "respawning into the same dead end."
+            f"The scan respawned {n}× with no new findings or chains, and no coverage cells "
+            "are left to test (all addressed or unconfirmed) — it looks finished rather than "
+            "stuck mid-test. Decide how to close it out."
         )
-        tried = [f"{n} consecutive respawns with zero progress"]
+        tried = [f"{n} consecutive respawns with no progress and no pending cells to test"]
         options = [
             "COMPLETE: accept the current findings + documented coverage gaps and finish",
-            "GUIDE: give specific next steps (endpoints/findings to focus on) and resume",
+            "GUIDE: point to untested surface (endpoints/findings to focus on) and resume",
             "EXTEND: raise limits / provide credentials, then resume",
             "ABORT: stop the scan",
         ]

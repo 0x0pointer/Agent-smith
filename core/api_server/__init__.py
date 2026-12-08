@@ -388,6 +388,7 @@ from .smith import (  # noqa: E402
     _live_pid_from_pid_file,
     _live_pid_from_process_scan,
     _mcp_sse_alive,
+    _pending_cell_count,
     _process_matches_smith,
     _quick_log_age_seconds,
     _resolve_client_from_running_process,
