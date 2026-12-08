@@ -298,8 +298,12 @@ async def api_planner(request: Request) -> JSONResponse:
     for sched in repo.list_schedules():
         if sched.get("status") == "archived":
             continue
+        # Don't project a schedule BEFORE it existed: those fires never happened, so
+        # they must not read as "skipped". Clamp the lower bound to its creation time.
+        created = recurrence.parse_dt(sched.get("created_at"))
+        sched_lo = created if (created is not None and created > lo) else lo
         try:
-            times = recurrence.occurrences_between(sched, lo, hi, cap=_PLANNER_MAX)
+            times = recurrence.occurrences_between(sched, sched_lo, hi, cap=_PLANNER_MAX)
         except RecurrenceError:
             times = []
         for t in times:

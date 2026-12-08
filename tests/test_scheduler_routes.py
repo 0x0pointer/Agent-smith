@@ -187,3 +187,14 @@ def test_reschedule_relaunches_a_skipped_occurrence(api, monkeypatch):
     repo.set_occurrence(occ, status="skipped", skip_reason="missed window (> grace)")
     r = client.post(f"/api/occurrences/{occ}/reschedule", headers=_h(token))
     assert r.status_code == 201 and r.json()["run_id"] == "run-10"
+
+
+def test_planner_does_not_project_before_a_schedule_existed(api):
+    # A recurring schedule created now must not back-fill the past as "skipped".
+    import datetime
+    client, token = api["client"], api["token"]
+    client.post("/api/schedules", headers=_h(token), json=_weekly_body())
+    last_year = datetime.datetime.now(datetime.timezone.utc).year - 1
+    next_year = datetime.datetime.now(datetime.timezone.utc).year + 1
+    assert client.get(f"/api/planner?year={last_year}", headers=_h(token)).json()["occurrences"] == []
+    assert len(client.get(f"/api/planner?year={next_year}", headers=_h(token)).json()["occurrences"]) > 0
