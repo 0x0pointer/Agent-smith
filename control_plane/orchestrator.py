@@ -1191,6 +1191,16 @@ def create_run(payload: object) -> dict:
 
     token = dashboard_auth.mint_run_token(run_id)
     session_doc["status"] = "running"
+    # Link a scheduler-launched run back to its schedule so the dashboard can show
+    # it as "scheduled" and the scheduler loop can reconcile it (see control_plane/
+    # scheduler.py). Ignored for a manual run (neither key present in the payload).
+    if isinstance(payload, dict):
+        producer = str(payload.get("producer") or "").strip()
+        if producer:
+            session_doc["producer"] = producer
+        occ_id = payload.get("scheduled_occurrence_id")
+        if occ_id is not None:
+            session_doc["scheduled_occurrence_id"] = occ_id
     repo.save_snapshot(run_id, "session", session_doc)
     try:
         worker_pid = _spawn_worker(
