@@ -163,7 +163,7 @@ function _schRenderMonth() {
     const td = key === today ? ' today' : '';
     const evts = list.slice(0, 3).map(o => {
       const fam = _schDot(o);
-      return `<span class="sch-evt ${fam}" onclick="schOpenDay('${key}')" title="${esc(o.target || '')}">${fam === 'skipped' ? '⚠ ' : ''}${_schTime(o)} ${esc(o.target || '')}</span>`;
+      return `<span class="sch-evt ${fam}" onclick="schOpenDay('${key}')" title="${esc(o.target || '')}">${fam === 'skipped' ? '⚠ ' : ''}${esc(_schTime(o))} ${esc(o.target || '')}</span>`;
     }).join('');
     const more = list.length > 3 ? `<span class="sch-evt" style="border:0;color:var(--text-dim)" onclick="schOpenDay('${key}')">+${list.length - 3} more</span>` : '';
     html += `<div class="sch-mcell${td}"><div class="n">${d}</div>${evts}${more}</div>`;
@@ -198,13 +198,13 @@ function _schRenderQueue() {
     const paused = sch.status === 'paused';
     const acts = [];
     if (canReschedule && o.occurrence_id != null)
-      acts.push(`<button class="btn btn-sm" onclick="schReschedule(${o.occurrence_id})">Reschedule</button>`);
+      acts.push(`<button class="btn btn-sm" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
     if (!canReschedule && o.status !== 'running')
       acts.push(`<button class="btn btn-sm" onclick="schRunNow('${esc(o.schedule_id)}')">Run now</button>`);
     acts.push(`<button class="btn btn-sm btn-ghost" onclick="schTogglePause('${esc(o.schedule_id)}',${paused})">${paused ? 'Resume' : 'Pause'}</button>`);
     acts.push(`<button class="btn btn-sm btn-ghost" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
     return `<div class="sch-qrow">
-      <div class="when"><b>${fmt(o.scheduled_for || '')}</b>${_schTime(o)} UTC</div>
+      <div class="when"><b>${esc(fmt(o.scheduled_for || ''))}</b>${esc(_schTime(o))} UTC</div>
       <div class="sch-qmain">
         <div class="t">${esc(o.target || '')}<span class="sch-tag ${fam === 'source' ? 'source' : (fam === 'recurring' ? 'recurring' : 'manual')}">${esc(prod)}</span></div>
         <div class="meta">${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}${o.skip_reason ? ' · ' + esc(o.skip_reason) : ''}</div>
@@ -227,10 +227,10 @@ function schOpenDay(key) {
     const fam = _schDot(o);
     const prod = o.producer || 'operator';
     const resched = (o.status === 'skipped' || o.status === 'failed') && o.occurrence_id != null
-      ? ` · <a href="#" onclick="schReschedule(${o.occurrence_id});return false" style="color:var(--green)">Reschedule</a>` : '';
+      ? ` · <a href="#" onclick="schReschedule(${Number(o.occurrence_id)});return false" style="color:var(--green)">Reschedule</a>` : '';
     return `<div class="sch-di"${fam === 'skipped' ? ' style="border-color:var(--danger);background:rgba(255,77,79,0.06)"' : ''}>
       <div class="t">${esc(o.target || '')}<span class="sch-tag ${fam === 'source' ? 'source' : (fam === 'recurring' ? 'recurring' : 'manual')}">${esc(prod)}</span><span class="sch-st ${o.status}">${esc(o.status)}</span></div>
-      <div class="m">${_schTime(o)} UTC · ${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}</div>
+      <div class="m">${esc(_schTime(o))} UTC · ${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}</div>
       ${o.skip_reason ? `<div class="m" style="color:#ffb3b4;margin-top:.3rem">⚠ ${esc(o.skip_reason)}${resched}</div>` : (resched ? `<div class="m" style="margin-top:.3rem">${resched}</div>` : '')}
     </div>`;
   }).join('') || '<p class="dim">Nothing scheduled.</p>';
