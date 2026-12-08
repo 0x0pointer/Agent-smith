@@ -1142,6 +1142,30 @@ def _wait_for_orchestrator(timeout_s: float = 5.0) -> bool:
     return _orchestrator_healthy()
 
 
+def validate_scan_request(payload: object) -> dict:
+    """Validate a scan request exactly as ``create_run`` does, WITHOUT launching
+    it, and return a normalised payload safe to persist. Used by the scheduler so
+    a bad schedule is rejected at create time, not at fire time. Raises ValueError.
+    """
+    target, depth, scope, out_of_scope = _validate(payload)
+    source = _validate_source(payload)
+    client, model = _validate_agent(payload)
+    scan_mode = _validate_scan_mode(payload)
+    extras = _validate_extras(payload)
+    norm: dict = {"target": target, "depth": depth, "client": client,
+                  "model": model, "scan_mode": scan_mode}
+    if scope:
+        norm["scope"] = scope
+    if out_of_scope:
+        norm["out_of_scope"] = out_of_scope
+    if source:
+        norm["source"] = source
+    norm.update(extras)
+    if isinstance(payload, dict) and isinstance(payload.get("skills"), list):
+        norm["skills"] = [str(s).strip() for s in payload["skills"] if str(s).strip()][:20]
+    return norm
+
+
 def create_run(payload: object) -> dict:
     target, depth, scope, out_of_scope = _validate(payload)
     source = _validate_source(payload)

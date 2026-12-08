@@ -1,0 +1,189 @@
+"""Scheduler HTTP API — operator CRUD, planner, producer enqueue + scoping."""
+import pytest
+from fastapi.testclient import TestClient
+
+from core import dashboard_auth
+from core import db as db_store
+from core.api_server import app
+
+
+def _h(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def api(monkeypatch, tmp_path):
+    monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{tmp_path / 'runs.db'}")
+    monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
+    monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
+    client = TestClient(app)
+    return {"client": client, "token": dashboard_auth.mint_operator_token(),
+            "repo": db_store.get_repository(), "tmp": tmp_path}
+
+
+def _once_body(**over):
+    body = {"target": "https://a.test", "depth": "standard",
+            "schedule_kind": "once", "run_at": "2027-03-21T02:00:00Z", "label": "release scan"}
+    body.update(over)
+    return body
+
+
+def _weekly_body(**over):
+    body = {"target": "https://a.test", "depth": "standard", "schedule_kind": "recurring",
+            "recurrence": {"kind": "weekly", "weekdays": ["mon"], "time": "02:00", "tz": "UTC"}}
+    body.update(over)
+    return body
+
+
+# ── create / list / get ───────────────────────────────────────────────────────
+
+def test_create_and_list_schedule(api):
+    client, token = api["client"], api["token"]
+    created = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()
+    assert created["id"].startswith("sch_")
+    assert created["payload"]["target"] == "https://a.test" and created["producer"] == "operator"
+    assert created["next_fire_at"].startswith("2027-03-21T02:00")
+    assert "payload_json" not in created                       # raw columns are hidden
+
+    listing = client.get("/api/schedules", headers=_h(token)).json()["schedules"]
+    assert [s["id"] for s in listing] == [created["id"]]
+
+
+def test_create_rejects_bad_scan_payload_and_bad_timing(api):
+    client, token = api["client"], api["token"]
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(target="")).status_code == 400          # no target
+    assert client.post("/api/schedules", headers=_h(token),
+                       json={"target": "https://a.test", "schedule_kind": "recurring",
+                             "recurrence": {"kind": "weekly"}}).status_code == 400   # no weekdays
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(run_at="not-a-date")).status_code == 400
+
+
+def test_get_schedule_includes_occurrences(api):
+    client, token, repo = api["client"], api["token"], api["repo"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    repo.upsert_occurrence(sid, "2027-01-04T02:00:00+00:00")
+    body = client.get(f"/api/schedules/{sid}", headers=_h(token)).json()
+    assert body["schedule"]["id"] == sid
+    assert body["occurrences"][0]["scheduled_for"] == "2027-01-04T02:00:00+00:00"
+    assert client.get("/api/schedules/nope", headers=_h(token)).status_code == 404
+
+
+# ── patch / delete ─────────────────────────────────────────────────────────────
+
+def test_patch_pause_resume_and_grace(api):
+    client, token = api["client"], api["token"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    r = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"status": "paused", "grace_seconds": 3600})
+    assert r.status_code == 200 and r.json()["schedule"]["status"] == "paused"
+    assert r.json()["schedule"]["grace_seconds"] == 3600
+    assert client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"status": "bogus"}).status_code == 400
+    assert client.patch(f"/api/schedules/{sid}", headers=_h(token), json={}).status_code == 400
+
+
+def test_delete_archives_the_schedule(api):
+    client, token, repo = api["client"], api["token"], api["repo"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    assert client.delete(f"/api/schedules/{sid}", headers=_h(token)).json() == {"ok": True}
+    assert repo.get_schedule(sid)["status"] == "archived"
+
+
+# ── planner ─────────────────────────────────────────────────────────────────────
+
+def test_planner_projects_and_overlays_persisted_status(api):
+    client, token, repo = api["client"], api["token"], api["repo"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    # mark one 2027 Monday as completed; the projection should show that status
+    occ = repo.upsert_occurrence(sid, "2027-01-04T02:00:00+00:00")
+    repo.set_occurrence(occ, status="completed", run_id="run-1")
+
+    occ_list = client.get("/api/planner?year=2027", headers=_h(token)).json()["occurrences"]
+    by_date = {o["scheduled_for"]: o for o in occ_list}
+    assert by_date["2027-01-04T02:00:00+00:00"]["status"] == "completed"       # overlay wins
+    assert by_date["2027-01-04T02:00:00+00:00"]["run_id"] == "run-1"
+    # a future Monday with no persisted row is a projected 'scheduled'
+    assert by_date["2027-01-11T02:00:00+00:00"]["status"] == "scheduled"
+    assert all(o["target"] == "https://a.test" for o in occ_list)
+
+
+# ── auth ────────────────────────────────────────────────────────────────────────
+
+def test_operator_endpoints_are_operator_only(api):
+    client = api["client"]
+    run_token = dashboard_auth.mint_run_token("run-x")
+    prod_token = dashboard_auth.mint_producer_token("source")
+    for method, path in [("get", "/api/schedules"), ("post", "/api/schedules"),
+                         ("get", "/api/planner"), ("post", "/api/producer-tokens")]:
+        assert getattr(client, method)(path).status_code == 401               # no token
+        assert getattr(client, method)(path, headers=_h(run_token)).status_code == 403
+        assert getattr(client, method)(path, headers=_h(prod_token)).status_code == 403
+
+
+# ── producer enqueue + scoping ───────────────────────────────────────────────────
+
+def test_producer_can_enqueue_but_not_read_operator_schedules(api):
+    client, token = api["client"], api["token"]
+    mint = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"})
+    assert mint.status_code == 201
+    src = mint.json()["token"]
+
+    created = client.post("/api/schedule", headers=_h(src),
+                          json=_once_body(dedupe_key="source:a.test:weekly"))
+    assert created.status_code == 201 and created.json()["id"].startswith("sch_")
+
+    # idempotent: same dedupe_key -> same row
+    again = client.post("/api/schedule", headers=_h(src),
+                        json=_once_body(dedupe_key="source:a.test:weekly"))
+    assert again.json()["id"] == created.json()["id"]
+
+    # the producer cannot read the operator's full list
+    assert client.get("/api/schedules", headers=_h(src)).status_code == 403
+    # but the operator sees exactly one source schedule
+    srclist = [s for s in client.get("/api/schedules", headers=_h(token)).json()["schedules"]
+               if s["producer"] == "source"]
+    assert len(srclist) == 1 and srclist[0]["created_by"] == "source"
+
+
+def test_producer_can_cancel_only_its_own(api):
+    client, token = api["client"], api["token"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    other = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()["id"]   # operator's
+    mine = client.post("/api/schedule", headers=_h(src), json=_once_body(dedupe_key="k")).json()["id"]
+
+    assert client.delete(f"/api/schedule/{other}", headers=_h(src)).status_code == 403   # not mine
+    assert client.delete(f"/api/schedule/{mine}", headers=_h(src)).status_code == 200    # mine
+    assert api["repo"].get_schedule(mine)["status"] == "archived"
+
+
+def test_revoke_producer_token_blocks_further_use(api):
+    client, token = api["client"], api["token"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    assert client.post("/api/schedule", headers=_h(src), json=_once_body(dedupe_key="k")).status_code == 201
+    assert client.delete("/api/producer-tokens/source", headers=_h(token)).json()["revoked"] == 1
+    assert client.post("/api/schedule", headers=_h(src), json=_once_body(dedupe_key="k2")).status_code == 401
+
+
+# ── run-now / reschedule (create_run mocked) ─────────────────────────────────────
+
+def test_run_now_launches_immediately(api, monkeypatch):
+    client, token, repo = api["client"], api["token"], api["repo"]
+    calls = []
+    monkeypatch.setattr("control_plane.orchestrator.create_run",
+                        lambda payload: calls.append(payload) or {"run_id": "run-9"})
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    r = client.post(f"/api/schedules/{sid}/run-now", headers=_h(token))
+    assert r.status_code == 201 and r.json()["run_id"] == "run-9"
+    assert calls[0]["producer"] == "scheduler" and calls[0]["scheduled_occurrence_id"]
+    occ = repo.get_occurrence(r.json()["occurrence_id"])
+    assert occ["status"] == "running" and occ["run_id"] == "run-9"
+
+
+def test_reschedule_relaunches_a_skipped_occurrence(api, monkeypatch):
+    client, token, repo = api["client"], api["token"], api["repo"]
+    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda payload: {"run_id": "run-10"})
+    sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
+    occ = repo.upsert_occurrence(sid, "2026-01-05T02:00:00+00:00")
+    repo.set_occurrence(occ, status="skipped", skip_reason="missed window (> grace)")
+    r = client.post(f"/api/occurrences/{occ}/reschedule", headers=_h(token))
+    assert r.status_code == 201 and r.json()["run_id"] == "run-10"

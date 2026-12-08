@@ -152,6 +152,18 @@ class DatabaseRepository:
             ).mappings().first()
         return dict(row) if row else None
 
+    def delete_dashboard_tokens(self, subject: str, role: str) -> int:
+        """Revoke every token for a subject+role (e.g. a producer's tokens).
+        Returns how many were removed."""
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                dashboard_tokens.delete().where(
+                    (dashboard_tokens.c.run_id == subject)
+                    & (dashboard_tokens.c.role == role)
+                )
+            )
+        return int(res.rowcount or 0)
+
     # ── Work queue ──────────────────────────────────────────────────────────
 
     WORK_MAX_ATTEMPTS = 3

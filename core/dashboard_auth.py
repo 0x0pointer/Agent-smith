@@ -92,6 +92,28 @@ def mint_operator_token() -> str:
     return _mint_db_token("", "operator")
 
 
+def mint_producer_token(producer: str) -> str:
+    """Mint a scoped token for an external producer (the Source project, CI, …).
+
+    The producer name is the token's subject (stored in the ``run_id`` column);
+    role is ``producer``. ``verify_bearer`` returns it as
+    ``{"run_id": <producer>, "role": "producer"}``. A producer may enqueue scans
+    and manage only its own schedules — never read or steer the operator's.
+    """
+    name = str(producer or "").strip()
+    if not name:
+        raise ValueError("producer name required")
+    return _mint_db_token(name, "producer")
+
+
+def revoke_producer_tokens(producer: str) -> int:
+    """Delete every token issued to ``producer``. Returns how many were removed."""
+    repo = _db.get_repository()
+    if repo is None:
+        return 0
+    return repo.delete_dashboard_tokens(str(producer or "").strip(), "producer")
+
+
 def read_token() -> str | None:
     """Return the current session token, or None if none has been minted."""
     try:
