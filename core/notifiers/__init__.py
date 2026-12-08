@@ -124,6 +124,9 @@ def notify(title: str, body: str, **kwargs) -> None:
       • urgency: "low" | "normal" | "high"   (default "normal")
       • code: short machine-readable identifier used for dedup
       • options: list[str] of choice tokens to render alongside the body
+      • dedup_key: stable dedup identity to use instead of the message body —
+        pass this when the body carries a volatile counter (e.g. an elapsed-
+        minutes age) that would otherwise defeat the repeat-suppression window
     """
     notifiers = get_notifiers()
     if not notifiers:

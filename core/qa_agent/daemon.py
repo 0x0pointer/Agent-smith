@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -253,6 +254,21 @@ def _scan_descriptor(session_data: dict) -> tuple[str, str]:
     return title_suffix, body_header
 
 
+# A QA alert's body carries a live age ("logged 155min ago", "for 15min") that
+# increments every cycle. Left in the dedup key it makes each cycle look like a
+# brand-new alert, so the notifier's repeat-suppression window never catches and
+# the same alert is re-sent every couple of minutes. Collapse just that counter.
+_AGE_TOKEN_RE = re.compile(r"\d+\s*min")
+
+
+def _alert_dedup_key(run_id: str, message: str) -> str:
+    """A STABLE dedup identity for a QA alert: the message with its volatile
+    ``<N>min`` age normalised away, scoped by run. The finding title / target in
+    the message is preserved, so two genuinely different alerts of the same code
+    still each notify — only the per-cycle age-churn of one alert collapses."""
+    return f"{run_id}|{_AGE_TOKEN_RE.sub('Nmin', message)}"
+
+
 # ── Daemon ────────────────────────────────────────────────────────────────────
 
 class QADaemon:
@@ -331,16 +347,21 @@ class QADaemon:
         try:
             from core.notifiers import notify as _notify
             title_suffix, body_header = _scan_descriptor(session_data)
+            run_id = str(session_data.get("run_id") or "") if isinstance(session_data, dict) else ""
             for alert in unique_alerts:
                 if alert.get("urgency") == "high":
-                    message = alert.get("message", "")
+                    raw = alert.get("message", "")
+                    message = raw
                     if body_header:
-                        message = f"{body_header}\n{message}" if message else body_header
+                        message = f"{body_header}\n{raw}" if raw else body_header
                     _notify(
                         title=f"[QA] {alert['code']}{title_suffix}",
                         body=message,
                         urgency="high",
                         code=alert["code"],
+                        # Dedup on the stable subject, not the per-cycle age, so a
+                        # still-stuck alert pings once per window instead of every cycle.
+                        dedup_key=_alert_dedup_key(run_id, raw),
                     )
         except Exception:
             pass

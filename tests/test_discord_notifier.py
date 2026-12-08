@@ -155,3 +155,38 @@ class TestDiscordNotify:
             assert await n.notify("HIR", "broke", code="HIR_X") is False
         entry = json.loads(log_path.read_text().splitlines()[0])
         assert entry["outcome"] == "error"
+
+    @pytest.mark.asyncio
+    async def test_dedup_key_suppresses_repeats_with_changing_body(self, tmp_path):
+        """A stable dedup_key collapses repeats even when the body text changes
+        every call (the volatile-age case) — only the first send goes out."""
+        n = dc.DiscordNotifier(webhook_url=VALID_URL, audit_log_path=tmp_path / "a.log")
+        send = AsyncMock(return_value=True)
+        with patch.object(n, "_send_message", send):
+            r1 = await n.notify("[QA] STUCK", "stuck for 15min", code="STUCK", dedup_key="STUCK|stuck for Nmin")
+            r2 = await n.notify("[QA] STUCK", "stuck for 17min", code="STUCK", dedup_key="STUCK|stuck for Nmin")
+        assert (r1, r2) == (True, False)
+        assert send.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_distinct_dedup_keys_both_send(self, tmp_path):
+        """Different subjects (different dedup_key) under the same code each notify."""
+        n = dc.DiscordNotifier(webhook_url=VALID_URL, audit_log_path=tmp_path / "a.log")
+        send = AsyncMock(return_value=True)
+        with patch.object(n, "_send_message", send):
+            r1 = await n.notify("[QA] DEPTH", "finding A", code="DEPTH", dedup_key="DEPTH|finding A")
+            r2 = await n.notify("[QA] DEPTH", "finding B", code="DEPTH", dedup_key="DEPTH|finding B")
+        assert (r1, r2) == (True, True)
+        assert send.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_without_dedup_key_body_still_dedups(self, tmp_path):
+        """Back-compat: with no dedup_key, identical (code, body) still collapses."""
+        n = dc.DiscordNotifier(webhook_url=VALID_URL, audit_log_path=tmp_path / "a.log")
+        send = AsyncMock(return_value=True)
+        with patch.object(n, "_send_message", send):
+            r1 = await n.notify("HIR", "same body", code="HIR_X")
+            r2 = await n.notify("HIR", "same body", code="HIR_X")
+            r3 = await n.notify("HIR", "different body", code="HIR_X")
+        assert (r1, r2, r3) == (True, False, True)
+        assert send.await_count == 2

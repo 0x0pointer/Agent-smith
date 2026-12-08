@@ -609,6 +609,22 @@ async def test_cycle_writes_qa_state_with_deterministic_alert(tmp_path, monkeypa
     assert "history" in data
 
 
+def test_alert_dedup_key_normalises_age():
+    from core.qa_agent.daemon import _alert_dedup_key
+    # The volatile "<N>min" age collapses, so a still-stuck alert keeps ONE key.
+    k1 = _alert_dedup_key("run-1", "Finding 'X' (critical) logged 155min ago — no follow-up")
+    k2 = _alert_dedup_key("run-1", "Finding 'X' (critical) logged 169min ago — no follow-up")
+    assert k1 == k2
+    # A different subject (finding) stays distinct.
+    k3 = _alert_dedup_key("run-1", "Finding 'Y' (critical) logged 155min ago — no follow-up")
+    assert k3 != k1
+    # A different run stays distinct.
+    assert _alert_dedup_key("run-2", "Finding 'X' (critical) logged 155min ago — no follow-up") != k1
+    # "for 15min" / "17min" style also collapses.
+    assert _alert_dedup_key("r", "No tool activity for 15min — Smith may have stalled") == \
+           _alert_dedup_key("r", "No tool activity for 17min — Smith may have stalled")
+
+
 def test_compact_target_forms():
     from core.qa_agent.daemon import _compact_target, _scan_descriptor
     # URL: scheme + trailing slash stripped.
@@ -658,6 +674,8 @@ async def test_cycle_notification_tags_alert_with_run(tmp_path, monkeypatch):
     # Full structured header + the original message in the body.
     assert "🔎 http://localhost:5000 · run-1f8f05f3 · standard" in call["body"]
     assert "Finding X (critical) logged 5min ago" in call["body"]
+    # Dedup key is run-scoped and age-normalised so repeats collapse per window.
+    assert call["dedup_key"] == "run-1f8f05f3|Finding X (critical) logged Nmin ago"
 
 
 @pytest.mark.asyncio
@@ -2012,6 +2030,7 @@ async def test_cycle_calls_notify_for_high_urgency_alerts(tmp_path, monkeypatch)
         body="too many untooled",
         urgency="high",
         code="BULK_MARKING",
+        dedup_key="|too many untooled",
     )
 
 
