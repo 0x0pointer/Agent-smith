@@ -1140,20 +1140,26 @@
     .cot-item:last-child { margin-bottom: 0; }
     .cot-item.cot-decision { border-left-color: #6ea8ff; }
     .cot-item.cot-note     { border-left-color: var(--purple); }
-    .cot-item.cot-finding  { border-left-color: var(--sev-high); }
+    /* Finding accent follows the finding's real severity (not always high). */
+    .cot-item.cot-finding        { --cot-sev: var(--sev-high); border-left-color: var(--cot-sev); }
+    .cot-finding.cot-sev-critical { --cot-sev: var(--sev-critical); }
+    .cot-finding.cot-sev-high     { --cot-sev: var(--sev-high); }
+    .cot-finding.cot-sev-medium   { --cot-sev: var(--sev-medium); }
+    .cot-finding.cot-sev-low      { --cot-sev: var(--sev-low); }
+    .cot-finding.cot-sev-info     { --cot-sev: var(--sev-info); }
     .cot-head { display: flex; align-items: baseline; gap: 0.5rem; margin-bottom: 0.25rem; flex-wrap: wrap; }
     .cot-badge { font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700; letter-spacing: 0.04em;
       padding: 1px 7px; border: 1px solid; border-radius: var(--r-sm); }
     .cot-decision .cot-badge { color: #6ea8ff; border-color: #6ea8ff; }
     .cot-note     .cot-badge { color: var(--purple); border-color: var(--purple); background: var(--purple-dim); }
-    .cot-finding  .cot-badge { color: var(--sev-high); border-color: var(--sev-high); }
+    .cot-finding  .cot-badge { color: var(--cot-sev); border-color: var(--cot-sev); }
     .cot-time { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
     .cot-conf { margin-left: auto; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-muted);
       border: 1px solid var(--border); border-radius: var(--r-pill); padding: 0 0.5rem; }
     .cot-goal { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
     .cot-line { color: var(--text-muted); margin-top: 0.15rem; overflow-wrap: anywhere; }
     .cot-line .cot-k { color: var(--text-dim); }
-    .cot-finding .cot-line { color: var(--sev-high); font-weight: 600; }
+    .cot-finding .cot-line { color: var(--cot-sev); font-weight: 600; }
     .cot-why { color: var(--text-muted); font-style: italic; margin-top: 0.2rem; overflow-wrap: anywhere; }
     html[data-theme="light"] .cot-item.cot-decision { border-left-color: #2563b8; }
     html[data-theme="light"] .cot-decision .cot-badge { color: #2563b8; border-color: #2563b8; }

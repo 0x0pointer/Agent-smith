@@ -81,7 +81,10 @@
       if (meta) {
         const n = _cotEvents.length;
         const which = data.session ? ` · ${data.session.slice(0, 8)}` : '';
-        meta.textContent = n ? `${n} reasoning event(s)${which}` : '';
+        // The server caps the stream at _MAX_EVENTS; surface that the window is
+        // partial, as the Session Log tab does, so a long scan isn't silently clipped.
+        const trimmed = data.truncated ? ' · older trimmed' : '';
+        meta.textContent = n ? `${n} reasoning event(s)${trimmed}${which}` : '';
       }
       renderCot();
     } catch { /* fail-soft, like the raw-log poll */ }
@@ -92,6 +95,28 @@
   function _cotCaptured(field) {
     if (!field || typeof field !== 'object') return null;
     return field.capture_mode === 'not_captured' ? null : field.value;
+  }
+
+  // The visible text a card shows, for the filter. Mirrors session-log's
+  // "filter on rendered text": filtering ev.payload's raw JSON would match
+  // structural keys (every decision carries provenance "model", "value",
+  // "capture_mode") and still couldn't match the type word, since event_type
+  // lives on ev, not ev.payload.
+  function _cotFlat(ev) {
+    const p = ev.payload || {};
+    if (ev.event_type === 'note')    return p.message || '';
+    if (ev.event_type === 'finding') return `${p.severity || ''} ${p.title || ''} ${p.target || ''}`;
+    if (ev.event_type === 'decision') {
+      const parts = [p.goal, p.hypothesis, p.technique, p.chosen_tool,
+                     (p.operation && p.operation !== 'call') ? p.operation : '', p.explanation];
+      for (const f of [p.expected_signals, p.stop_condition, p.alternatives_considered]) {
+        const v = _cotCaptured(f);
+        if (Array.isArray(v)) parts.push(v.join(' '));
+        else if (v != null)   parts.push(String(v));
+      }
+      return parts.filter(Boolean).join(' ');
+    }
+    return '';
   }
 
   function _cotConf(p) {
@@ -126,7 +151,7 @@
     const scroll = document.getElementById('cot-autoscroll')?.checked;
     const q = (document.getElementById('cot-filter')?.value || '').toLowerCase();
     let events = _cotEvents;
-    if (q) events = events.filter(ev => JSON.stringify(ev.payload || {}).toLowerCase().includes(q));
+    if (q) events = events.filter(ev => (ev.event_type + ' ' + _cotFlat(ev)).toLowerCase().includes(q));
     if (!events.length) {
       out.innerHTML = `<div class="empty-placeholder">${q
         ? 'No reasoning matches that filter.'
@@ -150,8 +175,10 @@
         return `<div class="cot-item cot-note">` + head('NOTE') +
           `<div class="cot-line">${esc(p.message || '')}</div></div>`;
       }
-      // finding — the chain's outcome
-      return `<div class="cot-item cot-finding">` + head('FINDING') +
+      // finding — the chain's outcome (accent by its real severity)
+      const sev = String(p.severity || 'info').toLowerCase();
+      const sevCls = ['critical', 'high', 'medium', 'low', 'info'].includes(sev) ? sev : 'info';
+      return `<div class="cot-item cot-finding cot-sev-${sevCls}">` + head('FINDING') +
         `<div class="cot-line">[${esc((p.severity || '').toUpperCase())}] ${esc(p.title || '')}` +
         `${p.target ? ' @ ' + esc(p.target) : ''}</div></div>`;
     }).join('');
