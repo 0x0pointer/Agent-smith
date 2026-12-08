@@ -762,13 +762,14 @@ function _populateModelOptions(clientId) {
   if (!modelSel || !_agentChoices) return;
   const keep = modelSel.value;
   const client = (_agentChoices.clients || []).find(c => c.id === clientId);
-  const groups = { local: [], remote: [] };
+  const groups = { recent: [], local: [], remote: [] };
   ((client && client.models) || []).forEach(m => { (groups[m.group] || groups.remote).push(m); });
   const optgroup = (label, list) => list.length
     ? `<optgroup label="${label}">` + list.map(m =>
         `<option value="${_sessEsc(m.id)}">${_sessEsc(m.label)}</option>`).join('') + '</optgroup>'
     : '';
   modelSel.innerHTML = '<option value="">Platform default</option>' +
+    optgroup('Recently used', groups.recent) +
     optgroup('Local', groups.local) + optgroup('Remote', groups.remote);
   if (Array.from(modelSel.options).some(o => o.value === keep)) modelSel.value = keep;
 }

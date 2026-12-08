@@ -1063,6 +1063,120 @@ def test_opencode_models_grouped_local_remote(monkeypatch, tmp_path):
     assert models[0]["group"] == "local"  # local models sort first
 
 
+def test_recent_models_by_client_from_history(monkeypatch):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_list_runs", lambda: [
+        {"payload_json": json.dumps({"client": "opencode", "model": "spark/m1"}), "updated_at": "2026-12-08T03:00:00"},
+        {"payload_json": json.dumps({"client": "opencode", "model": "cloud/big"}), "updated_at": "2026-12-07T03:00:00"},
+        {"payload_json": json.dumps({"client": "opencode", "model": "spark/m1"}), "updated_at": "2026-12-06T03:00:00"},  # dup, older
+        {"payload_json": json.dumps({"client": "claude", "model": "claude-opus-5-5"}), "updated_at": "2026-12-05T03:00:00"},
+        {"payload_json": "{bad json", "updated_at": "2026-12-04T03:00:00"},           # unreadable → skipped
+        {"payload_json": json.dumps(42), "updated_at": "2026-12-04T02:00:00"},        # valid JSON but not an object → skipped
+        {"payload_json": json.dumps({"client": "opencode"}), "updated_at": "2026-12-03T03:00:00"},  # no model → skipped
+    ])
+    recent = agents._recent_models_by_client()
+    assert recent["opencode"] == ["spark/m1", "cloud/big"]   # newest first, de-duped
+    assert recent["claude"] == ["claude-opus-5-5"]
+    assert recent["codex"] == []
+
+
+def test_recent_models_fail_soft_without_db(monkeypatch):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_list_runs", lambda: [])
+    assert agents._recent_models_by_client() == {"opencode": [], "claude": [], "codex": []}
+
+
+def test_opencode_all_models_merges_catalog(monkeypatch, tmp_path):
+    from control_plane import agents
+    cfg = tmp_path / "opencode.json"
+    cfg.write_text(json.dumps({"provider": {
+        "spark": {"options": {"baseURL": "http://100.73.4.119:8000/v1"}, "models": {"m1": {"name": "M1"}}},
+    }}), encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(cfg))
+    # catalog: a dup of the configured model, a remote cloud model, and another
+    # model from the SAME local provider (should inherit local).
+    monkeypatch.setattr(agents, "_opencode_catalog_ids",
+                        lambda: ["spark/m1", "anthropic/claude-haiku-5-5", "spark/m2"])
+    by_id = {m["id"]: m for m in agents._opencode_all_models()}
+    assert by_id["spark/m1"]["group"] == "local"              # configured, kept once
+    assert by_id["spark/m2"]["group"] == "local"              # same local provider → local
+    assert by_id["anthropic/claude-haiku-5-5"]["group"] == "remote"   # cloud catalog → remote
+    assert sum(1 for m in agents._opencode_all_models() if m["id"] == "spark/m1") == 1  # de-duped
+
+
+def test_opencode_catalog_ids_fail_soft_without_binary(monkeypatch):
+    from control_plane import agents
+    agents._catalog_cache.update(ts=0.0, ids=[])   # bypass any cached value
+    monkeypatch.setattr(agents.shutil, "which", lambda _b: None)
+    assert agents._opencode_catalog_ids() == []
+
+
+def test_opencode_catalog_ids_parses_filters_and_caches(monkeypatch):
+    from control_plane import agents
+    agents._catalog_cache.update(ts=0.0, ids=[])
+    monkeypatch.setattr(agents.shutil, "which", lambda _b: "/usr/bin/opencode")
+
+    class _Proc:  # stand-in for subprocess.CompletedProcess
+        returncode = 0
+        stdout = "anthropic/claude-haiku-5-5\nspark/m1\n\nhas space/x\nbad/\n/leading\na/b/c\n"
+
+    monkeypatch.setattr(agents.subprocess, "run", lambda *a, **k: _Proc())
+    ids = agents._opencode_catalog_ids()
+    assert ids == ["anthropic/claude-haiku-5-5", "spark/m1"]   # blanks/spaces/multi-slash/edges filtered
+    # second call is served from cache — subprocess must NOT run again
+    monkeypatch.setattr(agents.subprocess, "run",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("cache miss")))
+    assert agents._opencode_catalog_ids() == ids
+    agents._catalog_cache.update(ts=0.0, ids=[])               # don't leak the fake cache
+
+
+def test_opencode_catalog_ids_nonzero_and_error_are_empty(monkeypatch):
+    from control_plane import agents
+    agents._catalog_cache.update(ts=0.0, ids=[])
+    monkeypatch.setattr(agents.shutil, "which", lambda _b: "/usr/bin/opencode")
+
+    class _Fail:
+        returncode = 1
+        stdout = "x/y"
+    monkeypatch.setattr(agents.subprocess, "run", lambda *a, **k: _Fail())
+    assert agents._opencode_catalog_ids() == []                # non-zero exit → empty
+
+    def _boom(*a, **k):
+        raise OSError("cannot exec")
+    monkeypatch.setattr(agents.subprocess, "run", _boom)
+    assert agents._opencode_catalog_ids() == []                # spawn error → empty
+
+
+def test_list_runs_reads_db_and_fails_soft(monkeypatch):
+    from control_plane import agents
+    import core.db as _db
+    monkeypatch.setattr(_db, "list_runs", lambda: [{"run_id": "r1"}])
+    assert agents._list_runs() == [{"run_id": "r1"}]
+    def _boom():
+        raise RuntimeError("db unavailable")
+    monkeypatch.setattr(_db, "list_runs", _boom)
+    assert agents._list_runs() == []                           # DB error → [] (never raises)
+
+
+def test_list_agents_prepends_recent_group_and_dedupes(monkeypatch, tmp_path):
+    from control_plane import agents
+    cfg = tmp_path / "opencode.json"
+    cfg.write_text(json.dumps({"provider": {
+        "spark": {"options": {"baseURL": "http://100.73.4.119:8000/v1"}, "models": {"m1": {"name": "M1"}}},
+        "cloud": {"options": {"baseURL": "https://api.vendor.com/v1"}, "models": {"big": {}}},
+    }}), encoding="utf-8")
+    monkeypatch.setenv("OPENCODE_CONFIG", str(cfg))
+    # one recent opencode pick that is ALSO a configured (local) model
+    monkeypatch.setattr(agents, "_list_runs", lambda: [
+        {"payload_json": json.dumps({"client": "opencode", "model": "spark/m1"}), "updated_at": "2026-12-08T03:00:00"},
+    ])
+    oc = next(c for c in agents.list_agents()["clients"] if c["id"] == "opencode")
+    ids = [m["id"] for m in oc["models"]]
+    assert oc["models"][0] == {"id": "spark/m1", "label": "M1", "group": "recent"}  # recent, first, named
+    assert ids.count("spark/m1") == 1                                              # de-duped out of Local
+    assert {"id": "cloud/big", "label": "big", "group": "remote"} in oc["models"]  # others untouched
+
+
 def test_api_agents_operator_only(monkeypatch, tmp_path):
     _configure_authenticated_multi_run(monkeypatch, tmp_path)
     client = TestClient(app)
