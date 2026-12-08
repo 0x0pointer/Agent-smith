@@ -1151,7 +1151,12 @@ def validate_scan_request(payload: object) -> dict:
     source = _validate_source(payload)
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)
-    extras = _validate_extras(payload)
+    # A scheduled scan does NOT accept a white-box ``codebase`` path in v1: strip it
+    # before validating extras so an enqueuer (including a producer token) can't use
+    # the scheduler to probe the host's local filesystem. White-box scheduling is a
+    # fast-follow. (Manual runs still take codebase via create_run as before.)
+    extras_payload = {k: v for k, v in payload.items() if k != "codebase"} if isinstance(payload, dict) else {}
+    extras = _validate_extras(extras_payload)
     norm: dict = {"target": target, "depth": depth, "client": client,
                   "model": model, "scan_mode": scan_mode}
     if scope:

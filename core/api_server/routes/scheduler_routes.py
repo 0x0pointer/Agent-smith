@@ -29,6 +29,12 @@ UTC = timezone.utc
 _GRACE_MAX = 7 * 24 * 3600            # a week; stops a typo locking an item "pending" forever
 _PLANNER_MAX = 4000
 
+# Fixed client-facing error messages — we log the exception server-side rather than
+# echo it back (never expose an exception string to an API caller).
+_ERR_BAD_SCHEDULE = "invalid schedule request — check target, depth, scope, budgets, and the schedule timing"
+_ERR_BAD_SCAN = "invalid scan request"
+_ERR_LAUNCH = "could not launch the scan"
+
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -145,7 +151,8 @@ async def api_create_schedule(request: Request) -> JSONResponse:
         body = await request.json()
         sched = _build_schedule(body, "operator", _subject(request))
     except (ValueError, RecurrenceError) as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        _log.info("schedule create rejected: %s", exc)
+        return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
     created = repo.create_schedule(sched)
     return JSONResponse(_public(_set_next_fire(repo, created)), status_code=201)
 
@@ -220,9 +227,11 @@ async def api_run_now(sched_id: str, request: Request) -> JSONResponse:
     try:
         result = await _fire_now(repo, sched)
     except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        _log.info("run-now rejected: %s", exc)
+        return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
     except RuntimeError as exc:
-        return JSONResponse({"error": str(exc) or "could not launch"}, status_code=503)
+        _log.warning("run-now launch failed: %s", exc)
+        return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)
     return JSONResponse(result, status_code=201)
 
 
@@ -243,9 +252,11 @@ async def api_reschedule(occ_id: int, request: Request) -> JSONResponse:
     try:
         result = await _fire_now(repo, sched)
     except ValueError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        _log.info("reschedule rejected: %s", exc)
+        return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
     except RuntimeError as exc:
-        return JSONResponse({"error": str(exc) or "could not launch"}, status_code=503)
+        _log.warning("reschedule launch failed: %s", exc)
+        return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)
     return JSONResponse(result, status_code=201)
 
 
@@ -339,7 +350,8 @@ async def api_mint_producer_token(request: Request) -> JSONResponse:
     try:
         token = dashboard_auth.mint_producer_token(producer)
     except (ValueError, RuntimeError) as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        _log.warning("producer token mint failed: %s", exc)
+        return JSONResponse({"error": "could not mint producer token"}, status_code=400)
     return JSONResponse({"producer": producer, "token": token}, status_code=201)
 
 
@@ -378,7 +390,8 @@ async def api_enqueue(request: Request) -> JSONResponse:
     try:
         sched = _build_schedule(body, producer, producer)
     except (ValueError, RecurrenceError) as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+        _log.info("enqueue rejected: %s", exc)
+        return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
     created = repo.create_schedule(sched)
     created = _set_next_fire(repo, created)
     return JSONResponse({"id": created["id"], "status": created["status"],
