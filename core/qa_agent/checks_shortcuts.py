@@ -74,14 +74,21 @@ def _check_suspicious_speed(entries: list[dict]) -> dict | None:
 
 
 def _check_na_abuse(coverage_data: dict) -> dict | None:
-    """Detect N/A rate >35% of addressed cells."""
+    """Detect avoidance-N/A abuse: unexplained N/A > 35% of addressed cells.
+
+    WS-A4: only N/A WITHOUT a basis counts as abuse — a fact-basis structural N/A
+    (na_basis="fact", from WS-A1) and a method-basis CSRF-on-GET N/A (na_basis="method")
+    are legitimate, evidenced closures and are excluded, so the rate reflects
+    model-asserted hand-waving, not the system's honest structural closures.
+    """
     matrix = coverage_data.get("matrix", [])
     if not matrix:
         return None
     addressed = [c for c in matrix if c.get("status") not in ("pending", None, "")]
     if len(addressed) < 10:
         return None
-    na_count = sum(1 for c in addressed if c.get("status") == "not_applicable")
+    na_count = sum(1 for c in addressed
+                   if c.get("status") == "not_applicable" and not c.get("na_basis"))
     rate = na_count / len(addressed)
     if rate <= 0.35:
         return None
@@ -91,7 +98,7 @@ def _check_na_abuse(coverage_data: dict) -> dict | None:
         steering_queue.add_directive(
             code=RESUME_TESTING,
             message=(
-                f"N/A rate is {pct}% — too high. "
+                f"Unexplained-N/A rate is {pct}% — too high. "
                 "Pick 3 recent N/A cells and verify them with actual tools. "
                 "N/A is only valid when the injection type structurally cannot apply "
                 "(e.g. SSRF on a boolean param). Run a tool and cite the result before re-marking."
@@ -100,5 +107,5 @@ def _check_na_abuse(coverage_data: dict) -> dict | None:
         )
     return {
         "code": "NA_ABUSE", "urgency": "high", "blocking": False,
-        "message": f"N/A abuse: {pct}% of addressed cells marked N/A ({na_count}/{len(addressed)}) — verify 3 recent N/A cells with tools",
+        "message": f"N/A abuse: {pct}% of addressed cells marked N/A without a basis ({na_count}/{len(addressed)}) — verify 3 recent N/A cells with tools",
     }

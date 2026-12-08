@@ -44,6 +44,32 @@ async def _autofile_crosscutting_findings(headers: dict, artifact_id: str,
     return filed
 
 
+async def propagate_structural_na(cov, artifact_id: str = "") -> dict:
+    """Plan WS-A1 — pre-close pending injection cells whose CLASS is ruled out
+    app-wide by the confirmed tech stack (SQL-only datastore → NoSQLi inapplicable;
+    non-JS runtime → prototype pollution unreachable), as not_applicable WITH A FACT
+    BASIS (evidenced, not a hand-waved drain).
+
+    Reads the stack from known_assets.technologies, derives the ruled-out set via
+    taxonomy.stack_ruled_out_types, and applies the closures through bulk_update's
+    honesty gates. Returns ``{applied, planned, ruled_out}``; no-op ({applied:0})
+    when the stack is unknown or nothing matches. Fail-soft."""
+    try:
+        from core import taxonomy as _tax
+        tech = ((scan_session.get() or {}).get("known_assets") or {}).get("technologies") or []
+        ruled = _tax.stack_ruled_out_types(tech)
+        if not ruled:
+            return {"applied": 0, "planned": 0, "ruled_out": {}}
+        matrix = cov.get_matrix().get("matrix", [])
+        closures = cov.plan_structural_na_closures(matrix, ruled, artifact_id)
+        if not closures:
+            return {"applied": 0, "planned": 0, "ruled_out": ruled}
+        result = await cov.bulk_update(closures)
+        return {"applied": result.get("updated", 0), "planned": len(closures), "ruled_out": ruled}
+    except Exception:
+        return {"applied": 0, "planned": 0, "ruled_out": {}}
+
+
 def _load_findings_list() -> list:
     """Load the findings list from the on-disk findings file; [] on absence/error."""
     from core import paths as _paths
@@ -114,8 +140,23 @@ async def _do_coverage_auto_crosscutting(data, cov):
     if await _autofile_crosscutting_findings(headers, artifact_id, target, findings):
         findings = _load_findings_list()
 
+    # WS-A1: pre-close stack-impossible injection cells N/A-with-fact-basis first
+    # (evidenced), so the model never has to hand-mark them. Re-read the matrix after
+    # so the cross-cutting planner sees the updated state.
+    struct = await propagate_structural_na(cov, artifact_id)
+    if struct.get("applied"):
+        cells = cov.get_matrix().get("matrix", [])
+
     closures = cov.plan_crosscutting_closures(cells, endpoints, findings, headers, artifact_id)
     if not closures:
+        if struct.get("applied"):
+            return json.dumps({
+                "auto_crosscutting": True, "evidence_artifact": artifact_id,
+                "structural_na": struct,
+                "note": (f"No pending cross-cutting cells, but pre-closed {struct['applied']} "
+                         f"stack-impossible injection cell(s) N/A (fact basis): "
+                         f"{', '.join(sorted(struct.get('ruled_out', {})))}."),
+            })
         return (
             "No pending cross-cutting cells to auto-close. Either cors/security_headers/csrf are already "
             "addressed, or there is no app-wide finding to link a vulnerable verdict to (file the finding first)."
@@ -132,10 +173,12 @@ async def _do_coverage_auto_crosscutting(data, cov):
         "applied": result.get("updated"),
         "rejected": result.get("rejected"),
         "by_status": dict(by_status),
+        "structural_na": struct,
         "note": (
             "Propagated app-wide cors/security_headers/csrf verdicts to their per-endpoint cells "
             "(vulnerable cells link the existing finding; GET-endpoint CSRF marked not_applicable). "
-            "Injection cells untouched."
+            "Injection cells untouched by cross-cutting; stack-impossible classes (nosqli/prototype) "
+            "pre-closed N/A with a fact basis where the stack rules them out."
         ),
         "warnings": result.get("warnings", [])[:5],
     }, indent=2)

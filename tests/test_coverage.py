@@ -343,8 +343,10 @@ async def test_bulk_update_rejects_artifact_mass_reuse_across_injection_types(co
 
 
 @pytest.mark.asyncio
-async def test_na_warns_on_bypass_required_type(coverage_file):
-    """Marking XXE or SQLi as N/A without bypass justification triggers warning."""
+async def test_bare_na_on_probeable_type_reclassified_skipped(coverage_file):
+    """WS-A2: a bare N/A on a probeable class (xxe) — no fact, no artifact — is
+    reclassified `skipped`, superseding the old soft bypass warning (a justification
+    note is a claim, not evidence)."""
     await core.coverage.add_endpoint(
         path="/form", method="POST",
         params=[{"name": "data", "type": "body_form", "value_hint": ""}],
@@ -352,16 +354,19 @@ async def test_na_warns_on_bypass_required_type(coverage_file):
     data = json.loads(coverage_file.read_text())
     xxe_cell = next(c for c in data["matrix"] if c["injection_type"] == "xxe")
     result = await core.coverage.update_cell(
-        xxe_cell["id"], "not_applicable", notes="Not XML"
+        xxe_cell["id"], "not_applicable",
+        notes="Tested Content-Type switching to application/xml — server returns 415"
     )
-    assert isinstance(result, str)
-    assert "INTEGRITY WARNING" in result
-    assert "Content-Type switching" in result
+    assert isinstance(result, str) and "RECLASSIFIED" in result
+    got = next(c for c in json.loads(coverage_file.read_text())["matrix"] if c["id"] == xxe_cell["id"])
+    assert got["status"] == "skipped"
+    assert got.get("skip_reason") == "unverified_na"
 
 
 @pytest.mark.asyncio
-async def test_na_no_warning_with_proper_justification(coverage_file):
-    """N/A with proper justification for bypass-required types returns True."""
+async def test_na_on_probeable_type_stands_when_probe_backed(coverage_file):
+    """WS-A2: an N/A on a probeable class is legitimate when a probe artifact backs it
+    (you actually sent a payload and the class doesn't apply) — stays not_applicable."""
     await core.coverage.add_endpoint(
         path="/form2", method="POST",
         params=[{"name": "data", "type": "body_form", "value_hint": ""}],
@@ -369,10 +374,12 @@ async def test_na_no_warning_with_proper_justification(coverage_file):
     data = json.loads(coverage_file.read_text())
     xxe_cell = next(c for c in data["matrix"] if c["injection_type"] == "xxe")
     result = await core.coverage.update_cell(
-        xxe_cell["id"], "not_applicable",
-        notes="Tested Content-Type switching to application/xml — server returns 415 Unsupported Media Type"
+        xxe_cell["id"], "not_applicable", artifact_id=_make_artifact("http_request"),
+        notes="Sent an XXE payload with Content-Type application/xml — 415, parser rejects XML"
     )
-    assert result is True
+    assert result is True or isinstance(result, str)
+    got = next(c for c in json.loads(coverage_file.read_text())["matrix"] if c["id"] == xxe_cell["id"])
+    assert got["status"] == "not_applicable"
 
 
 # ---------------------------------------------------------------------------
@@ -469,7 +476,13 @@ async def test_meta_counters_accurate(coverage_file, tmp_path, monkeypatch):
         cells[1]["id"], "vulnerable",
         tested_by="sqlmap", artifact_id=_make_artifact("sqlmap"), finding_id="finding-1",
     )
-    await core.coverage.update_cell(cells[2]["id"], "not_applicable")
+    # N/A a NON-probeable (cross-cutting) cell so WS-A2 doesn't reclassify it to skipped
+    # — the point of this test is the not_applicable counter, not the honesty guard.
+    from core import taxonomy
+    na_cell = next(c for c in cells
+                   if c["injection_type"] not in taxonomy.PROBEABLE_INJECTION_TYPES
+                   and c["id"] not in (cells[0]["id"], cells[1]["id"]))
+    await core.coverage.update_cell(na_cell["id"], "not_applicable")
 
     data = json.loads(coverage_file.read_text())
     assert data["meta"]["tested"] == 2  # tested_clean + vulnerable
@@ -1076,3 +1089,153 @@ def test_plan_cache_pending_when_no_cache_header():
         [_cell("c1", "cache")], [{"id": "e1", "method": "GET"}], [],
         {"Content-Type": "text/html"}, "art1")
     assert out == []
+
+
+# ---------------------------------------------------------------------------
+# WS-A1 — stack-aware structural N/A (fact-gated fan-out)
+# ---------------------------------------------------------------------------
+
+def test_stack_ruled_out_sql_backend_rules_out_nosqli():
+    from core import taxonomy
+    ruled = taxonomy.stack_ruled_out_types(["PostgreSQL", "Flask", "Werkzeug"])
+    assert "nosqli" in ruled and "postgres" in ruled["nosqli"].lower()
+    # Flask (non-JS) also rules out server-side prototype pollution.
+    assert "prototype" in ruled
+
+
+def test_stack_ruled_out_mixed_backend_keeps_nosqli():
+    from core import taxonomy
+    # A SQL datastore AND a NoSQL one present → NoSQLi is NOT ruled out (conservative).
+    ruled = taxonomy.stack_ruled_out_types(["PostgreSQL", "MongoDB", "Express", "Node.js"])
+    assert "nosqli" not in ruled
+    assert "prototype" not in ruled        # Node present → JS prototype chain reachable
+
+
+def test_stack_ruled_out_unknown_stack_rules_out_nothing():
+    from core import taxonomy
+    assert taxonomy.stack_ruled_out_types([]) == {}
+    assert taxonomy.stack_ruled_out_types(["nginx"]) == {}   # no datastore/runtime signal
+
+
+def test_plan_structural_na_closures_only_ruled_out_pending():
+    from core.coverage import plan_structural_na_closures
+    matrix = [
+        {"id": "c1", "injection_type": "nosqli", "status": "pending"},
+        {"id": "c2", "injection_type": "sqli", "status": "pending"},        # not ruled out
+        {"id": "c3", "injection_type": "nosqli", "status": "tested_clean"},  # already closed
+    ]
+    out = plan_structural_na_closures(matrix, {"nosqli": "SQL-only backend"}, artifact_id="art1")
+    assert len(out) == 1
+    assert out[0]["cell_id"] == "c1"
+    assert out[0]["status"] == "not_applicable"
+    assert out[0]["na_basis"] == "fact"
+    assert out[0]["artifact_id"] == "art1"
+
+
+@pytest.mark.asyncio
+async def test_structural_na_closure_is_evidenced_not_untooled(coverage_file):
+    """A fact-basis N/A must count as EVIDENCED (na_basis), else WS-A1 would self-trip
+    the na_untooled bulk-marking gate."""
+    from core.coverage import (bulk_update, cell_has_test_evidence, get_matrix,
+                               plan_structural_na_closures)
+    await core.coverage.add_endpoint(
+        path="/search", method="GET",
+        params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        discovered_by="spider", auth_context="none")
+    cell = get_matrix()["matrix"][0]
+    inj = cell["injection_type"]
+    closures = plan_structural_na_closures(get_matrix()["matrix"], {inj: "stack rules it out"}, "")
+    result = await bulk_update(closures)
+    assert result["updated"] >= 1
+    closed = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
+    assert closed["status"] == "not_applicable"
+    assert closed.get("na_basis") == "fact"
+    assert cell_has_test_evidence(closed) is True      # evidenced by the fact, no artifact needed
+
+
+# ---------------------------------------------------------------------------
+# WS-A2 — unverified-N/A reclassified to skipped
+# ---------------------------------------------------------------------------
+
+def test_reclassify_unverified_na_rules():
+    from core.coverage import reclassify_unverified_na
+    # probeable + no basis + no artifact → downgrade
+    assert reclassify_unverified_na("not_applicable", "nosqli", "", "") == ("skipped", "unverified_na")
+    # probeable + fact basis → exempt (structural, evidenced)
+    assert reclassify_unverified_na("not_applicable", "nosqli", "", "fact") is None
+    # probeable + probe artifact → exempt
+    assert reclassify_unverified_na("not_applicable", "sqli", "http_request_1_a", "") is None
+    # non-probeable (cross-cutting) → never downgraded
+    assert reclassify_unverified_na("not_applicable", "csrf", "", "") is None
+    assert reclassify_unverified_na("not_applicable", "jwt", "", "") is None
+    # non-N/A status → untouched
+    assert reclassify_unverified_na("tested_clean", "sqli", "", "") is None
+
+
+def _first_probeable_cell(matrix):
+    from core import taxonomy
+    return next(c for c in matrix if c["injection_type"] in taxonomy.PROBEABLE_INJECTION_TYPES)
+
+
+@pytest.mark.asyncio
+async def test_update_cell_downgrades_bare_na_on_probeable(coverage_file):
+    from core.coverage import get_matrix, update_cell
+    await core.coverage.add_endpoint(
+        path="/search", method="GET",
+        params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        discovered_by="spider", auth_context="none")
+    cell = _first_probeable_cell(get_matrix()["matrix"])
+    res = await update_cell(cell["id"], "not_applicable", notes="not relevant here")
+    assert isinstance(res, str) and "RECLASSIFIED" in res
+    got = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
+    assert got["status"] == "skipped"
+    assert got.get("skip_reason") == "unverified_na"
+
+
+@pytest.mark.asyncio
+async def test_structural_fact_na_not_downgraded(coverage_file):
+    from core.coverage import bulk_update, get_matrix, plan_structural_na_closures
+    await core.coverage.add_endpoint(
+        path="/search", method="GET",
+        params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        discovered_by="spider", auth_context="none")
+    cell = _first_probeable_cell(get_matrix()["matrix"])
+    closures = plan_structural_na_closures(get_matrix()["matrix"], {cell["injection_type"]: "stack rules it out"}, "")
+    await bulk_update(closures)
+    got = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
+    assert got["status"] == "not_applicable"      # fact basis → NOT downgraded
+    assert got.get("na_basis") == "fact"
+
+
+# ---------------------------------------------------------------------------
+# WS-A4 — detector hardening (na evidence / NA_ABUSE basis-aware)
+# ---------------------------------------------------------------------------
+
+def test_na_is_evidenced_ignores_free_text_tested_by():
+    from core.coverage import na_is_evidenced
+    assert na_is_evidenced({"artifact_id": "http_request_1_a"}) is True
+    assert na_is_evidenced({"na_basis": "fact"}) is True
+    assert na_is_evidenced({"tested_by": "manual"}) is False     # free-text no longer counts
+    assert na_is_evidenced({}) is False
+
+
+def test_csrf_autoclose_na_carries_method_basis():
+    from core.coverage import plan_crosscutting_closures
+    cell = {"id": "c1", "injection_type": "csrf", "status": "pending", "endpoint_id": "e1"}
+    out = plan_crosscutting_closures([cell], [{"id": "e1", "method": "GET"}], [],
+                                     {"Content-Type": "text/html"}, "http_request_1_a")
+    csrf = next(c for c in out if c["cell_id"] == "c1")
+    assert csrf["status"] == "not_applicable"
+    assert csrf["na_basis"] == "method"
+
+
+def test_na_abuse_excludes_basis_na():
+    from core.qa_agent.checks_shortcuts import _check_na_abuse
+    # 20 fact/method-basis N/A + 5 tested = 0 UNEXPLAINED N/A → no abuse
+    basis = [{"status": "not_applicable", "na_basis": "fact"} for _ in range(20)]
+    tested = [{"status": "tested_clean"} for _ in range(5)]
+    assert _check_na_abuse({"matrix": basis + tested}) is None
+    # 20 bare N/A (no basis) out of 25 addressed → abuse fires
+    bare = [{"status": "not_applicable"} for _ in range(20)]
+    alert = _check_na_abuse({"matrix": bare + tested})
+    assert alert is not None and alert["code"] == "NA_ABUSE"

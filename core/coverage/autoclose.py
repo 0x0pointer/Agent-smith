@@ -112,7 +112,12 @@ def _close_csrf(cell, ctx, ep, artifact_id):
     cid = cell.get("id")
     method = (ep.get("method") or "GET").upper()
     if method in _SAFE_METHODS:
+        # na_basis="method" marks this N/A as EVIDENCED by the HTTP method (not a
+        # hand-waved drain), so it survives the bulk_update strip of the diagnostic
+        # `basis` key and the WS-A4 na_untooled / NA_ABUSE accounting treats it as
+        # legitimate (plan WS-A4).
         return {"cell_id": cid, "status": "not_applicable", "basis": "method",
+                "na_basis": "method",
                 "notes": f"CSRF not applicable to non-state-changing {method} request"}
     if not ctx["fid"]["csrf"]:
         return None  # state-changing but no csrf finding → leave pending
@@ -167,6 +172,41 @@ def plan_crosscutting_closures(
         result = handler(cell, ctx, ep_by_id.get(cell.get("endpoint_id"), {}), artifact_id)
         if result is not None:
             closures.append(result)
+    return closures
+
+
+def plan_structural_na_closures(
+    matrix: list | None,
+    ruled_out: dict[str, str] | None,
+    artifact_id: str = "",
+) -> list[dict]:
+    """Plan fact-basis not_applicable closures for pending injection cells whose
+    CLASS is ruled out app-wide by the confirmed tech stack (plan WS-A1).
+
+    Pure — no I/O. ``ruled_out`` is ``{injection_type: reason}`` from
+    ``taxonomy.stack_ruled_out_types``. Returns ``bulk_update`` dicts carrying
+    ``na_basis="fact"`` (so the closure is recognised as EVIDENCED by an app-wide
+    fact, not a hand-waved N/A — it does not count as untooled and A2/A4 treat it as
+    legitimate). ``artifact_id`` (the recon/fingerprint response) is attached when
+    available for auditability but is NOT required — not_applicable carries no
+    artifact gate. Only ``pending`` cells are touched; a cell already N/A/closed or
+    already audited is left alone (idempotent across re-runs).
+    """
+    if not ruled_out:
+        return []
+    closures: list[dict] = []
+    for cell in matrix or []:
+        if cell.get("status") != "pending":
+            continue
+        inj = cell.get("injection_type")
+        reason = ruled_out.get(inj)
+        if not reason:
+            continue
+        upd = {"cell_id": cell.get("id"), "status": "not_applicable",
+               "na_basis": "fact", "notes": f"Structural N/A — {reason}"}
+        if artifact_id:
+            upd["artifact_id"] = artifact_id
+        closures.append(upd)
     return closures
 
 

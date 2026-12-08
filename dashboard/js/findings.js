@@ -44,7 +44,7 @@
     const target = allData.meta?.target || '';
     const ago = lastOk ? Math.round((Date.now() - lastOk) / 1000) + 's ago' : '';
     el.innerHTML =
-      `<span class="dot"></span>Live · refreshes every 5 s · last updated ${ago}` +
+      `<span class="dot"></span>Live · refreshes every 30 s · last updated ${ago}` +
       (target ? ` · <strong style="color:var(--text)">${target}</strong>` : '');
   }
 
@@ -522,7 +522,7 @@
 
         // ── Status bar ───────────────────────────────────────────────────
         document.getElementById('status').innerHTML =
-          '<span class="dot"></span>Live · refreshes every 5 s';
+          '<span class="dot"></span>Live · refreshes every 30 s';
 
         // ── Command Center reset ───────────────────────────────────────────
         const cmdTarget = document.getElementById('cmd-target');

@@ -157,8 +157,61 @@ def cell_has_test_evidence(cell: dict) -> bool:
     loses the cell IDs and can't backfill that field, so the whole scan
     deadlocks short of completion. Gate on the artifact, with ``tested_by`` as
     a back-compat fallback for older matrices.
+
+    ``na_basis`` (plan WS-A1) also counts: a not_applicable cell the system reached
+    from a confirmed app-wide tech-stack fact is evidenced BY that fact, not by a
+    per-cell artifact (not_applicable carries no artifact gate). Without this, the
+    structural-N/A propagation would itself trip the ``na_untooled`` bulk-marking
+    gate — the opposite of the honesty goal.
     """
-    return bool(cell.get("artifact_id") or cell.get("tested_by"))
+    return bool(cell.get("artifact_id") or cell.get("tested_by") or cell.get("na_basis"))
+
+
+def na_is_evidenced(cell: dict) -> bool:
+    """True if a not_applicable cell is EVIDENCED (plan WS-A4). Unlike
+    ``cell_has_test_evidence``, this ignores free-text ``tested_by`` — so writing
+    ``tested_by="manual"`` on an N/A no longer makes it look evidenced and slip the
+    ``na_untooled`` bulk-marking gate. An N/A is evidenced only by a probe artifact or
+    an app-wide fact/method basis (na_basis, set by WS-A1 / the CSRF-on-GET autoclose).
+    """
+    return bool(cell.get("artifact_id") or cell.get("na_basis"))
+
+
+def reclassify_unverified_na(
+    status: str, inj_type: str, artifact_id: str, na_basis: str,
+) -> tuple[str, str] | None:
+    """WS-A2 — decide whether a not_applicable closure must be reclassified `skipped`.
+
+    An N/A on a PROBEABLE injection class is honest only when backed by an app-wide
+    fact (``na_basis``, from WS-A1) or an actual probe (``artifact_id``). A bare
+    model-asserted N/A with neither is a reasoning claim, not evidence, so it is
+    downgraded to ``skipped`` (reason ``unverified_na``) — an explicit gap that does
+    NOT count as addressed coverage. Returns ``(new_status, reason)`` when a downgrade
+    applies, else ``None``.
+
+    Non-wedging by construction: `skipped` never blocks completion, so this can only
+    make coverage MORE honest, never stall a run. Cross-cutting / no-autocloser / LLM
+    cells are untouched (not in PROBEABLE_INJECTION_TYPES).
+    """
+    if status != "not_applicable":
+        return None
+    if inj_type not in _tax.PROBEABLE_INJECTION_TYPES:
+        return None
+    if (artifact_id and artifact_id.strip()) or (na_basis and na_basis.strip()):
+        return None
+    return ("skipped", "unverified_na")
+
+
+def unverified_na_warning(cell_id: str, inj_type: str) -> str:
+    """Operator/model-facing note explaining a WS-A2 downgrade."""
+    return (
+        f"RECLASSIFIED: cell {cell_id} ({inj_type}) not_applicable -> skipped "
+        f"(unverified_na). An N/A on a probeable injection class must be backed by an "
+        f"app-wide tech-stack fact or an actual probe artifact — a bare claim is not "
+        f"evidence and can't count as coverage. To mark it N/A legitimately: cite the "
+        f"stack fact that rules the class out, or send one discriminating payload and "
+        f"close with that artifact_id."
+    )
 
 
 def _bare_host(netloc: str) -> str:

@@ -12,6 +12,13 @@
         const ru = await fetch(`/api/skill-usage?_=${Date.now()}`);
         _skillsSession._skillUsage = ru.ok ? await ru.json() : null;
       } catch { _skillsSession._skillUsage = null; }
+      // Per-skill endpoint attribution + the TRUE invocation count, derived read-side
+      // from quick_log (skill_history is deduped to 1/skill, so it alone can't count
+      // re-invocations). Drives the "ran N×" count and the endpoint-coverage table.
+      try {
+        const re = await fetch(`/api/skill-endpoints?_=${Date.now()}`);
+        _skillsSession._skillEndpoints = re.ok ? await re.json() : null;
+      } catch { _skillsSession._skillEndpoints = null; }
       renderSkills();
       // Update tab badge
       const history = _skillsSession.skill_history || [];
@@ -113,8 +120,12 @@
         const nameClass = inv ? 'skill-name invoked-name' : 'skill-name';
         const activeDot = isActive ? ' <span style="font-size:var(--fs-2xs);color:var(--purple);background:rgba(88,166,255,.15);padding:.1rem .3rem;border-radius:var(--r-sm);font-style:normal">ACTIVE</span>' : '';
 
-        // PR-E: how many times this skill ran (count all skill_history entries, not just the first)
-        const runs = history.filter(h => h.skill === sk.name).length + (sk.name === 'pentester' ? 1 : 0);
+        // TRUE invocation count from quick_log (skill_history is deduped to one entry per
+        // skill, so counting it always yielded 1 — the "only ran once" bug). Fall back to
+        // the deduped count only if the endpoints route is unavailable.
+        const epBySkill = (s._skillEndpoints && s._skillEndpoints.by_skill) || {};
+        const runs = (epBySkill[sk.name] && epBySkill[sk.name].invocations)
+          || (history.filter(h => h.skill === sk.name).length + (sk.name === 'pentester' ? 1 : 0));
 
         let meta = '';
         if (inv) {
@@ -154,6 +165,21 @@
             + `<div style="margin-top:.25rem;display:flex;flex-wrap:wrap;gap:.25rem">${chips}</div></div>`;
         }
 
+        // WHERE this skill ran — the endpoints it actually worked (from quick_log). The
+        // inverse endpoint-coverage table below shows where a skill is MISSING, to steer.
+        let epHtml = '';
+        const eu = epBySkill[sk.name];
+        if (eu && (eu.endpoints || []).length) {
+          const top = eu.endpoints.slice(0, 6).map(e => {
+            const short = e.endpoint.length > 34 ? '…' + e.endpoint.slice(-33) : e.endpoint;
+            return `<span title="${esc(e.endpoint)}" style="font-size:var(--fs-2xs);padding:.08rem .3rem;border-radius:var(--r-sm);background:var(--bg-deep);color:var(--text-muted)">${esc(short)} <span style="color:var(--text-dim)">×${e.calls}</span></span>`;
+          }).join('');
+          const more = eu.endpoint_count > 6
+            ? `<span style="font-size:var(--fs-2xs);color:var(--text-dim)">+${eu.endpoint_count - 6} more</span>` : '';
+          epHtml = `<div style="margin-top:.35rem"><div style="font-size:var(--fs-2xs);color:var(--text-dim);margin-bottom:.2rem">endpoints worked</div>`
+            + `<div style="display:flex;flex-wrap:wrap;gap:.25rem">${top}${more}</div></div>`;
+        }
+
         html += `<div class="${cardClass}">
           ${statusIcon}
           <div class="skill-body">
@@ -161,12 +187,111 @@
             <div class="skill-desc">${esc(sk.desc)}</div>
             ${meta}
             ${usageHtml}
+            ${epHtml}
           </div>
         </div>`;
       }
     }
     html += '</div>';
     wrap.innerHTML = html;
+
+    renderEndpointCoverage(s._skillEndpoints);
+  }
+
+  // ── Endpoint coverage (skill × endpoint) + one-click steer ──────────────────
+  // Inverse view of the skill→endpoint map: which skills touched each endpoint, so
+  // the operator can spot a gap (an endpoint a skill never ran against) and steer a
+  // skill onto it via the existing POST /api/steer. Read-side only; no engine change.
+  let _epFilter = '';
+  let _epGapsOnly = false;
+
+  function renderEndpointCoverage(data) {
+    const wrap = document.getElementById('skill-endpoints-wrap');
+    if (!wrap) return;
+    const rows = (data && data.by_endpoint) || [];
+    if (!rows.length) {
+      wrap.innerHTML = '<div class="empty-placeholder" style="margin-top:.5rem">No endpoint activity captured yet this scan.</div>';
+      return;
+    }
+    const catalog = (typeof SKILLS_CATALOG !== 'undefined' ? SKILLS_CATALOG.map(s => s.name) : []);
+    const flt = _epFilter.trim().toLowerCase();
+    const shown = rows.filter(r =>
+      (!flt || r.endpoint.toLowerCase().includes(flt)) &&
+      (!_epGapsOnly || (r.skills || []).length <= 1)
+    ).slice(0, 200);
+    const gapCount = rows.filter(r => (r.skills || []).length <= 1).length;
+    const skillOpts = catalog.map(n => `<option value="${esc(n)}">/${esc(n)}</option>`).join('');
+
+    const controls =
+      `<div style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin:.4rem 0 .6rem">
+         <input id="ep-filter" placeholder="filter endpoints…" value="${esc(_epFilter)}"
+           style="flex:1;min-width:160px;padding:.3rem .5rem;background:var(--bg-deep);border:1px solid var(--border-subtle);border-radius:var(--r-md);color:var(--text)">
+         <label style="font-size:var(--fs-sm);color:var(--text-muted);display:flex;align-items:center;gap:.3rem;cursor:pointer">
+           <input type="checkbox" id="ep-gaps" ${_epGapsOnly ? 'checked' : ''}> gaps only (≤1 skill, ${gapCount})</label>
+         <span style="font-size:var(--fs-xs);color:var(--text-dim)">${rows.length} endpoints · showing ${shown.length}</span>
+       </div>`;
+
+    const body = shown.map(r => {
+      const gap = (r.skills || []).length <= 1;
+      const chips = (r.skills || []).map(sn =>
+        `<span style="font-size:var(--fs-2xs);padding:.05rem .3rem;border-radius:var(--r-sm);background:rgba(63,185,80,.14);color:var(--green)">/${esc(sn)}</span>`
+      ).join(' ');
+      return `<tr style="border-top:1px solid var(--border-subtle);${gap ? 'background:rgba(210,153,34,.07)' : ''}">
+        <td style="padding:.3rem .4rem;font-family:var(--mono,monospace);font-size:var(--fs-xs);word-break:break-all">${esc(r.endpoint)}</td>
+        <td style="padding:.3rem .4rem;text-align:right;color:var(--text-dim)">${r.calls}</td>
+        <td style="padding:.3rem .4rem">${chips || '<span style="color:var(--text-dim)">—</span>'}</td>
+        <td style="padding:.3rem .4rem;white-space:nowrap">
+          <select class="ep-steer-sel" style="font-size:var(--fs-2xs);background:var(--bg-deep);border:1px solid var(--border-subtle);color:var(--text);border-radius:var(--r-sm)">${skillOpts}</select>
+          <button class="ep-steer-btn" data-ep="${esc(r.endpoint)}" title="Tell Smith to run the selected skill against this endpoint"
+            style="font-size:var(--fs-2xs);cursor:pointer;background:var(--purple,#58a6ff);color:#fff;border:none;border-radius:var(--r-sm);padding:.15rem .4rem;margin-left:.2rem">⟳ steer</button>
+        </td></tr>`;
+    }).join('');
+
+    wrap.innerHTML = controls +
+      `<div style="overflow:auto;max-height:60vh;border:1px solid var(--border-subtle);border-radius:var(--r-md)">
+        <table style="width:100%;border-collapse:collapse;font-size:var(--fs-sm)">
+          <thead><tr style="position:sticky;top:0;background:var(--bg-deep);text-align:left;z-index:1">
+            <th style="padding:.35rem .4rem">Endpoint</th><th style="padding:.35rem .4rem;text-align:right">calls</th>
+            <th style="padding:.35rem .4rem">tested by</th><th style="padding:.35rem .4rem">steer</th></tr></thead>
+          <tbody>${body}</tbody></table></div>
+       <div id="ep-steer-status" style="font-size:var(--fs-xs);color:var(--text-muted);margin-top:.45rem"></div>`;
+
+    const fi = document.getElementById('ep-filter');
+    if (fi) fi.oninput = (e) => {
+      _epFilter = e.target.value; renderEndpointCoverage(data);
+      const x = document.getElementById('ep-filter');
+      if (x) { x.focus(); x.setSelectionRange(x.value.length, x.value.length); }
+    };
+    const gi = document.getElementById('ep-gaps');
+    if (gi) gi.onchange = (e) => { _epGapsOnly = e.target.checked; renderEndpointCoverage(data); };
+    wrap.querySelectorAll('.ep-steer-btn').forEach(btn => {
+      btn.onclick = () => {
+        const sel = btn.parentElement.querySelector('.ep-steer-sel');
+        const skill = sel && sel.value;
+        if (skill) steerSkillAtEndpoint(skill, btn.getAttribute('data-ep'));
+      };
+    });
+  }
+
+  async function steerSkillAtEndpoint(skill, endpoint) {
+    const status = document.getElementById('ep-steer-status');
+    const msg = `Run /${skill} against ${endpoint} — operator-directed. This endpoint appears untested (or under-tested) by /${skill}; register it if needed and test it there before completing the assessment.`;
+    if (status) status.textContent = `Sending: run /${skill} on ${endpoint}…`;
+    try {
+      const r = await fetch('/api/steer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: msg }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (status) {
+        status.textContent = (r.ok && j.ok)
+          ? `✓ Steered /${skill} → ${endpoint}${j.resumed ? ' (woke idle scan)' : ''}. Smith picks it up on its next tool call.`
+          : `✗ Steer failed: ${esc(j.error || ('HTTP ' + r.status))}`;
+      }
+    } catch (e) {
+      if (status) status.textContent = `✗ Steer failed: ${esc(String(e))}`;
+    }
   }
 
   // ── QA Agent tab ──────────────────────────────────────────────────────────

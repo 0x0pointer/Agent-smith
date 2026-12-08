@@ -250,6 +250,19 @@ AUTH_GATED_TYPES = {
     "mcp_command_injection", "mcp_intent_subversion", "mcp_context_oversharing",
 }
 
+# Injection classes a probe can DISCRIMINATE — where a wrong not_applicable hides a
+# real bug (plan WS-A2). Marking one of these N/A is only honest when the class is
+# ruled out by an app-wide fact (na_basis="fact", from WS-A1) or the payload was
+# actually sent (an artifact). A bare model-asserted N/A on one of these — no fact,
+# no artifact — is reclassified `skipped` (an explicit gap), so it stops counting as
+# addressed coverage. Deliberately excludes cross-cutting (csrf/cors/headers), the
+# no-autocloser types (jwt/race/rate_limit/bfla/method_tampering), and LLM cells
+# (those have their own toolchain gates).
+PROBEABLE_INJECTION_TYPES = frozenset({
+    "sqli", "nosqli", "xss", "ssti", "cmdi", "ssrf", "xxe",
+    "traversal", "crlf", "prototype", "mass_assignment", "redirect", "idor",
+})
+
 # ── AI/LLM response-shape detection (companion to classify_endpoint) ──────────
 # The path-keyword classifier above can only recognise a NAMED AI route (/chat,
 # /completions, /mcp, …). A non-standard AI path (``/api/assistant/ask``,
@@ -304,6 +317,82 @@ def _looks_like_mcp_json(data: object) -> bool:
             isinstance(data.get("serverInfo"), dict) or isinstance(data.get("capabilities"), dict)):
         return True
     return False
+
+
+# ── Stack-aware structural N/A (plan WS-A1) ────────────────────────────────────
+# An injection CLASS can be ruled out app-wide by a confirmed tech-stack fact: a
+# SQL-only datastore makes NoSQL injection structurally impossible; a non-JS server
+# runtime makes server-side prototype pollution unreachable. This lets the matrix
+# pre-close those cells not_applicable WITH A FACT BASIS (evidenced, like the
+# autoclose CSRF-on-GET path) instead of leaving the model to drain them via
+# unevidenced hand-marked N/A. CONSERVATIVE: a class is ruled out ONLY when there is
+# POSITIVE evidence of the incompatible stack AND NO evidence of a compatible one —
+# so an unknown/partial fingerprint rules out nothing (fail-open).
+
+STACK_SQL_DATASTORES = frozenset({
+    "postgres", "postgresql", "psql", "mysql", "mariadb", "mssql", "sql server",
+    "oracle", "sqlite", "cockroachdb", "db2", "sqlalchemy", "sequelize", "tsql",
+})
+STACK_NOSQL_DATASTORES = frozenset({
+    "mongo", "mongodb", "mongoose", "couchdb", "couchbase", "dynamodb", "cassandra",
+    "redis", "elasticsearch", "elastic", "opensearch", "neo4j", "firestore", "ravendb",
+})
+# Server runtimes whose object model has no JS prototype chain (CWE-1321 unreachable).
+STACK_NONJS_RUNTIMES = frozenset({
+    "python", "flask", "django", "fastapi", "werkzeug", "tornado", "gunicorn", "uwsgi",
+    "ruby", "rails", "sinatra", "puma", "go", "golang", "gin", "echo", "fiber",
+    "java", "spring", "tomcat", "jetty", "struts", "php", "laravel", "symfony",
+    "wordpress", "drupal", ".net", "asp.net", "c#", "kestrel", "rust", "actix",
+})
+STACK_JS_RUNTIMES = frozenset({
+    "node", "node.js", "nodejs", "javascript", "express", "next.js", "nextjs", "nest",
+    "nestjs", "koa", "hapi", "fastify", "deno", "bun", "sails", "meteor",
+})
+
+
+def _tech_tokens(technologies) -> tuple[str, set[str]]:
+    """(blob, tokens) from technology strings. ``blob`` is the lowercased join;
+    ``tokens`` splits it keeping ``. # +`` so 'node.js', '.net', 'c#' stay whole."""
+    import re as _re
+    items = technologies if isinstance(technologies, (list, tuple, set)) else [technologies]
+    blob = " ".join(str(t).lower() for t in items if t)
+    tokens = {t for t in _re.split(r"[^a-z0-9.#+]+", blob) if t}
+    return blob, tokens
+
+
+def _present(blob: str, tokens: set[str], needles) -> list[str]:
+    """Needles present in the tech set. A needle matches as an EXACT token, or — only
+    when long (>=5 chars, so unambiguous) — as a substring. Mirrors the token/long-needle
+    rule in classify._refine_by_name so short needles like 'gin'/'go'/'bun' can't
+    false-match inside unrelated words ('nginx', 'django', 'ubuntu')."""
+    return [n for n in needles if n in tokens or (len(n) >= 5 and n in blob)]
+
+
+def stack_ruled_out_types(technologies) -> dict[str, str]:
+    """Injection types ruled out app-wide by the confirmed tech stack → {type: reason}.
+
+    Pure + conservative (see module note): returns a type ONLY when positive
+    incompatible evidence is present AND no compatible evidence is. An empty/unknown
+    fingerprint returns {} (fan out everything, as today).
+    """
+    blob, tokens = _tech_tokens(technologies)
+    if not blob:
+        return {}
+    out: dict[str, str] = {}
+
+    sql = _present(blob, tokens, STACK_SQL_DATASTORES)
+    nosql = _present(blob, tokens, STACK_NOSQL_DATASTORES)
+    if sql and not nosql:
+        out["nosqli"] = (f"SQL datastore confirmed ({', '.join(sorted(set(sql)))}) and no NoSQL "
+                         f"backend fingerprinted — NoSQL injection is structurally inapplicable")
+
+    nonjs = _present(blob, tokens, STACK_NONJS_RUNTIMES)
+    js = _present(blob, tokens, STACK_JS_RUNTIMES)
+    if nonjs and not js:
+        out["prototype"] = (f"non-JS server runtime confirmed ({', '.join(sorted(set(nonjs)))}) and "
+                            f"no Node/JS runtime fingerprinted — server-side prototype pollution "
+                            f"(CWE-1321) is unreachable")
+    return out
 
 
 def classify_ai_response(status: int, content_type: str, body: str) -> str | None:
