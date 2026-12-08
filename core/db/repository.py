@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import create_engine, select, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
-from .schema import dashboard_tokens, metadata, run_snapshots, run_work_items, runs
+from .schema import (
+    dashboard_tokens,
+    metadata,
+    run_snapshots,
+    run_work_items,
+    runs,
+    scheduled_occurrences,
+    scheduled_scans,
+)
 
 
 # Seconds to wait for a Postgres connection. libpq waits forever by default, and
@@ -218,3 +227,220 @@ class DatabaseRepository:
                 .values(status=status, note=note[:500], finished_at=self._now() if status != "queued" else "")
             )
         return status
+
+    # ── Scan scheduler ────────────────────────────────────────────────────────
+
+    _SCHED_UPDATABLE = {
+        "label", "status", "schedule_kind", "run_at", "grace_seconds",
+        "next_fire_at", "last_fired_at", "dedupe_key",
+    }
+    _OCC_UPDATABLE = {"status", "skip_reason", "run_id", "started_at", "finished_at"}
+
+    @staticmethod
+    def _sched_row(row) -> dict:
+        d = dict(row)
+        for jkey, key in (("payload_json", "payload"), ("recurrence_json", "recurrence"),
+                          ("window_json", "window")):
+            try:
+                d[key] = json.loads(d.get(jkey) or "{}")
+            except (ValueError, TypeError):
+                d[key] = {}
+        return d
+
+    def _schedule_values(self, sched: dict) -> dict:
+        """Map a normalised schedule dict to DB column values."""
+        dk = sched.get("dedupe_key")
+        return {
+            "producer": str(sched.get("producer") or "operator"),
+            "created_by": str(sched.get("created_by") or ""),
+            "label": str(sched.get("label") or ""),
+            "status": str(sched.get("status") or "active"),
+            "payload_json": json.dumps(sched.get("payload") or {}),
+            "schedule_kind": str(sched.get("schedule_kind") or "once"),
+            "run_at": str(sched.get("run_at") or ""),
+            "recurrence_json": json.dumps(sched.get("recurrence") or {}),
+            "window_json": json.dumps(sched.get("window") or {}),
+            "grace_seconds": int(sched.get("grace_seconds") or 7200),
+            "dedupe_key": (str(dk) if dk else None),
+            "next_fire_at": str(sched.get("next_fire_at") or ""),
+            "last_fired_at": str(sched.get("last_fired_at") or ""),
+        }
+
+    def create_schedule(self, sched: dict) -> dict:
+        """Insert a schedule. Idempotent on (producer, dedupe_key): a re-create with
+        the same non-empty dedupe_key updates the existing row in place and returns
+        it, so a producer (Source/CI) can POST the same thing twice safely."""
+        now = self._now()
+        values = self._schedule_values(sched)
+        producer, dk = values["producer"], values["dedupe_key"]
+        with self._engine.begin() as conn:
+            if dk:
+                existing = conn.execute(
+                    select(scheduled_scans).where(
+                        (scheduled_scans.c.producer == producer)
+                        & (scheduled_scans.c.dedupe_key == dk)
+                    )
+                ).mappings().first()
+                if existing:
+                    conn.execute(
+                        scheduled_scans.update()
+                        .where(scheduled_scans.c.id == existing["id"])
+                        .values(**values, updated_at=now)
+                    )
+                    fresh = conn.execute(
+                        select(scheduled_scans).where(scheduled_scans.c.id == existing["id"])
+                    ).mappings().first()
+                    return self._sched_row(fresh)
+            sid = str(sched.get("id") or f"sch_{uuid.uuid4().hex}")
+            conn.execute(scheduled_scans.insert().values(
+                id=sid, created_at=now, updated_at=now, **values))
+            fresh = conn.execute(
+                select(scheduled_scans).where(scheduled_scans.c.id == sid)
+            ).mappings().first()
+        return self._sched_row(fresh)
+
+    def get_schedule(self, sched_id: str) -> dict | None:
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                select(scheduled_scans).where(scheduled_scans.c.id == sched_id)
+            ).mappings().first()
+        return self._sched_row(row) if row else None
+
+    def list_schedules(self, status: str | None = None, producer: str | None = None) -> list[dict]:
+        query = select(scheduled_scans)
+        if status is not None:
+            query = query.where(scheduled_scans.c.status == status)
+        if producer is not None:
+            query = query.where(scheduled_scans.c.producer == producer)
+        query = query.order_by(scheduled_scans.c.created_at.desc())
+        with self._engine.begin() as conn:
+            return [self._sched_row(r) for r in conn.execute(query).mappings().all()]
+
+    def update_schedule(self, sched_id: str, **fields) -> bool:
+        vals: dict = {k: v for k, v in fields.items() if k in self._SCHED_UPDATABLE and v is not None}
+        for jkey, key in (("payload_json", "payload"), ("recurrence_json", "recurrence"),
+                          ("window_json", "window")):
+            if key in fields and fields[key] is not None:
+                vals[jkey] = json.dumps(fields[key])
+        if "grace_seconds" in vals:
+            vals["grace_seconds"] = int(vals["grace_seconds"])
+        if not vals:
+            return False
+        vals["updated_at"] = self._now()
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                scheduled_scans.update().where(scheduled_scans.c.id == sched_id).values(**vals)
+            )
+        return res.rowcount == 1
+
+    def delete_schedule(self, sched_id: str) -> None:
+        """Hard-delete a schedule and its occurrences. (The API soft-archives via
+        status='archived'; this is the real purge.)"""
+        with self._engine.begin() as conn:
+            conn.execute(scheduled_occurrences.delete().where(
+                scheduled_occurrences.c.schedule_id == sched_id))
+            conn.execute(scheduled_scans.delete().where(scheduled_scans.c.id == sched_id))
+
+    # ── occurrences ──
+
+    @staticmethod
+    def _occ_row(row) -> dict:
+        return dict(row)
+
+    def upsert_occurrence(self, schedule_id: str, scheduled_for: str,
+                          status: str = "scheduled") -> int | None:
+        """Materialise one occurrence. Returns its id, or None if it already
+        exists (idempotent via uq_occ) — so the tick can re-materialise freely."""
+        row = {
+            "schedule_id": schedule_id, "scheduled_for": scheduled_for, "status": status,
+            "skip_reason": "", "run_id": "", "created_at": self._now(),
+            "started_at": "", "finished_at": "",
+        }
+        try:
+            with self._engine.begin() as conn:
+                res = conn.execute(scheduled_occurrences.insert().values(**row))
+                return int(res.inserted_primary_key[0])
+        except IntegrityError:
+            return None
+
+    def get_occurrence(self, occ_id: int) -> dict | None:
+        with self._engine.begin() as conn:
+            row = conn.execute(
+                select(scheduled_occurrences).where(scheduled_occurrences.c.id == occ_id)
+            ).mappings().first()
+        return self._occ_row(row) if row else None
+
+    def list_occurrences(self, status: str | None = None, schedule_id: str | None = None,
+                         limit: int = 500) -> list[dict]:
+        query = select(scheduled_occurrences)
+        if status is not None:
+            query = query.where(scheduled_occurrences.c.status == status)
+        if schedule_id is not None:
+            query = query.where(scheduled_occurrences.c.schedule_id == schedule_id)
+        query = query.order_by(scheduled_occurrences.c.scheduled_for.asc()).limit(limit)
+        with self._engine.begin() as conn:
+            return [self._occ_row(r) for r in conn.execute(query).mappings().all()]
+
+    def due_occurrences(self, now_iso: str, limit: int = 100) -> list[dict]:
+        """Occurrences that are due to fire: status='scheduled' and scheduled_for<=now,
+        oldest first. ISO-UTC strings (same +00:00 offset) sort chronologically."""
+        query = (
+            select(scheduled_occurrences)
+            .where(
+                (scheduled_occurrences.c.status == "scheduled")
+                & (scheduled_occurrences.c.scheduled_for <= now_iso)
+            )
+            .order_by(scheduled_occurrences.c.scheduled_for.asc())
+            .limit(limit)
+        )
+        with self._engine.begin() as conn:
+            return [self._occ_row(r) for r in conn.execute(query).mappings().all()]
+
+    def occurrences_between(self, lo_iso: str, hi_iso: str, limit: int = 2000) -> list[dict]:
+        """Persisted occurrences whose scheduled_for is within [lo, hi] — for the
+        planner, overlaid on the computed projection so real statuses win."""
+        query = (
+            select(scheduled_occurrences)
+            .where(
+                (scheduled_occurrences.c.scheduled_for >= lo_iso)
+                & (scheduled_occurrences.c.scheduled_for <= hi_iso)
+            )
+            .order_by(scheduled_occurrences.c.scheduled_for.asc())
+            .limit(limit)
+        )
+        with self._engine.begin() as conn:
+            return [self._occ_row(r) for r in conn.execute(query).mappings().all()]
+
+    def claim_occurrence(self, occ_id: int) -> bool:
+        """Atomically flip scheduled -> queued so two ticks never double-fire."""
+        with self._engine.begin() as conn:
+            res = conn.execute(
+                update(scheduled_occurrences)
+                .where(
+                    (scheduled_occurrences.c.id == occ_id)
+                    & (scheduled_occurrences.c.status == "scheduled")
+                )
+                .values(status="queued")
+            )
+        return res.rowcount == 1
+
+    def set_occurrence(self, occ_id: int, **fields) -> None:
+        vals = {k: v for k, v in fields.items() if k in self._OCC_UPDATABLE and v is not None}
+        if not vals:
+            return
+        with self._engine.begin() as conn:
+            conn.execute(
+                scheduled_occurrences.update()
+                .where(scheduled_occurrences.c.id == occ_id).values(**vals)
+            )
+
+    def count_scheduler_active_runs(self) -> int:
+        """Live runs the scheduler owns right now — occurrences in 'queued'/'running'
+        whose run hasn't terminated. Used for the capacity gate."""
+        with self._engine.begin() as conn:
+            rows = conn.execute(
+                select(scheduled_occurrences.c.id).where(
+                    scheduled_occurrences.c.status.in_(("queued", "running"))
+                )
+            ).all()
+        return len(rows)
