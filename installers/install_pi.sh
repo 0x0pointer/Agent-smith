@@ -237,11 +237,6 @@ target, scope, and hard limits.
 PROMPT
 ok "/pentester prompt template installed ($PI_PROMPTS_DIR/pentester.md)"
 
-echo ""
-echo "API keys are stored in $REPO_DIR/.env (mode 600) and loaded automatically."
-echo "Press Enter to skip any key you do not need right now."
-echo ""
-
 ENV_FILE="$REPO_DIR/.env"
 if [ ! -f "$ENV_FILE" ] && [ -f "$REPO_DIR/.env.example" ]; then
     cp "$REPO_DIR/.env.example" "$ENV_FILE"
@@ -250,53 +245,13 @@ else
 fi
 chmod 600 "$ENV_FILE"
 
-_ask_key() {
-    local key="$1"
-    local desc="$2"
-    local value=""
-    local existing
-    existing=$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2-) || true
-    if [[ -n "$existing" ]]; then
-        printf "  %s already set. New value (Enter to keep): " "$key"
-    else
-        printf "  %s - %s\n  Value (Enter to skip): " "$key" "$desc"
-    fi
-    IFS= read -r -s value </dev/tty || true
-    echo ""
-    if [[ -n "$value" ]]; then
-        python3 -c "
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-lines = [l for l in p.read_text().splitlines() if not l.startswith(sys.argv[2] + '=')]
-lines.append(sys.argv[2] + '=' + sys.argv[3])
-p.write_text('\n'.join(lines) + '\n')
-" "$ENV_FILE" "$key" "$value"
-        ok "$key saved"
-    elif [[ -n "$existing" ]]; then
-        ok "$key unchanged"
-    else
-        warn "$key skipped"
-    fi
-}
-
-_ask_key "OPENAI_API_KEY"       "OpenAI key - Garak scorer"
-_ask_key "ANTHROPIC_API_KEY"    "Anthropic key - Garak anthropic provider"
-_ask_key "AZURE_OPENAI_API_KEY" "Azure OpenAI key - Garak azure provider"
-
+# Runtime config (alert channels, OOB backend, Garak scoring keys, agent model
+# billing) is configured in the dashboard Settings tab now, not prompted here.
 echo ""
-echo "  Alert channels (Telegram / Slack / Discord) and periodic status pings are"
-echo "  now configured in the dashboard - no need to set them up here."
-echo "  Open the dashboard (smith start -> :7777) -> Settings to add a bot token or"
-echo "  webhook, then send a test alert to confirm delivery. Change them any time."
+echo "  Alert channels, out-of-band callbacks, AI red-team scoring keys and the"
+echo "  Smith agent's model billing are now configured in the dashboard, not here."
+echo "  Open it (smith start -> :7777) -> Settings (gear, bottom-left) to set them up."
 echo ""
-
-# OOB backend for blind-vuln (SSRF/RCE/XXE/OAST-SQLi, DNS exfil) confirmation.
-# OOB_MODE=interactsh (default, DNS+HTTP) or http (any logger URL, HTTP-only).
-# Blank everything = interactsh public servers (oast.fun).
-_ask_key "OOB_MODE"         "OOB backend: interactsh (default) or http (blank = interactsh)"
-_ask_key "OOB_SERVER_URL"   "interactsh server URL or http logger base URL (blank = public oast.fun)"
-_ask_key "OOB_SERVER_TOKEN" "Auth token for a protected self-hosted interactsh server (blank if none/public)"
-_ask_key "OOB_POLL_URL"     "http-mode log read-endpoint, supports {id} (blank = interactsh or manual)"
 
 echo ""
 echo "  Docker images"

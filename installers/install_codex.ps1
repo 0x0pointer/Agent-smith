@@ -151,19 +151,9 @@ function Set-EnvKey {
 }
 
 Write-Host ''
-Write-Host '  API keys for AI red-teaming tools. Press Enter to skip any.'
-Write-Host ''
-Set-EnvKey 'OPENAI_API_KEY'            'OpenAI key — Garak scoring'
-# Stored as AITEST_ANTHROPIC_API_KEY (not ANTHROPIC_API_KEY) so it never bills
-# the Smith agent's own model calls; the server re-exposes it internally.
-Set-EnvKey 'AITEST_ANTHROPIC_API_KEY'  'Anthropic API key (sk-ant-...) — Garak anthropic provider'
-Set-EnvKey 'AZURE_OPENAI_API_KEY'      'Azure OpenAI key — Garak azure provider'
-
-Write-Host ''
-Write-Host '  Alert channels (Telegram / Slack / Discord) and periodic status pings are'
-Write-Host '  now configured in the dashboard — no need to set them up here.'
-Write-Host '  Open the dashboard (smith start → :7777) → Settings to add a bot token or'
-Write-Host '  webhook, then send a test alert to confirm delivery. Change them any time.'
+Write-Host '  Alert channels, out-of-band callbacks, AI red-team scoring keys and the'
+Write-Host '  Smith agent''s model billing are now configured in the dashboard, not here.'
+Write-Host '  Open it (smith start → :7777) → Settings (gear, bottom-left) to set them up.'
 
 # ── Docker images ────────────────────────────────────────────────────────────
 #

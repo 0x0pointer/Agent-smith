@@ -382,71 +382,19 @@ p.write_text('\n'.join(lines) + '\n')
     fi
 }
 
-# ── Provider API keys ─────────────────────────────────────────────────────────
-echo "  API keys — used by Garak for AI red-team scoring."
-echo "  Press Enter to skip any key you don't need right now."
+# ── Runtime config now lives in the dashboard Settings tab ────────────────────
+# Alert channels (Telegram/Slack/Discord) + status pings, the out-of-band (OOB)
+# callback backend, the Garak AI-scoring provider keys, and the Smith agent's
+# model billing (subscription vs API key) are all configured from the dashboard
+# now — not prompted for here. Sensible defaults apply until you set them:
+# subscription billing, interactsh public OOB, and no scoring keys.
 echo ""
-
-_ask_key "OPENAI_API_KEY" \
-    "Powers Garak scoring (openai provider)"
-_ask_key "AITEST_ANTHROPIC_API_KEY" \
-    "Powers Garak scoring (anthropic provider) — API key (sk-ant-...), NOT your Claude.ai login. Stored SEPARATELY (AITEST_) so it never bills your Smith agent's model calls."
-_ask_key "AZURE_OPENAI_API_KEY" \
-    "Powers Garak scoring (azure provider)"
-
-# ── Smith agent model auth: subscription (default) vs API key ─────────────────
-_set_env() {
-    python3 -c "
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-lines = [l for l in p.read_text().splitlines() if not l.startswith(sys.argv[2] + '=')]
-lines.append(sys.argv[2] + '=' + sys.argv[3])
-p.write_text('\n'.join(lines) + '\n')
-" "$ENV_FILE" "$1" "$2"
-}
+echo "  Alert channels, out-of-band callbacks, AI red-team scoring keys and the"
+echo "  Smith agent's model billing are now configured in the dashboard, not here."
+echo "  Open it (smith start → :7777) → Settings (gear, bottom-left) to add a bot"
+echo "  token/webhook, choose the OOB backend, add provider keys, or switch the"
+echo "  agent to API-key billing — any time, then send a test alert to confirm."
 echo ""
-echo "  Smith agent model auth — bill its model calls to your Claude SUBSCRIPTION (default) or an API key?"
-printf "  Use an API key for the Smith agent (bills credit) instead of your subscription? [y/N]: "
-IFS= read -r _use_api </dev/tty || true
-echo ""
-if [[ "${_use_api:-}" =~ ^[Yy] ]]; then
-    _set_env "SMITH_USE_API_KEY" "yes"
-    _set_env "SMITH_SPAWN_USE_API_KEY" "1"
-    _ask_key "ANTHROPIC_API_KEY" \
-        "The Claude API key the Smith agent (interactive + headless) will bill (sk-ant-...)"
-    ok "Smith agent will use the API key (SMITH_USE_API_KEY=yes)."
-else
-    _set_env "SMITH_USE_API_KEY" "no"
-    ok "Smith agent will use your Claude subscription (no ANTHROPIC_API_KEY written to .env)."
-fi
-
-# ── Alert channels (Telegram / Slack / Discord) ──────────────────────────────
-# Moved out of the installer: configure these in the dashboard Settings tab.
-echo ""
-echo "  Alert channels (Telegram / Slack / Discord) and periodic status pings are"
-echo "  now configured in the dashboard — no need to set them up here."
-echo "  Open the dashboard (smith start → :7777) → Settings to add a bot token or"
-echo "  webhook, then send a test alert to confirm delivery. Change them any time."
-echo ""
-echo "── Out-of-band (OOB) interaction backend ─────────────────────────────────────"
-echo "  Confirms BLIND vulns (blind SSRF/RCE/XXE/OAST-SQLi, DNS exfil) via callbacks."
-echo "  Pluggable backend:"
-echo "    OOB_MODE=interactsh (default) — DNS+HTTP via the bundled interactsh-client."
-echo "       blank OOB_SERVER_URL = public oast.fun; or your self-hosted interactsh URL."
-echo "    OOB_MODE=http — ANY HTTP request logger (e.g. https://oob-logger.example.com,"
-echo "       webhook.site). HTTP-only, zero infra. OOB_POLL_URL (optional, supports {id})"
-echo "       is the log read-endpoint for automatic polling."
-echo "  Press Enter on all to use interactsh public servers."
-echo ""
-
-_ask_key "OOB_MODE" \
-    "OOB backend: interactsh (default) or http (blank = interactsh)"
-_ask_key "OOB_SERVER_URL" \
-    "interactsh server URL, or http logger base URL (blank = public oast.fun)"
-_ask_key "OOB_SERVER_TOKEN" \
-    "Auth token for a protected self-hosted interactsh server (blank if none/public)"
-_ask_key "OOB_POLL_URL" \
-    "http-mode log read-endpoint, supports {id} (blank = interactsh or manual check)"
 
 # ── Auto-approve pentest-agent MCP tools ──────────────────────────────────────
 echo ""

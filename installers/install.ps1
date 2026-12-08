@@ -289,29 +289,11 @@ function Set-EnvKey {
 }
 
 Write-Host ''
-Write-Host '  API keys for AI red-teaming tools. Press Enter to skip any.'
-Write-Host ''
-Set-EnvKey 'OPENAI_API_KEY'            'OpenAI key — Garak scoring'
-# NOTE: the Garak anthropic key is stored as AITEST_ANTHROPIC_API_KEY (not
-# ANTHROPIC_API_KEY) so it never bills the Smith agent's own model calls — the
-# server re-exposes it as ANTHROPIC_API_KEY internally (mcp_server/_app.py:_load_dotenv).
-Set-EnvKey 'AITEST_ANTHROPIC_API_KEY'  'Anthropic API key (sk-ant-...) — Garak anthropic provider; stored separately from your Smith agent key'
-Set-EnvKey 'AZURE_OPENAI_API_KEY'      'Azure OpenAI key — Garak azure provider'
-
-Write-Host ''
-Write-Host '  Alert channels (Telegram / Slack / Discord) and periodic status pings are'
-Write-Host '  now configured in the dashboard — no need to set them up here.'
-Write-Host '  Open the dashboard (smith start → :7777) → Settings to add a bot token or'
-Write-Host '  webhook, then send a test alert to confirm delivery. Change them any time.'
-
-Write-Host ''
-Write-Host '  Out-of-band (OOB) interaction backend (optional) — blind SSRF/RCE/XXE confirmation.'
-Write-Host '    OOB_MODE=interactsh (default, blank) — DNS+HTTP via the bundled interactsh-client.'
-Write-Host '    OOB_MODE=http — any HTTP request logger (webhook.site etc.); zero infra.'
-Set-EnvKey 'OOB_MODE'         'OOB backend: interactsh (default) or http (blank = interactsh)'
-Set-EnvKey 'OOB_SERVER_URL'   'interactsh server URL (blank = public oast.fun) OR your http logger base URL'
-Set-EnvKey 'OOB_SERVER_TOKEN' 'Auth token for a self-hosted interactsh server (blank if none)'
-Set-EnvKey 'OOB_POLL_URL'     'http mode only: optional poll URL (supports {id}); blank otherwise'
+Write-Host '  Alert channels, out-of-band callbacks, AI red-team scoring keys and the'
+Write-Host '  Smith agent''s model billing are now configured in the dashboard, not here.'
+Write-Host '  Open it (smith start → :7777) → Settings (gear, bottom-left) to add a bot'
+Write-Host '  token/webhook, choose the OOB backend, add provider keys, or switch the'
+Write-Host '  agent to API-key billing — any time, then send a test alert to confirm.'
 
 # ── Claude Code permissions (auto-approve pentest-agent tools) ───────────────
 Write-Host ''
