@@ -112,7 +112,7 @@
     if (name === 'world-model')   pollWorldModel();
     if (name === 'threat-model')  pollThreatModel();
     if (name === 'setup-gates')   pollSetupGates();
-    if (name === 'logs')          pollLogs();
+    if (name === 'logs')          { pollLogs(); pollCot(); }
     if (name === 'session-log')   pollSessionLog();
     if (name === 'sessions')      pollSessions();
     if (name === 'settings' && typeof loadSettings === 'function') loadSettings();

@@ -1,16 +1,41 @@
 <!-- ── Tab: Logs ─────────────────────────────────────────────────────────── -->
 <div id="tab-logs" class="tab-content">
-  <div class="tab-head"><h2>Raw Logs</h2><p>The unprocessed <code>pentest.log</code> stream — full tool-call and result dumps in order. For the synthesised view see Timeline; for the per-session reasoning trail see Session Log.</p></div>
-  <div id="log-toolbar">
-    <select id="log-file-select" onchange="onLogFileChange()"
-      style="background:var(--bg-card);border:1px solid var(--border);color:var(--text);border-radius:var(--r-sm);
-             padding:0.2rem 0.5rem;font-size:var(--fs-xs);font-family:var(--font-mono);max-width:280px">
-      <option value="">current session</option>
-    </select>
-    <input id="log-filter" type="text" placeholder="Filter lines…" oninput="renderLogs()">
-    <label id="log-autoscroll-label">
-      <input type="checkbox" id="log-autoscroll" checked> auto-scroll
-    </label>
+  <div class="tab-head"><h2>Raw Logs</h2><p>Left: the unprocessed <code>pentest.log</code> stream — full tool-call and result dumps in order. Right: the <strong>chain-of-thought</strong> telemetry — the LLM's reasoning signal (decisions, notes, findings) streamed live from the current session. For the full per-session replay see Session Log; for the synthesised view see Timeline.</p></div>
+  <div class="logs-split">
+
+    <!-- ── Raw pentest.log ── -->
+    <section class="logs-pane logs-pane-raw">
+      <div class="logs-pane-head">
+        <h3 class="logs-pane-title">pentest.log</h3>
+        <div id="log-toolbar">
+          <select id="log-file-select" onchange="onLogFileChange()"
+            style="background:var(--bg-card);border:1px solid var(--border);color:var(--text);border-radius:var(--r-sm);
+                   padding:0.2rem 0.5rem;font-size:var(--fs-xs);font-family:var(--font-mono);max-width:220px">
+            <option value="">current session</option>
+          </select>
+          <input id="log-filter" type="text" placeholder="Filter lines…" oninput="renderLogs()">
+          <label id="log-autoscroll-label">
+            <input type="checkbox" id="log-autoscroll" checked> auto-scroll
+          </label>
+        </div>
+      </div>
+      <div id="log-output"></div>
+    </section>
+
+    <!-- ── Chain-of-thought telemetry (reasoning signal from /api/session-log) ── -->
+    <section class="logs-pane logs-pane-cot">
+      <div class="logs-pane-head">
+        <h3 class="logs-pane-title">Chain of Thought <span class="logs-pane-sub">LLM reasoning telemetry</span></h3>
+        <div id="cot-toolbar">
+          <input id="cot-filter" type="text" placeholder="Filter reasoning…" oninput="renderCot()">
+          <label id="cot-autoscroll-label">
+            <input type="checkbox" id="cot-autoscroll" checked> auto-scroll
+          </label>
+          <span id="cot-meta" class="air-sub-note"></span>
+        </div>
+      </div>
+      <div id="cot-output"><div class="empty-placeholder">No reasoning captured yet. Smith's decisions, notes and findings stream here as it works.</div></div>
+    </section>
+
   </div>
-  <div id="log-output"></div>
 </div>
