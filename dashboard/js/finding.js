@@ -335,9 +335,16 @@
       ${poc ? `<div class="dossier-rail-card"><div class="drail-heading">PoC files</div>${poc}</div>` : ''}
     </aside>`;
 
+    const removeCtl = data.archived
+      ? '<span class="badge" style="background:rgba(250,173,20,.18);color:#faad14">Archived</span>'
+      : `<button type="button" class="btn btn-danger btn-sm dossier-remove" data-finding-id="${esc(f.id || '')}"
+           title="Remove this finding — it is archived (hidden from the findings lists)">Remove finding</button>`;
     root.innerHTML = `
       <div class="dossier-masthead dossier-sev-${esc(sev)}">
-        <div class="dossier-badges">${badges}</div>
+        <div style="display:flex;align-items:flex-start;gap:.75rem;justify-content:space-between;flex-wrap:wrap">
+          <div class="dossier-badges">${badges}</div>
+          ${removeCtl}
+        </div>
         <h1 class="dossier-title">${esc(f.title || 'Untitled finding')}</h1>
         <div class="dossier-meta">${metaLine}</div>
       </div>
@@ -383,6 +390,33 @@
       if (statusEl && !root.innerHTML) statusEl.textContent = 'Waiting for the dashboard API…';
     }
   }
+
+  // Remove-finding delegation. Archives the finding (soft-delete): it drops out of
+  // the per-scan and All-findings lists but its URL still resolves (shows "Archived").
+  document.addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('.dossier-remove');
+    if (!btn) return;
+    const id = btn.getAttribute('data-finding-id') || fid;
+    if (!id) return;
+    if (!window.confirm('Remove this finding?\n\nIt is archived — hidden from this scan and from All findings. You can restore it from the findings store.')) return;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = 'Removing…';
+    try {
+      const r = await fetch('/api/findings/' + encodeURIComponent(id), { method: 'DELETE' });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.ok) {
+        _lastKey = '';            // force a re-render
+        await poll();             // reflect the archived state immediately
+      } else {
+        btn.disabled = false; btn.textContent = orig;
+        window.alert('Could not remove this finding.');
+      }
+    } catch (e) {
+      btn.disabled = false; btn.textContent = orig;
+      window.alert('Could not remove this finding — is the dashboard API running?');
+    }
+  });
 
   // Copy-button delegation.
   document.addEventListener('click', (ev) => {

@@ -288,10 +288,12 @@
   // sortable-style table. The whole row opens the dossier; the title is the
   // keyboard-focusable link, so the row stays accessible.
   function _fxTable(items) {
+    const pickHead = _fxSelectMode ? '<th class="fxc-pick"></th>' : '';
     return `<div class="fx-table-wrap"><table class="fx-table">
       <thead><tr>
-        <th class="fxc-sev">Sev</th><th class="fxc-title">Title</th><th class="fxc-ep">Endpoint</th>
+        ${pickHead}<th class="fxc-sev">Sev</th><th class="fxc-title">Title</th><th class="fxc-ep">Endpoint</th>
         <th class="fxc-tool">Tool</th><th class="fxc-ver">Verification</th><th class="fxc-cwe">CWE</th><th class="fxc-time">Time</th>
+        <th class="fxc-remove" aria-label="Remove"></th>
       </tr></thead>
       <tbody>${items.map(tableRowHTML).join('')}</tbody>
     </table></div>`;
@@ -305,14 +307,19 @@
     const fpBadge  = f.status === 'false_positive'
       ? '<span class="badge" style="background:rgba(107,104,144,.2);color:var(--text-dim)">FP</span>' : '';
     const triaged  = f.adjudication?.rationale ? '<span class="fx-triaged" title="Senior-reviewed">⚖</span>' : '';
+    // Checkbox click must not bubble to the row's open-finding handler.
+    const pickCell = _fxSelectMode
+      ? `<td class="fxc-pick"><input type="checkbox" class="fx-pick" data-id="${esc(f.id)}" ${_fxSelected.has(f.id) ? 'checked' : ''} onclick="event.stopPropagation()" onchange="fxPick(this)" aria-label="Select finding"></td>`
+      : '';
     return `<tr class="fx-row sev-${f.severity}" onclick="openFinding(event,'${esc(f.id)}')" title="Open finding detail">
-      <td class="fxc-sev"><span class="badge badge-${f.severity}"><span class="sev-dot"></span>${f.severity}</span></td>
+      ${pickCell}<td class="fxc-sev"><span class="badge badge-${f.severity}"><span class="sev-dot"></span>${f.severity}</span></td>
       <td class="fxc-title"><a class="fx-row-title" href="/finding/${encodeURIComponent(f.id)}">${esc(f.title)}</a>${newBadge}${fpBadge}${triaged}</td>
       <td class="fxc-ep">${esc(ep)}</td>
       <td class="fxc-tool">${f.tool_used ? `<span class="meta-chip chip-tool">${esc(f.tool_used)}</span>` : ''}</td>
       <td class="fxc-ver"><span class="vbadge vbadge-${vs}" title="${esc(VS_HELP[vs] || vs.replace(/_/g, ' '))}">${VS_LABELS[vs] || vs}</span></td>
       <td class="fxc-cwe"${f.cve ? ` title="${esc(f.cve)}"` : ''}>${f.cve ? esc(f.cve) : '—'}</td>
       <td class="fxc-time">${ts}</td>
+      <td class="fxc-remove"><button type="button" class="fx-remove-btn" title="Remove finding" aria-label="Remove finding" onclick="removeFinding(event,'${esc(f.id)}')">&#10005;</button></td>
     </tr>`;
   }
 
@@ -569,6 +576,91 @@
         }
       })
       .catch(() => alert('Failed to clear — is the dashboard API running?'));
+  }
+
+  // ── Remove findings (individual + bulk) ────────────────────────────────────
+  // Removing archives a finding (soft-delete): it drops out of this scan's list
+  // and out of All findings, but can be restored from the findings store. The
+  // whole-scan wipe above is the destructive "Clear all data".
+  let _fxSelectMode = false;
+  const _fxSelected = new Set();
+
+  function fxPick(cb) {
+    const id = cb && cb.getAttribute('data-id');
+    if (!id) return;
+    if (cb.checked) _fxSelected.add(id); else _fxSelected.delete(id);
+    _fxUpdateBulkBar();
+  }
+
+  function _fxUpdateBulkBar() {
+    const bar = document.getElementById('fx-bulk-remove');
+    if (!bar) return;
+    const n = _fxSelected.size;
+    bar.textContent = n ? `Remove selected (${n})` : 'Remove selected';
+    bar.disabled = !n;
+  }
+
+  // Toggle the per-row checkboxes + the bulk "Remove selected" button.
+  function toggleFindingsSelect() {
+    _fxSelectMode = !_fxSelectMode;
+    _fxSelected.clear();
+    const toggle = document.getElementById('fx-select-toggle');
+    const bar = document.getElementById('fx-bulk-remove');
+    if (toggle) { toggle.classList.toggle('active', _fxSelectMode); toggle.textContent = _fxSelectMode ? 'Done' : 'Select'; }
+    if (bar) bar.hidden = !_fxSelectMode;
+    _fxUpdateBulkBar();
+    renderFindingsTable(allData.findings || []);
+  }
+
+  async function removeFinding(ev, id) {
+    if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+    if (!id) return;
+    const f = (allData.findings || []).find(x => x.id === id);
+    const title = f ? f.title : 'this finding';
+    const ok = (typeof confirmAction === 'function')
+      ? await confirmAction({
+          title: 'Remove finding?',
+          body: `“${title}” is archived — hidden from this scan and from All findings. You can restore it from the findings store.`,
+          confirmLabel: 'Remove',
+        })
+      : window.confirm('Remove “' + title + '”?');
+    if (!ok) return;
+    await _fxDeleteIds([id]);
+  }
+
+  async function removeSelectedFindings() {
+    const ids = [..._fxSelected];
+    if (!ids.length) return;
+    const ok = (typeof confirmAction === 'function')
+      ? await confirmAction({
+          title: `Remove ${ids.length} finding${ids.length === 1 ? '' : 's'}?`,
+          body: 'They are archived — hidden from this scan and from All findings. You can restore them from the findings store.',
+          confirmLabel: `Remove ${ids.length}`,
+        })
+      : window.confirm(`Remove ${ids.length} findings?`);
+    if (!ok) return;
+    await _fxDeleteIds(ids);
+  }
+
+  async function _fxDeleteIds(ids) {
+    try {
+      const r = await fetch('/api/findings/delete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: ids }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || !d.ok) { alert('Could not remove — is the dashboard API running?'); return; }
+      // Drop them locally so the list updates without waiting for the next poll.
+      const gone = new Set(ids);
+      allData.findings = (allData.findings || []).filter(f => !gone.has(f.id));
+      ids.forEach(id => _fxSelected.delete(id));
+      try { sessionStorage.setItem(_FINDINGS_CACHE_KEY, JSON.stringify(allData)); } catch { /* ignore */ }
+      renderFindings();
+      _fxUpdateBulkBar();
+    } catch (e) {
+      alert('Could not remove — is the dashboard API running?');
+    }
   }
 
   // ── Topology tab ──────────────────────────────────────────────────────────

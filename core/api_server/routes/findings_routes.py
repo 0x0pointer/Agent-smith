@@ -410,3 +410,48 @@ async def api_delete_finding(finding_id: str, request: Request) -> JSONResponse:
     except Exception:
         _log.exception("api_delete_finding failed")
         return JSONResponse({"ok": False, "error": _api._ERR_REQUEST_FAILED}, status_code=400)
+
+
+# Cap a single bulk call so a malformed/huge body can't spin the archive loop.
+_BULK_DELETE_MAX = 500
+
+
+@router.post("/api/findings/delete")
+async def api_delete_findings_bulk(request: Request) -> JSONResponse:
+    """Archive several findings of THIS scan at once (soft-delete → archived[]).
+
+    Body: ``{"ids": ["<finding_id>", ...]}``. Scoped to the request's run (the
+    per-scan Findings tab's token), exactly like the single DELETE above; each id
+    is moved findings[] → archived[] so it drops out of every list but can be
+    restored from the store. Returns ``{removed, requested, missing}``.
+    """
+    from core.findings import delete_finding
+    run_id = getattr(request.state, "run_id", None) or None
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    ids = body.get("ids") if isinstance(body, dict) else None
+    if not isinstance(ids, list) or not ids:
+        return JSONResponse({"ok": False, "error": "no findings given"}, status_code=400)
+    # De-dupe while preserving order; drop blanks.
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in ids[:_BULK_DELETE_MAX]:
+        fid = str(raw or "").strip()
+        if fid and fid not in seen:
+            seen.add(fid)
+            ordered.append(fid)
+    removed = 0
+    missing: list[str] = []
+    for fid in ordered:
+        try:
+            ok = await delete_finding(fid, run_id=run_id)
+        except Exception:
+            _log.exception("api_delete_findings_bulk: delete %s failed", fid)
+            ok = False
+        if ok:
+            removed += 1
+        else:
+            missing.append(fid)
+    return JSONResponse({"ok": True, "removed": removed, "requested": len(ordered), "missing": missing})
