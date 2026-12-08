@@ -34,15 +34,6 @@ function Invoke-NativeQuiet {
     finally { $ErrorActionPreference = $prev }
 }
 
-# Windows PowerShell 5.1 writes a BOM with -Encoding utf8; a BOM on the first
-# .env line turns the first key into "﻿KEY" (silently ignored). Write
-# UTF-8 without a BOM.
-function Write-TextNoBom {
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Content)
-    $enc = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($Path, $Content, $enc)
-}
-
 Write-Host ''
 Write-Host '  pentest-agent installer (Codex / Windows)'
 Write-Host '  ========================================='
@@ -111,43 +102,16 @@ Get-ChildItem -Path (Join-Path $RepoDir 'skills') -Recurse -File -Filter 'SKILL.
 }
 Write-Ok "$installed Codex skills installed"
 
-# ── API keys ─────────────────────────────────────────────────────────────────
-# The MCP server loads this checkout's .env (mcp_server/_app.py:_load_dotenv),
-# so the keys below power Garak scoring and the optional alert bridges under
-# Codex exactly as they do under Claude Code.
+# ── .env file setup ──────────────────────────────────────────────────────────
+# The MCP server loads this checkout's .env (mcp_server/_app.py:_load_dotenv).
+# Runtime config (alert channels, OOB backend, Garak scoring keys, agent model
+# billing) is set in the dashboard Settings tab now — here we only ensure .env
+# exists.
 $EnvFile = Join-Path $RepoDir '.env'
 if (-not (Test-Path $EnvFile) -and (Test-Path (Join-Path $RepoDir '.env.example'))) {
     Copy-Item -Path (Join-Path $RepoDir '.env.example') -Destination $EnvFile
 } elseif (-not (Test-Path $EnvFile)) {
     New-Item -Path $EnvFile -ItemType File | Out-Null
-}
-
-function Set-EnvKey {
-    param([string]$Key, [string]$Description)
-    $existing = $null
-    Get-Content $EnvFile -ErrorAction SilentlyContinue | Where-Object { $_ -match "^$Key=(.*)$" } | Select-Object -First 1 | ForEach-Object {
-        $existing = $Matches[1]
-    }
-    if ($existing) {
-        Write-Host "  $Key already set. New value (Enter to keep):" -NoNewline
-    } else {
-        Write-Host "  $Key — $Description"
-        Write-Host "  Value (Enter to skip):" -NoNewline
-    }
-    $sec = Read-Host -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    $val  = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) | Out-Null
-    if ($val) {
-        $lines = @(Get-Content $EnvFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch "^$Key=" })
-        $lines += "$Key=$val"
-        Write-TextNoBom -Path $EnvFile -Content (($lines -join "`r`n") + "`r`n")
-        Write-Ok "$Key saved"
-    } elseif ($existing) {
-        Write-Ok "$Key unchanged"
-    } else {
-        Write-Warn "$Key skipped"
-    }
 }
 
 Write-Host ''

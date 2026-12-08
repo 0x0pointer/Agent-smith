@@ -260,34 +260,6 @@ if (-not (Test-Path $EnvFile) -and (Test-Path (Join-Path $RepoDir '.env.example'
     New-Item -Path $EnvFile -ItemType File | Out-Null
 }
 
-function Set-EnvKey {
-    param([string]$Key, [string]$Description)
-    $existing = $null
-    Get-Content $EnvFile | Where-Object { $_ -match "^$Key=(.*)$" } | Select-Object -First 1 | ForEach-Object {
-        $existing = $Matches[1]
-    }
-    if ($existing) {
-        Write-Host "  $Key already set. New value (Enter to keep):" -NoNewline
-    } else {
-        Write-Host "  $Key — $Description"
-        Write-Host "  Value (Enter to skip):" -NoNewline
-    }
-    $sec = Read-Host -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    $val  = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) | Out-Null
-    if ($val) {
-        $lines = @(Get-Content $EnvFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch "^$Key=" })
-        $lines += "$Key=$val"
-        Write-TextNoBom -Path $EnvFile -Content (($lines -join "`r`n") + "`r`n")
-        Write-Ok "$Key saved"
-    } elseif ($existing) {
-        Write-Ok "$Key unchanged"
-    } else {
-        Write-Warn "$Key skipped"
-    }
-}
-
 Write-Host ''
 Write-Host '  Alert channels, out-of-band callbacks, AI red-team scoring keys and the'
 Write-Host '  Smith agent''s model billing are now configured in the dashboard, not here.'

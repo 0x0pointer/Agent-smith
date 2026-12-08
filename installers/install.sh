@@ -337,11 +337,7 @@ if [ ${#_SKILL_MISSING[@]} -gt 0 ]; then
     warn "Missing skills: ${_SKILL_MISSING[*]}"
 fi
 
-# ── API keys (AI testing tools) ──────────────────────────────────────────────
-echo ""
-echo "API keys are stored in $REPO_DIR/.env (mode 600) and loaded automatically."
-echo ""
-
+# ── .env file setup (runtime config is done in the dashboard Settings tab) ────
 ENV_FILE="$REPO_DIR/.env"
 if [ ! -f "$ENV_FILE" ] && [ -f "$REPO_DIR/.env.example" ]; then
     cp "$REPO_DIR/.env.example" "$ENV_FILE"
@@ -349,38 +345,6 @@ else
     touch "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
-
-_ask_key() {
-    local key="$1"
-    local desc="$2"
-    local value=""
-    local existing
-    existing=$(grep -E "^${key}=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2-) || true
-    if [[ -n "$existing" ]]; then
-        printf "  %s already set. New value (Enter to keep): " "$key"
-    else
-        printf "  %s — %s\n  Value (Enter to skip): " "$key" "$desc"
-    fi
-    # Read from /dev/tty so heredocs in the write path don't steal stdin.
-    # -s hides the key as it's typed.
-    IFS= read -r -s value </dev/tty || true
-    echo ""
-    if [[ -n "$value" ]]; then
-        # Write the key=value pair using Python to avoid sed injection
-        python3 -c "
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-lines = [l for l in p.read_text().splitlines() if not l.startswith(sys.argv[2] + '=')]
-lines.append(sys.argv[2] + '=' + sys.argv[3])
-p.write_text('\n'.join(lines) + '\n')
-" "$ENV_FILE" "$key" "$value"
-        ok "$key saved"
-    elif [[ -n "$existing" ]]; then
-        ok "$key unchanged"
-    else
-        warn "$key skipped"
-    fi
-}
 
 # ── Runtime config now lives in the dashboard Settings tab ────────────────────
 # Alert channels (Telegram/Slack/Discord) + status pings, the out-of-band (OOB)
