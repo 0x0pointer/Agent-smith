@@ -1957,7 +1957,7 @@
       display: inline-flex; align-items: center; justify-content: center;
       width: 24px; height: 24px; padding: 0; line-height: 1; font-size: var(--fs-xs);
       color: var(--text-dim); background: transparent; border: 1px solid transparent;
-      border-radius: 6px; cursor: pointer; opacity: 0;
+      border-radius: var(--r-md); cursor: pointer; opacity: 0;
       transition: opacity var(--dur-fast), color var(--dur-fast), background var(--dur-fast), border-color var(--dur-fast);
     }
     .fx-row:hover .fx-remove-btn, .fx-remove-btn:focus-visible { opacity: 1; }
