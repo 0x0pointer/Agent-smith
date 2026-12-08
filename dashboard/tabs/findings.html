@@ -21,6 +21,10 @@
         <option value="newest">Newest first</option>
       </select>
     </label>
+    <button type="button" class="btn btn-secondary btn-sm" id="fx-select-toggle" onclick="toggleFindingsSelect()"
+      title="Select findings to remove in bulk">Select</button>
+    <button type="button" class="btn btn-danger btn-sm" id="fx-bulk-remove" onclick="removeSelectedFindings()"
+      title="Remove the selected findings (archives them)" hidden disabled>Remove selected</button>
     <div class="fx-export">
       <button type="button" class="btn btn-secondary btn-sm" id="findings-export-btn" onclick="toggleExportMenu()"
         aria-expanded="false" aria-controls="findings-export-menu">Export</button>

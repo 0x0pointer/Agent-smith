@@ -283,3 +283,63 @@ async def api_platform_findings(request: Request) -> JSONResponse:
     out.sort(key=lambda f: f["timestamp"], reverse=True)
     out.sort(key=lambda f: rank[f["severity"]])
     return JSONResponse({"findings": out})
+
+
+# Cap a single cross-scan bulk delete so a malformed body can't spin the loop.
+_BULK_DELETE_MAX = 1000
+
+
+@router.post("/api/platform/findings/delete")
+async def api_platform_delete_findings(request: Request) -> JSONResponse:
+    """Archive (soft-delete) findings across scans. Operator-only.
+
+    Body: ``{"items": [{"run_id": "<id|local>", "finding_id": "<id>"}, ...]}``.
+    Each finding is moved findings[] → archived[] in ITS OWN scan's store (the
+    control-plane snapshot, or the client-driven ``local`` scan's findings.json
+    when ``run_id`` is ``local``/empty), so it drops out of every list but can be
+    restored. Backs both the per-row remove and the "Remove selected" action on
+    the All-findings page. Returns ``{removed, requested, failed}``.
+    """
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    items = body.get("items") if isinstance(body, dict) else None
+    if not isinstance(items, list) or not items:
+        return JSONResponse({"error": "no findings given"}, status_code=400)
+
+    from core.findings import delete_finding
+
+    seen: set[tuple[str, str]] = set()
+    removed = 0
+    requested = 0
+    failed: list[dict] = []
+    for it in items[:_BULK_DELETE_MAX]:
+        if not isinstance(it, dict):
+            failed.append({"finding_id": None, "reason": "bad item"})
+            continue
+        fid = str(it.get("finding_id") or "").strip()
+        run_id = str(it.get("run_id") or "").strip()
+        if not fid:
+            failed.append({"finding_id": fid, "run_id": run_id, "reason": "missing finding_id"})
+            continue
+        key = (run_id, fid)
+        if key in seen:
+            continue
+        seen.add(key)
+        requested += 1
+        # A local / client-driven finding lives in findings.json (run_id=None);
+        # a control-plane finding lives in its run's snapshot.
+        store_run = None if run_id in ("", LOCAL_RUN_ID) else run_id
+        try:
+            ok = await delete_finding(fid, run_id=store_run)
+        except Exception:
+            _LOG.exception("platform bulk delete: %s (%s) failed", fid, run_id)
+            ok = False
+        if ok:
+            removed += 1
+        else:
+            failed.append({"finding_id": fid, "run_id": run_id, "reason": "not found"})
+    return JSONResponse({"ok": True, "removed": removed, "requested": requested, "failed": failed})
