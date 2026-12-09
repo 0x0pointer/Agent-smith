@@ -32,7 +32,7 @@ _LOCAL_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "192.168.",
 # Curated model ids for clients whose models are not discoverable from a local
 # config. Short on purpose; the run request may still carry any id the client
 # accepts. claude ids follow the Claude 5 family; codex are best-effort (untested).
-_CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+_CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
 _CODEX_MODELS = ("gpt-5.5-codex", "gpt-5.5", "gpt-5.5-mini")
 
 
