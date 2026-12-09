@@ -110,6 +110,26 @@
       </div>
     </section>
 
+    <!-- Scanning capacity ──────────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-platform-title">
+      <div class="settings-card-head">
+        <h3 id="set-platform-title" class="settings-card-title">Scanning capacity</h3>
+      </div>
+      <p class="settings-card-hint">
+        The most scans allowed to run at the same time, across <strong>New Scan</strong> and the
+        <strong>Scheduler</strong>. A New Scan beyond this limit is refused until one finishes, the
+        Scheduler defers its due scans rather than exceed it, and the planner won’t let you queue more
+        than this many on one day. Applies immediately.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field settings-field-narrow">
+          <span>Max parallel scans</span>
+          <input type="number" id="set-max-parallel" min="1" max="50" step="1" inputmode="numeric"
+                 placeholder="3">
+        </label>
+      </div>
+    </section>
+
     <!-- Out-of-band callbacks ─────────────────────────────────────────────── -->
     <section class="settings-card" aria-labelledby="set-oob-title">
       <div class="settings-card-head">
