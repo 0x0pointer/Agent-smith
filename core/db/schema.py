@@ -60,3 +60,51 @@ run_work_items = Table(
     Column("finished_at", Text, nullable=False, default=""),
     UniqueConstraint("run_id", "dedup_key", name="uq_run_work_dedup"),
 )
+
+# ── Scan scheduler ───────────────────────────────────────────────────────────
+# A `scheduled_scans` row is the DEFINITION (a saved scan request + a "when");
+# `scheduled_occurrences` are the concrete fires the planner and queue render.
+# Same durable-queue shape as run_work_items: idempotent inserts via a UNIQUE
+# constraint, and an atomic status flip to claim a row (see repository).
+#   schedule.status:   active | paused | archived
+#   occurrence.status: scheduled -> queued -> running -> completed | failed
+#                      | skipped (missed window / capacity) | canceled
+# dedupe_key is NULL when absent so operator schedules never collide; a producer
+# (Source / CI) sets it to make re-posting idempotent (NULLs are distinct under a
+# UNIQUE constraint in both SQLite and Postgres).
+scheduled_scans = Table(
+    "scheduled_scans",
+    metadata,
+    Column("id", Text, primary_key=True),                               # "sch_<uuid>"
+    Column("producer", Text, nullable=False, default="operator"),       # operator | source | ci | …
+    Column("created_by", Text, nullable=False, default=""),             # token subject
+    Column("label", Text, nullable=False, default=""),
+    Column("status", Text, nullable=False, default="active"),
+    Column("payload_json", Text, nullable=False, default="{}"),         # the scan request (create_run payload)
+    Column("schedule_kind", Text, nullable=False, default="once"),      # once | recurring
+    Column("run_at", Text, nullable=False, default=""),                 # ISO-UTC, one-off
+    Column("recurrence_json", Text, nullable=False, default="{}"),      # {kind, time, tz, weekdays|day_of_month|cron, until}
+    Column("window_json", Text, nullable=False, default="{}"),          # {not_before, must_finish_by}
+    Column("grace_seconds", Integer, nullable=False, default=7200),     # miss window -> skip after this
+    Column("dedupe_key", Text, nullable=True),                          # NULL = no dedupe (see note above)
+    Column("next_fire_at", Text, nullable=False, default=""),
+    Column("last_fired_at", Text, nullable=False, default=""),
+    Column("created_at", Text, nullable=False, default=""),
+    Column("updated_at", Text, nullable=False, default=""),
+    UniqueConstraint("producer", "dedupe_key", name="uq_sched_dedupe"),
+)
+
+scheduled_occurrences = Table(
+    "scheduled_occurrences",
+    metadata,
+    Column("id", Integer, primary_key=True, autoincrement=True),
+    Column("schedule_id", Text, nullable=False),
+    Column("scheduled_for", Text, nullable=False),                      # ISO-UTC — the planner key
+    Column("status", Text, nullable=False, default="scheduled"),
+    Column("skip_reason", Text, nullable=False, default=""),
+    Column("run_id", Text, nullable=False, default=""),                 # FK -> runs once fired
+    Column("created_at", Text, nullable=False, default=""),
+    Column("started_at", Text, nullable=False, default=""),
+    Column("finished_at", Text, nullable=False, default=""),
+    UniqueConstraint("schedule_id", "scheduled_for", name="uq_occ"),    # idempotent materialisation
+)

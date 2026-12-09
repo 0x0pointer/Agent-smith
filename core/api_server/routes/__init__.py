@@ -33,6 +33,7 @@ from . import sessions_routes  # noqa: E402,F401
 from . import skill_usage_routes  # noqa: E402,F401
 from . import runs_routes  # noqa: E402,F401
 from . import platform_routes  # noqa: E402,F401
+from . import scheduler_routes  # noqa: E402,F401
 from . import knowledge_routes  # noqa: E402,F401
 from . import fs_routes  # noqa: E402,F401
 from . import settings_routes  # noqa: E402,F401

@@ -29,7 +29,6 @@ _CLIENT_LABELS = {"opencode": "opencode", "claude": "Claude", "codex": "Codex"}
 _LOCAL_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "192.168.",
                 "10.", "100.", ".tiiny", ".local")
 
-# Curated models for clients whose list is not discoverable from a local config.
 # FALLBACK model lists for claude and codex. At runtime the picker prefers each
 # CLI's own model-catalog cache (``_claude_catalog_models`` / ``_codex_catalog_models``)
 # so it self-updates; these curated lists are used only when that cache is missing or
