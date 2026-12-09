@@ -141,3 +141,43 @@ def test_api_finding_drops_chain_flowchart_fields(tmp_path, monkeypatch):
     assert "svg" not in chain and "mermaid" not in chain
     assert chain["pretty_steps"][0]["to"]["title"] == "Entry"
     mock_render.assert_not_called()
+
+
+# ── POST /api/findings/delete — run-scoped bulk archive ──────────────────────
+
+def _write_both(tmp_path, monkeypatch, data):
+    """Point BOTH the read file (api_server) and the write file (core.findings)
+    at one temp findings.json, so the bulk-delete round-trips in a single-run test."""
+    import core.api_server as srv
+    import core.findings as cf
+    f = tmp_path / "findings.json"
+    f.write_text(json.dumps(data))
+    monkeypatch.setattr(srv, "_FINDINGS_FILE", f)
+    monkeypatch.setattr(cf, "FINDINGS_FILE", f)
+    return f
+
+
+def test_bulk_delete_archives_several_findings(tmp_path, monkeypatch):
+    f = _write_both(tmp_path, monkeypatch, {"meta": {}, "findings": [
+        {"id": "a", "title": "A", "severity": "high"},
+        {"id": "b", "title": "B", "severity": "low"},
+        {"id": "c", "title": "C", "severity": "info"},
+    ], "archived": []})
+
+    # Dupe 'a' is counted once; a blank id is dropped; a missing id is reported.
+    resp = client.post("/api/findings/delete", json={"ids": ["a", "c", "a", "", "missing"]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["removed"] == 2 and body["requested"] == 3
+    assert body["missing"] == ["missing"]
+
+    data = json.loads(f.read_text())
+    assert [x["id"] for x in data["findings"]] == ["b"]
+    assert sorted(x["id"] for x in data["archived"]) == ["a", "c"]
+
+
+def test_bulk_delete_rejects_an_empty_or_missing_list(tmp_path, monkeypatch):
+    _write_both(tmp_path, monkeypatch, {"meta": {}, "findings": [], "archived": []})
+    assert client.post("/api/findings/delete", json={"ids": []}).status_code == 400
+    assert client.post("/api/findings/delete", json={}).status_code == 400
+    assert client.post("/api/findings/delete", json={"ids": "nope"}).status_code == 400

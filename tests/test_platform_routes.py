@@ -501,3 +501,74 @@ def test_needs_you_is_empty_for_a_terminated_run():
     assert platform_routes._needs_you("intervention_required", stale_session, None)
     assert platform_routes._needs_you("idle", {}, None)
     assert platform_routes._needs_you("running", {}, open_wl)
+
+
+# ── POST /api/platform/findings/delete — cross-scan archive (operator) ────────
+
+def test_platform_bulk_delete_archives_across_scans(platform):
+    repo = platform["repo"]
+    _seed(repo, "run-a", "https://a.example", "complete", "2026-01-01T00:00:00+00:00",
+          findings=[("critical", "SQLi", ""), ("low", "Headers", "")])
+    _seed(repo, "run-b", "https://b.example", "running", "2026-01-02T00:00:00+00:00",
+          findings=[("high", "XSS", "")])
+    client, token = platform["client"], platform["token"]
+
+    resp = client.post("/api/platform/findings/delete", headers=_headers(token), json={"items": [
+        {"run_id": "run-a", "finding_id": "run-a-0"},
+        {"run_id": "run-b", "finding_id": "run-b-0"},
+        {"run_id": "run-a", "finding_id": "run-a-0"},        # dupe — counted once
+        {"run_id": "run-a", "finding_id": "nope"},           # missing — reported
+        {"run_id": "run-a"},                                 # no finding_id — reported
+    ]})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["removed"] == 2 and body["requested"] == 3
+    reasons = {(fail["finding_id"], fail["reason"]) for fail in body["failed"]}
+    assert reasons == {("nope", "not found"), ("", "missing finding_id")}
+
+    a = repo.load_snapshot("run-a", "findings")
+    b = repo.load_snapshot("run-b", "findings")
+    assert [f["id"] for f in a["findings"]] == ["run-a-1"]
+    assert [f["id"] for f in a.get("archived", [])] == ["run-a-0"]
+    assert b["findings"] == [] and [f["id"] for f in b.get("archived", [])] == ["run-b-0"]
+
+    # The flattened list no longer shows the archived findings.
+    listed = client.get("/api/platform/findings", headers=_headers(token)).json()["findings"]
+    assert {(f["run_id"], f["id"]) for f in listed} == {("run-a", "run-a-1")}
+
+
+def test_platform_bulk_delete_handles_the_local_scan(platform, monkeypatch):
+    import core.findings as cf
+    f = platform["tmp"] / "local_findings.json"
+    f.write_text(json.dumps({"meta": {}, "findings": [
+        {"id": "L1", "title": "Local", "severity": "medium", "target": "legacy.example"}], "archived": []}))
+    monkeypatch.setattr(cf, "FINDINGS_FILE", f)
+    client, token = platform["client"], platform["token"]
+
+    # run_id "local" (and "") routes to the client-driven findings.json, not a DB snapshot.
+    resp = client.post("/api/platform/findings/delete", headers=_headers(token),
+                       json={"items": [{"run_id": "local", "finding_id": "L1"}]})
+    assert resp.status_code == 200 and resp.json()["removed"] == 1
+    data = json.loads(f.read_text())
+    assert data["findings"] == [] and [x["id"] for x in data["archived"]] == ["L1"]
+
+
+def test_platform_bulk_delete_rejects_an_empty_body(platform):
+    client, token = platform["client"], platform["token"]
+    assert client.post("/api/platform/findings/delete", headers=_headers(token),
+                       json={"items": []}).status_code == 400
+    assert client.post("/api/platform/findings/delete", headers=_headers(token),
+                       json={}).status_code == 400
+
+
+def test_platform_bulk_delete_is_operator_only(platform):
+    client = platform["client"]
+    _seed(platform["repo"], "run-a", "https://a.example", "running", "2026-01-01T00:00:00+00:00",
+          findings=[("high", "XSS", "")])
+    run_token = dashboard_auth.mint_run_token("run-a")
+
+    assert client.post("/api/platform/findings/delete", json={"items": []}).status_code == 401
+    assert client.post("/api/platform/findings/delete", headers=_headers(run_token),
+                       json={"items": [{"run_id": "run-a", "finding_id": "run-a-0"}]}).status_code == 403
+    # The run's own finding is untouched by the forbidden call.
+    assert [f["id"] for f in platform["repo"].load_snapshot("run-a", "findings")["findings"]] == ["run-a-0"]

@@ -8,7 +8,13 @@
       <h2>All findings</h2>
       <p>Everything Smith has found, across every scan and app. Open one for the evidence and how to reproduce it.</p>
     </div>
-    <button type="button" class="btn btn-secondary btn-sm" id="pf-findings-export">Export CSV</button>
+    <div class="pf-head-actions">
+      <button type="button" class="btn btn-secondary btn-sm" id="pf-findings-select"
+        title="Select findings to remove in bulk">Select</button>
+      <button type="button" class="btn btn-danger btn-sm" id="pf-findings-remove"
+        title="Remove the selected findings (archives them)" hidden disabled>Remove selected</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="pf-findings-export">Export CSV</button>
+    </div>
   </div>
 
   <div class="runs-toolbar pf-toolbar" role="search" aria-label="Filter findings">

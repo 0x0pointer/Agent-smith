@@ -15,6 +15,11 @@
 
     :root {
       color-scheme: dark;   /* native controls (selects, scrollbars, date pickers, autofill) follow the app, not the OS */
+      /* Belt-and-suspenders against a mobile horizontal scrollbar: clip anything that
+         still overflows the viewport width. `clip` (not `hidden`) does NOT create a
+         scroll container, so position:sticky headers/nav keep working. Real fixes make
+         text wrap/truncate within its component; this only catches the stragglers. */
+      overflow-x: clip;
       --bg:             #13112e;
       --bg-card:        #1a1840;
       --bg-raised:      #2d2b55;
@@ -1285,7 +1290,12 @@
     .rail-footer .clear-btn { width: 100%; text-align: center; }
 
     /* ── Main column + sticky status ── */
-    .main { min-width: 0; padding: 0 2rem 1.5rem; }
+    /* overflow-x: clip contains any over-wide child (a long mono string, a wide
+       row) inside the content column so it never spills out to scroll the whole
+       page sideways on mobile. `clip` (not `hidden`/`auto`) does NOT create a
+       scroll container, so the sticky #scan-bar inside .main keeps sticking.
+       Real fixes still make text wrap/truncate; this is the catch-all. */
+    .main { min-width: 0; padding: 0 2rem 1.5rem; overflow-x: clip; }
     /* #status is a plain freshness line that lives inside the (gradient-backed)
        scan bar. It must NOT paint a flat var(--bg) panel + border of its own —
        that showed as a mismatched band over the gradient page background. Keep it
@@ -1939,6 +1949,20 @@
     .fxc-time { width: 76px; color: var(--text-dim); overflow: hidden; }
     .fx-triaged { color: var(--sev-medium); margin-left: 6px; cursor: help; }
     .fx-table .new-badge { margin-left: 6px; }
+    /* Remove control + bulk-select checkbox (findings table) */
+    .fxc-pick { width: 2.2rem; text-align: center; }
+    .fxc-remove { width: 2.4rem; text-align: center; }
+    .fx-pick { width: 15px; height: 15px; cursor: pointer; accent-color: var(--danger); }
+    .fx-remove-btn {
+      display: inline-flex; align-items: center; justify-content: center;
+      width: 24px; height: 24px; padding: 0; line-height: 1; font-size: var(--fs-xs);
+      color: var(--text-dim); background: transparent; border: 1px solid transparent;
+      border-radius: var(--r-md); cursor: pointer; opacity: 0;
+      transition: opacity var(--dur-fast), color var(--dur-fast), background var(--dur-fast), border-color var(--dur-fast);
+    }
+    .fx-row:hover .fx-remove-btn, .fx-remove-btn:focus-visible { opacity: 1; }
+    .fx-remove-btn:hover { color: var(--danger); background: rgba(255,77,79,0.1); border-color: rgba(255,77,79,0.4); }
+    #fx-select-toggle.active, #pf-findings-select.active { border-color: var(--danger); color: #ff8587; background: rgba(255,77,79,0.08); }
     /* Narrow/compact: lead with severity + title + tool + time; drop the secondary
        columns. 7 fixed columns (sum ~726px) don't fit a sub-~960px content area, so
        below that the table would overflow — switch to the compact 4-column layout
@@ -2028,8 +2052,15 @@
     .wm-list { display:flex; flex-direction:column; gap:0.1rem; }
     .wm-row { display:flex; align-items:center; gap:0.6rem; font-size: var(--fs-sm); padding:0.4rem 0.5rem; border-radius: var(--r-md); }
     .wm-row:hover { background:rgba(123,120,255,0.06); }
-    .wm-row-label { color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .wm-why { color:var(--text-dim); font-size: var(--fs-2xs); margin-left:auto; white-space:nowrap; }
+    .wm-row-label { color:var(--text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; flex:1 1 auto; }
+    .wm-why { color:var(--text-dim); font-size: var(--fs-2xs); margin-left:auto; white-space:nowrap; min-width:0; }
+    /* On a phone the long reason string ("critical, leaks credential material, …")
+       can't share one line with the label without overflowing — let the row wrap so
+       the reason drops to its own full-width line and wraps instead of spilling. */
+    @media (max-width:640px){
+      .wm-row { flex-wrap:wrap; }
+      .wm-why { margin-left:0; white-space:normal; overflow-wrap:anywhere; flex-basis:100%; }
+    }
     .wm-pending { font-family:var(--font-mono); font-size: var(--fs-2xs); background:var(--purple-dim); color:var(--purple);
       border:1px solid rgba(123,120,255,.28); border-radius: var(--r-sm); padding:0.08rem 0.4rem; min-width:1.6rem; text-align:center; }
 
@@ -3298,6 +3329,21 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
   .pf-frow { grid-template-columns: 5.6rem minmax(0, 1fr); }
   .pf-frow-app, .pf-frow-time { display: none; }
 }
+/* All findings: select checkbox + per-row remove ✕ (siblings of the open button) */
+.pf-head-actions { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.pf-frow-wrap { display: flex; align-items: center; gap: var(--sp-2); }
+.pf-frow-wrap .pf-frow { flex: 1 1 auto; min-width: 0; }
+.pf-fpick { flex: 0 0 auto; width: 16px; height: 16px; cursor: pointer; accent-color: var(--danger); }
+.pf-frow-remove {
+  flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; padding: 0; line-height: 1; font-size: var(--fs-sm);
+  color: var(--text-dim); background: transparent; border: 1px solid transparent;
+  border-radius: var(--r-md); cursor: pointer; opacity: 0;
+  transition: opacity var(--dur-fast), color var(--dur-fast), background var(--dur-fast), border-color var(--dur-fast);
+}
+.pf-frow-wrap:hover .pf-frow-remove, .pf-frow-remove:focus-visible { opacity: 1; }
+.pf-frow-remove:hover { color: var(--danger); background: rgba(255,77,79,0.1); border-color: rgba(255,77,79,0.4); }
+@media (hover: none) { .fx-remove-btn, .pf-frow-remove { opacity: 1; } }
 
 /* ── Knowledge: vault workspace (notes · reader / map · brain) ── */
 .kb-top { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-4); flex-wrap: wrap; }
