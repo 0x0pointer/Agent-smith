@@ -556,6 +556,43 @@ def test_create_run_with_a_code_folder_starts_a_white_box_scan(monkeypatch, tmp_
     assert "codebase" not in options
 
 
+def test_create_run_code_folder_only_no_target_starts_white_box(monkeypatch, tmp_path):
+    """Target is OPTIONAL: a code folder with no live target starts a white-box scan,
+    with the folder as the effective target."""
+    _configure_db(monkeypatch, tmp_path)
+    code = tmp_path / "app code"
+    code.mkdir()
+    real = orchestrator.os.path.realpath(str(code))
+    captured = {}
+
+    def _capture(args, **kwargs):
+        captured["args"] = [str(a) for a in args]
+        captured["env"] = kwargs["env"]
+        return MagicMock(pid=4321)
+
+    with patch("subprocess.Popen", side_effect=_capture):
+        created = orchestrator.create_run({"depth": "standard", "codebase": str(code)})
+
+    assert created["status"] == "running"
+    workdir = Path(captured["env"]["SMITH_WORKDIR"])
+    # The code folder became the effective target (env + start options) and is recorded.
+    assert captured["env"]["SMITH_RUN_TARGET"] == real
+    assert orchestrator.run_codebase(workdir) == real
+    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    assert options["target"] == real
+    prompt = " ".join(captured["args"])
+    assert "set_codebase" in prompt and "/codebase" in prompt
+
+
+def test_create_run_without_target_or_code_folder_is_rejected(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen") as popen, pytest.raises(ValueError) as err:
+        orchestrator.create_run({"depth": "recon"})
+    assert orchestrator.public_validation_error(err.value) == "target or code folder required"
+    assert popen.call_count == 0
+    assert orchestrator.list_runs() == []
+
+
 def test_a_black_box_run_records_no_code_folder(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
     captured = {}
@@ -1030,9 +1067,9 @@ def test_claude_run_uses_strict_mcp_config_flags(monkeypatch, tmp_path):
 def test_codex_run_sets_codex_home(monkeypatch, tmp_path):
     cap = _capture_spawn(monkeypatch, tmp_path, {
         "target": "https://t.example", "depth": "recon",
-        "client": "codex", "model": "gpt-5.5",
+        "client": "codex", "model": "gpt-6-sol",
     })
-    assert "exec" in cap["args"] and "-m" in cap["args"] and "gpt-5.5" in cap["args"]
+    assert "exec" in cap["args"] and "-m" in cap["args"] and "gpt-6-sol" in cap["args"]
     home = cap["env"]["CODEX_HOME"]
     toml = Path(home, "config.toml")
     assert toml.exists() and "mcp_servers.pentest-agent" in toml.read_text(encoding="utf-8")
@@ -1044,8 +1081,8 @@ def test_build_spawn_args_model_override_per_client():
     assert "--model" in claude and "claude-opus-5-5" in claude and claude[-2:] == ["-p", "GO"]
     oc = _build_spawn_args("opencode", "opencode", None, "GO", model="prov/mdl")
     assert oc[:2] == ["opencode", "run"] and "--model" in oc and "prov/mdl" in oc
-    codex = _build_spawn_args("codex", "codex", None, "GO", model="gpt-5.5")
-    assert codex[:2] == ["codex", "exec"] and "-m" in codex and "gpt-5.5" in codex and codex[-1] == "GO"
+    codex = _build_spawn_args("codex", "codex", None, "GO", model="gpt-6-sol")
+    assert codex[:2] == ["codex", "exec"] and "-m" in codex and "gpt-6-sol" in codex and codex[-1] == "GO"
 
 
 def test_opencode_models_grouped_local_remote(monkeypatch, tmp_path):
@@ -1175,6 +1212,63 @@ def test_list_agents_prepends_recent_group_and_dedupes(monkeypatch, tmp_path):
     assert oc["models"][0] == {"id": "spark/m1", "label": "M1", "group": "recent"}  # recent, first, named
     assert ids.count("spark/m1") == 1                                              # de-duped out of Local
     assert {"id": "cloud/big", "label": "big", "group": "remote"} in oc["models"]  # others untouched
+
+
+def test_claude_catalog_models_from_cache(monkeypatch, tmp_path):
+    from control_plane import agents
+    cat = tmp_path / "model-catalog"
+    cat.mkdir()
+    (cat / "abc-cc.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        {"id": "claude-opus-4-8", "name": "Opus 4.8"},
+        {"id": "claude-mythos-5-2", "name": "Mythos 5.2"},
+    ]}}}), encoding="utf-8")
+    # a sibling badges file repeats the ids WITHOUT names — must be ignored, not win
+    (cat / "abc-cc.badges.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        {"id": "claude-opus-4-8"}, {"id": "claude-mythos-5-2"},
+    ]}}}), encoding="utf-8")
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", cat)
+    assert agents._claude_catalog_models() == [
+        {"id": "claude-opus-4-8", "label": "Opus 4.8", "group": "remote"},
+        {"id": "claude-mythos-5-2", "label": "Mythos 5.2", "group": "remote"},
+    ]
+
+
+def test_claude_catalog_models_fallback_when_cache_missing(monkeypatch, tmp_path):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", tmp_path / "missing")
+    assert agents._claude_catalog_models() == agents._static_models(agents._CLAUDE_MODELS, "remote")
+
+
+def test_codex_catalog_models_from_cache_filters_hidden(monkeypatch, tmp_path):
+    from control_plane import agents
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(json.dumps({"models": [
+        {"slug": "gpt-6-sol", "display_name": "GPT-6 Sol", "visibility": "list"},
+        {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide"},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "visibility": "list"},
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", cache)
+    assert agents._codex_catalog_models() == [
+        {"id": "gpt-6-sol", "label": "GPT-6 Sol", "group": "remote"},
+        {"id": "gpt-6-luna", "label": "GPT-6 Luna", "group": "remote"},
+    ]  # gpt-reserve (hidden) excluded
+
+
+def test_codex_catalog_models_fallback_when_cache_missing(monkeypatch, tmp_path):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", tmp_path / "nope.json")
+    assert agents._codex_catalog_models() == agents._static_models(agents._CODEX_MODELS, "remote")
+
+
+def test_list_agents_uses_catalog_discovery_with_fallback(monkeypatch, tmp_path):
+    # With both caches absent, list_agents falls back to the curated lists (deterministic).
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_list_runs", lambda: [])  # no recent group
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", tmp_path / "no-claude")
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", tmp_path / "no-codex.json")
+    clients = {c["id"]: c for c in agents.list_agents()["clients"]}
+    assert clients["claude"]["models"] == agents._static_models(agents._CLAUDE_MODELS, "remote")
+    assert clients["codex"]["models"] == agents._static_models(agents._CODEX_MODELS, "remote")
 
 
 def test_api_agents_operator_only(monkeypatch, tmp_path):

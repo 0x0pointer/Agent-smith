@@ -609,6 +609,99 @@ async def test_cycle_writes_qa_state_with_deterministic_alert(tmp_path, monkeypa
     assert "history" in data
 
 
+def test_alert_dedup_key_normalises_age():
+    from core.qa_agent.daemon import _alert_dedup_key
+    # The volatile "<N>min" age collapses, so a still-stuck alert keeps ONE key.
+    k1 = _alert_dedup_key("run-1", "Finding 'X' (critical) logged 155min ago — no follow-up")
+    k2 = _alert_dedup_key("run-1", "Finding 'X' (critical) logged 169min ago — no follow-up")
+    assert k1 == k2
+    # A different subject (finding) stays distinct.
+    k3 = _alert_dedup_key("run-1", "Finding 'Y' (critical) logged 155min ago — no follow-up")
+    assert k3 != k1
+    # A different run stays distinct.
+    assert _alert_dedup_key("run-2", "Finding 'X' (critical) logged 155min ago — no follow-up") != k1
+    # "for 15min" / "17min" style also collapses.
+    assert _alert_dedup_key("r", "No tool activity for 15min — Smith may have stalled") == \
+           _alert_dedup_key("r", "No tool activity for 17min — Smith may have stalled")
+
+
+def test_compact_target_forms():
+    from core.qa_agent.daemon import _compact_target, _scan_descriptor
+    # URL: scheme + trailing slash stripped.
+    assert _compact_target("http://localhost:5000/") == "localhost:5000"
+    assert _compact_target("https://api.example.com/v1") == "api.example.com/v1"
+    # Local codebase path: basename, not a front-truncated absolute path.
+    assert _compact_target("/Users/jay/Documents/Null/nullbox-go") == "nullbox-go"
+    assert _compact_target("~/code/my-service/") == "my-service"
+    assert _compact_target("") == ""
+    # Descriptor wires the compact target into the title and the full target
+    # + run_id into the body header.
+    suffix, header = _scan_descriptor({
+        "target": "/Users/jay/Documents/Null/nullbox-go",
+        "run_id": "run-1f8f05f3", "depth": "danger"})
+    assert suffix == " · nullbox-go"
+    assert header == "🔎 /Users/jay/Documents/Null/nullbox-go · run-1f8f05f3 · danger"
+
+
+@pytest.mark.asyncio
+async def test_cycle_notification_tags_alert_with_run(tmp_path, monkeypatch):
+    """A high-urgency QA alert carries this run's target + run_id, so an operator
+    running several scans at once can tell whose alert a notification is."""
+    import core.steering as st_mod
+    import core.notifiers as _nfr
+    monkeypatch.setattr(st_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
+    _setup_cycle_files(tmp_path, monkeypatch, session_extra={
+        "target": "http://localhost:5000",
+        "run_id": "run-1f8f05f3",
+        "depth": "standard",
+    })
+    monkeypatch.setattr(core.quick_log, "quick_log",
+                        _mock_ql(entries=[_coverage_entry(na_untooled=15)]))
+
+    sent: list[dict] = []
+    monkeypatch.setattr(_nfr, "notify", lambda **kw: sent.append(kw))
+
+    alert = {"code": "DEPTH_AFTER_FINDING", "urgency": "high", "blocking": False,
+             "message": "Finding X (critical) logged 5min ago"}
+    with patch("core.qa_agent._deterministic_qa_checks", return_value=[alert]):
+        await QADaemon()._cycle()
+
+    assert len(sent) == 1
+    call = sent[0]
+    # Compact target on the glanceable first line; code preserved for dedup.
+    assert call["title"] == "[QA] DEPTH_AFTER_FINDING · localhost:5000"
+    assert call["code"] == "DEPTH_AFTER_FINDING"
+    # Full structured header + the original message in the body.
+    assert "🔎 http://localhost:5000 · run-1f8f05f3 · standard" in call["body"]
+    assert "Finding X (critical) logged 5min ago" in call["body"]
+    # Dedup key is run-scoped and age-normalised so repeats collapse per window.
+    assert call["dedup_key"] == "run-1f8f05f3|Finding X (critical) logged Nmin ago"
+
+
+@pytest.mark.asyncio
+async def test_cycle_notification_untagged_when_session_fields_absent(tmp_path, monkeypatch):
+    """With no target/run_id in session.json the alert is sent unchanged — the tag
+    is additive and never corrupts the message."""
+    import core.steering as st_mod
+    import core.notifiers as _nfr
+    monkeypatch.setattr(st_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
+    _setup_cycle_files(tmp_path, monkeypatch)  # session.json has only {"status": "running"}
+    monkeypatch.setattr(core.quick_log, "quick_log",
+                        _mock_ql(entries=[_coverage_entry(na_untooled=15)]))
+
+    sent: list[dict] = []
+    monkeypatch.setattr(_nfr, "notify", lambda **kw: sent.append(kw))
+
+    alert = {"code": "TOOL_INACTIVITY", "urgency": "high", "blocking": False,
+             "message": "No tool activity for 15min"}
+    with patch("core.qa_agent._deterministic_qa_checks", return_value=[alert]):
+        await QADaemon()._cycle()
+
+    assert len(sent) == 1
+    assert sent[0]["title"] == "[QA] TOOL_INACTIVITY"
+    assert sent[0]["body"] == "No tool activity for 15min"
+
+
 @pytest.mark.asyncio
 async def test_cycle_caps_alerts_at_four(tmp_path, monkeypatch):
     import core.steering as st_mod
@@ -1937,6 +2030,7 @@ async def test_cycle_calls_notify_for_high_urgency_alerts(tmp_path, monkeypatch)
         body="too many untooled",
         urgency="high",
         code="BULK_MARKING",
+        dedup_key="|too many untooled",
     )
 
 

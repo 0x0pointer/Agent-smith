@@ -58,6 +58,127 @@
       .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   }
 
+  // ── Chain-of-thought telemetry (Logs tab, right pane) ───────────────────────
+  // Streams the LLM's reasoning SIGNAL (decision + note events) from the same
+  // /api/session-log feed the Session Log tab uses — no new backend. Newest
+  // session, reasoning channel only, rendered as a compact live telemetry feed
+  // alongside the raw pentest.log. This pane is about HOW the model thought and
+  // WHY it chose each next action, not outcomes — findings are deliberately
+  // excluded (see the Findings tab). A decision unfolds its goal → hypothesis →
+  // technique/tool → expected signals → stop condition → alternatives → why,
+  // plus a confidence chip when captured.
+  let _cotEvents = [];
+  const _COT_TYPES = ['decision', 'note'];
+
+  async function pollCot() {
+    // Deliberately NOT gated on scanDone: you review the chain of thought after a
+    // scan too. switchTab triggers the first load; main.js only auto-refreshes
+    // while the scan is live (mirrors pollSessionLog).
+    try {
+      const r = await fetch(`/api/session-log?_=${Date.now()}`);
+      if (!r.ok) return;
+      const data = await r.json();
+      _cotEvents = (data.events || []).filter(ev => _COT_TYPES.includes(ev.event_type));
+      const meta = document.getElementById('cot-meta');
+      if (meta) {
+        const n = _cotEvents.length;
+        const which = data.session ? ` · ${data.session.slice(0, 8)}` : '';
+        // The server caps the stream at _MAX_EVENTS; surface that the window is
+        // partial, as the Session Log tab does, so a long scan isn't silently clipped.
+        const trimmed = data.truncated ? ' · older trimmed' : '';
+        meta.textContent = n ? `${n} reasoning event(s)${trimmed}${which}` : '';
+      }
+      renderCot();
+    } catch { /* fail-soft, like the raw-log poll */ }
+  }
+
+  // A decision's reasoning fields are captured_field objects ({value, capture_mode}).
+  // Return the value, or null when the agent did not record it (not_captured).
+  function _cotCaptured(field) {
+    if (!field || typeof field !== 'object') return null;
+    return field.capture_mode === 'not_captured' ? null : field.value;
+  }
+
+  // The visible text a card shows, for the filter. Mirrors session-log's
+  // "filter on rendered text": filtering ev.payload's raw JSON would match
+  // structural keys (every decision carries provenance "model", "value",
+  // "capture_mode") and still couldn't match the type word, since event_type
+  // lives on ev, not ev.payload.
+  function _cotFlat(ev) {
+    const p = ev.payload || {};
+    if (ev.event_type === 'note')    return p.message || '';
+    if (ev.event_type === 'decision') {
+      const parts = [p.goal, p.hypothesis, p.technique, p.chosen_tool,
+                     (p.operation && p.operation !== 'call') ? p.operation : '', p.explanation];
+      for (const f of [p.expected_signals, p.stop_condition, p.alternatives_considered]) {
+        const v = _cotCaptured(f);
+        if (Array.isArray(v)) parts.push(v.join(' '));
+        else if (v != null)   parts.push(String(v));
+      }
+      return parts.filter(Boolean).join(' ');
+    }
+    return '';
+  }
+
+  function _cotConf(p) {
+    const c = _cotCaptured(p.confidence);
+    if (c == null) return '';
+    const n = Number(c);
+    if (isNaN(n)) return `conf ${String(c)}`;
+    return `conf ${n <= 1 ? Math.round(n * 100) + '%' : String(c)}`;
+  }
+
+  function _cotDecisionBody(p) {
+    const bits = [];
+    if (p.goal) bits.push(`<div class="cot-goal">${esc(p.goal)}</div>`);
+    if (p.hypothesis) bits.push(`<div class="cot-line"><span class="cot-k">hypothesis:</span> ${esc(p.hypothesis)}</div>`);
+    const line2 = [p.technique, p.chosen_tool && `tool: ${p.chosen_tool}`,
+                   (p.operation && p.operation !== 'call') ? p.operation : '']
+                  .filter(Boolean).join('  ·  ');
+    if (line2) bits.push(`<div class="cot-line">→ ${esc(line2)}</div>`);
+    const sig = _cotCaptured(p.expected_signals);
+    if (Array.isArray(sig) && sig.length) bits.push(`<div class="cot-line"><span class="cot-k">expect:</span> ${esc(sig.join(', '))}</div>`);
+    const stop = _cotCaptured(p.stop_condition);
+    if (stop) bits.push(`<div class="cot-line"><span class="cot-k">stop when:</span> ${esc(stop)}</div>`);
+    const alts = _cotCaptured(p.alternatives_considered);
+    if (Array.isArray(alts) && alts.length) bits.push(`<div class="cot-line"><span class="cot-k">alternatives:</span> ${esc(alts.join(', '))}</div>`);
+    if (p.explanation) bits.push(`<div class="cot-why">${esc(p.explanation)}</div>`);
+    return bits.join('');
+  }
+
+  function renderCot() {
+    const out = document.getElementById('cot-output');
+    if (!out) return;
+    const scroll = document.getElementById('cot-autoscroll')?.checked;
+    const q = (document.getElementById('cot-filter')?.value || '').toLowerCase();
+    let events = _cotEvents;
+    if (q) events = events.filter(ev => (ev.event_type + ' ' + _cotFlat(ev)).toLowerCase().includes(q));
+    if (!events.length) {
+      out.innerHTML = `<div class="empty-placeholder">${q
+        ? 'No reasoning matches that filter.'
+        : "No reasoning captured yet. Smith's decisions and notes stream here as it works."}</div>`;
+      return;
+    }
+    out.innerHTML = events.map(ev => {
+      const p   = ev.payload || {};
+      const ts  = ev.occurred_at ? new Date(ev.occurred_at).toLocaleTimeString('en-GB') : '--:--:--';
+      const seq = ev.sequence != null ? String(ev.sequence).padStart(3, '0') : '···';
+      const head = (label, extra = '') =>
+        `<div class="cot-head"><span class="cot-badge">${label}</span>` +
+        `<span class="cot-time">${esc(ts)} · ${esc(seq)}</span>${extra}</div>`;
+      if (ev.event_type === 'decision') {
+        const conf = _cotConf(p);
+        return `<div class="cot-item cot-decision">` +
+          head('DECISION', conf ? `<span class="cot-conf">${esc(conf)}</span>` : '') +
+          _cotDecisionBody(p) + `</div>`;
+      }
+      // note — a reasoning observation / lesson the model recorded
+      return `<div class="cot-item cot-note">` + head('NOTE') +
+        `<div class="cot-line">${esc(p.message || '')}</div></div>`;
+    }).join('');
+    if (scroll) out.scrollTop = out.scrollHeight;
+  }
+
   // ── Skills tab ────────────────────────────────────────────────────────────
   const SKILLS_CATALOG = [
     // Orchestration

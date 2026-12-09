@@ -64,8 +64,29 @@
   <!-- NEW -->
   <div id="sch-view-new" hidden>
     <form class="sch-form" id="sch-form" onsubmit="return schSubmit(event)">
-      <div class="sch-field full"><label for="sch-f-target">Target</label>
-        <input id="sch-f-target" value="https://staging.example.test" required></div>
+      <div class="sch-field full"><label for="sch-f-target">Target <span class="sch-hint">(optional for a code-only review)</span></label>
+        <input id="sch-f-target" placeholder="https://example.com" spellcheck="false"></div>
+      <!-- White-box: a folder ON THE MACHINE RUNNING THE PLATFORM. A web page cannot
+           read a folder's path from the native picker, so Browse walks folders via
+           GET /api/fs/folders (the same server-side picker as New Scan). -->
+      <div class="sch-field full"><label for="sch-f-codebase">Codebase <span class="sch-hint">(optional — local source folder for a white-box review)</span></label>
+        <div class="wiz-code-row">
+          <input id="sch-f-codebase" placeholder="Paste the folder path, or click Browse" spellcheck="false" autocomplete="off">
+          <button type="button" class="btn btn-secondary" onclick="schToggleBrowser()">Browse…</button>
+        </div>
+        <div class="wiz-browser" id="sch-browser" hidden>
+          <div class="wiz-browser-head">
+            <button type="button" class="btn btn-secondary btn-sm" id="sch-browser-up" data-sch-dir="" hidden>Up</button>
+            <span class="wiz-browser-path" id="sch-browser-path"></span>
+          </div>
+          <div class="wiz-browser-roots" id="sch-browser-roots"></div>
+          <div class="wiz-browser-list" id="sch-browser-list" role="listbox" aria-label="Folders"></div>
+          <div class="wiz-browser-foot">
+            <span id="sch-browser-info" class="sch-hint"></span>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="schBrowserClose()">Cancel</button>
+            <button type="button" class="btn btn-primary btn-sm" id="sch-browser-use" onclick="schBrowserUse()" hidden>Use this folder</button>
+          </div>
+        </div></div>
       <div class="sch-field"><label for="sch-f-depth">Depth</label>
         <select id="sch-f-depth">
           <option value="recon">Recon</option>

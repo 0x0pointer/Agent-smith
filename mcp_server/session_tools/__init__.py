@@ -188,8 +188,12 @@ async def session(action: str, options: dict | str | None = None, ctx: Context |
     wishlist_list: returns the open wishlist (what you've asked the operator for)
 
     start options:
-      target, depth=standard (recon|standard|thorough|danger), scope=[],
-      out_of_scope=[], max_cost_usd=, max_time_minutes=, max_tool_calls=,
+      target= (OPTIONAL — a live URL/host/IP/path; omit it for a codebase-only
+               white-box scan), depth=standard (recon|standard|thorough|danger),
+      codebase= (OPTIONAL — local path to source for a white-box review; pins it
+               like set_codebase. When no target is given, the codebase becomes the
+               effective target. Give target OR codebase, or both for grey-box),
+      scope=[], out_of_scope=[], max_cost_usd=, max_time_minutes=, max_tool_calls=,
       model_profile=full (full|medium|small) — controls output verbosity,
       source= (optional Source registry name to bind to this engagement)
 

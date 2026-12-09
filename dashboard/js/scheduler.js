@@ -349,7 +349,8 @@ function schNewSchedule() {
 
 function _schResetForm() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-  set('sch-f-target', ''); set('sch-f-depth', 'standard');
+  set('sch-f-target', ''); set('sch-f-codebase', ''); set('sch-f-depth', 'standard');
+  const browser = document.getElementById('sch-browser'); if (browser) browser.hidden = true;
   set('sch-f-client', ''); set('sch-f-model', '');
   set('sch-f-scope', ''); set('sch-f-oos', '');
   set('sch-f-cost', ''); set('sch-f-time', ''); set('sch-f-label', '');
@@ -393,6 +394,7 @@ function _schPrefill(sched) {
   const p = (sched && sched.payload) || {};
   const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
   set('sch-f-target', p.target || '');
+  set('sch-f-codebase', p.codebase || '');
   set('sch-f-depth', p.depth || 'standard');
   set('sch-f-scope', Array.isArray(p.scope) ? p.scope.join(', ') : (p.scope || ''));
   set('sch-f-oos', Array.isArray(p.out_of_scope) ? p.out_of_scope.join(', ') : (p.out_of_scope || ''));
@@ -483,8 +485,11 @@ async function schSubmit(ev) {
   if (ev) ev.preventDefault();
   _schErr('');
   const target = _schV('sch-f-target');
-  if (!target) { _schErr('Target is required.'); return false; }
-  const body = { target, depth: _schV('sch-f-depth') };
+  const codebase = _schV('sch-f-codebase');
+  if (!target && !codebase) { _schErr('Enter a target URL, or a codebase folder for a code-only review.'); return false; }
+  const body = { depth: _schV('sch-f-depth') };
+  if (target) body.target = target;
+  if (codebase) body.codebase = codebase;
   const client = _schV('sch-f-client'); if (client) body.client = client;
   const model = _schV('sch-f-model'); if (model) body.model = model;
   const scope = _schV('sch-f-scope'); if (scope) body.scope = scope.split(',').map(s => s.trim()).filter(Boolean);
@@ -525,5 +530,71 @@ async function schSubmit(ev) {
   pollScheduler();
   return false;
 }
+
+// ── Codebase folder browser ───────────────────────────────────────────────────
+// The same server-walked picker New Scan uses: a web page can't read a folder's
+// path from the native file picker, so Browse walks folders via GET /api/fs/folders
+// (platform.js uses the identical endpoint for the New Scan wizard).
+let _schBrowsePath = '';
+
+function schToggleBrowser() {
+  const panel = document.getElementById('sch-browser');
+  if (!panel) return;
+  if (!panel.hidden) { panel.hidden = true; return; }
+  _schBrowse(_schV('sch-f-codebase'));
+}
+
+function _schFolderSummary(d) {
+  const n = (c, w) => `${c} ${w}${c === 1 ? '' : 's'}`;
+  const parts = [n((d.folders || []).length, 'folder'), n(d.files || 0, 'file')];
+  return parts.join(', ') + ((d.markers || []).length ? ' · ' + d.markers.join(' · ') : '');
+}
+
+async function _schBrowse(path) {
+  const panel = document.getElementById('sch-browser');
+  const list = document.getElementById('sch-browser-list');
+  if (!panel || !list) return;
+  panel.hidden = false;
+  list.innerHTML = '<div class="empty-placeholder">Loading…</div>';
+  let res = await _schGet('/api/fs/folders' + (path ? '?path=' + encodeURIComponent(path) : ''));
+  if (!res.ok && path) res = await _schGet('/api/fs/folders');       // gone or unreadable: start over
+  const d = res.data || {};
+  _schBrowsePath = d.path || '';
+  const roots = document.getElementById('sch-browser-roots');
+  if (roots) roots.innerHTML = (d.roots || []).map(r =>
+    `<button type="button" class="cmd-chip" data-sch-dir="${esc(r.path)}">${esc(r.name)}</button>`).join('');
+  const here = document.getElementById('sch-browser-path');
+  if (here) here.textContent = _schBrowsePath || 'Choose where to start';
+  const up = document.getElementById('sch-browser-up');
+  if (up) { up.hidden = !d.parent; up.setAttribute('data-sch-dir', d.parent || ''); }
+  const use = document.getElementById('sch-browser-use');
+  if (use) use.hidden = !_schBrowsePath || !!d.is_root;
+  const info = document.getElementById('sch-browser-info');
+  if (info) info.textContent = !res.ok ? 'Folders could not be listed.' : (_schBrowsePath ? _schFolderSummary(d) : '');
+  const folders = _schBrowsePath ? (d.folders || []) : (d.roots || []);
+  list.innerHTML = folders.length
+    ? folders.map(f => `<button type="button" class="wiz-dir" role="option" data-sch-dir="${esc(f.path)}">${esc(f.name)}</button>`).join('')
+    : '<div class="wiz-browser-empty">No folders in here.</div>';
+  list.scrollTop = 0;
+}
+
+function schBrowserUse() {
+  if (!_schBrowsePath) return;
+  const code = document.getElementById('sch-f-codebase');
+  if (code) code.value = _schBrowsePath;
+  schBrowserClose();
+}
+
+function schBrowserClose() {
+  const panel = document.getElementById('sch-browser');
+  if (panel) panel.hidden = true;
+}
+
+// Delegated: roots, folder rows and Up are rendered dynamically. Scoped to the
+// scheduler's own data attribute so it never collides with New Scan's browser.
+document.addEventListener('click', ev => {
+  const dir = ev.target.closest && ev.target.closest('[data-sch-dir]');
+  if (dir) { ev.preventDefault(); _schBrowse(dir.getAttribute('data-sch-dir')); }
+});
 
 document.addEventListener('keydown', e => { if (e.key === 'Escape') schCloseDay(); });

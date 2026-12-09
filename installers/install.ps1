@@ -260,68 +260,12 @@ if (-not (Test-Path $EnvFile) -and (Test-Path (Join-Path $RepoDir '.env.example'
     New-Item -Path $EnvFile -ItemType File | Out-Null
 }
 
-function Set-EnvKey {
-    param([string]$Key, [string]$Description)
-    $existing = $null
-    Get-Content $EnvFile | Where-Object { $_ -match "^$Key=(.*)$" } | Select-Object -First 1 | ForEach-Object {
-        $existing = $Matches[1]
-    }
-    if ($existing) {
-        Write-Host "  $Key already set. New value (Enter to keep):" -NoNewline
-    } else {
-        Write-Host "  $Key — $Description"
-        Write-Host "  Value (Enter to skip):" -NoNewline
-    }
-    $sec = Read-Host -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    $val  = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) | Out-Null
-    if ($val) {
-        $lines = @(Get-Content $EnvFile -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch "^$Key=" })
-        $lines += "$Key=$val"
-        Write-TextNoBom -Path $EnvFile -Content (($lines -join "`r`n") + "`r`n")
-        Write-Ok "$Key saved"
-    } elseif ($existing) {
-        Write-Ok "$Key unchanged"
-    } else {
-        Write-Warn "$Key skipped"
-    }
-}
-
 Write-Host ''
-Write-Host '  API keys for AI red-teaming tools. Press Enter to skip any.'
-Write-Host ''
-Set-EnvKey 'OPENAI_API_KEY'            'OpenAI key — Garak scoring'
-# NOTE: the Garak anthropic key is stored as AITEST_ANTHROPIC_API_KEY (not
-# ANTHROPIC_API_KEY) so it never bills the Smith agent's own model calls — the
-# server re-exposes it as ANTHROPIC_API_KEY internally (mcp_server/_app.py:_load_dotenv).
-Set-EnvKey 'AITEST_ANTHROPIC_API_KEY'  'Anthropic API key (sk-ant-...) — Garak anthropic provider; stored separately from your Smith agent key'
-Set-EnvKey 'AZURE_OPENAI_API_KEY'      'Azure OpenAI key — Garak azure provider'
-
-Write-Host ''
-Write-Host '  Telegram bridge (optional) — HIR / status alerts on your phone.'
-Set-EnvKey 'TELEGRAM_BOT_TOKEN' 'Bot token from @BotFather (format 123456:ABC-...)'
-Set-EnvKey 'TELEGRAM_CHAT_ID'   'Your Telegram chat ID — only this chat is allowlisted'
-
-Write-Host ''
-Write-Host '  Slack bridge (optional)'
-Set-EnvKey 'SLACK_WEBHOOK_URL' 'Slack incoming webhook URL — https://hooks.slack.com/...'
-
-Write-Host ''
-Write-Host '  Discord bridge (optional)'
-Set-EnvKey 'DISCORD_WEBHOOK_URL' 'Discord webhook URL — https://discord.com/api/webhooks/...'
-
-Write-Host ''
-Set-EnvKey 'STATUS_UPDATE_INTERVAL_MINUTES' 'Status update interval (default 30; 0 disables)'
-
-Write-Host ''
-Write-Host '  Out-of-band (OOB) interaction backend (optional) — blind SSRF/RCE/XXE confirmation.'
-Write-Host '    OOB_MODE=interactsh (default, blank) — DNS+HTTP via the bundled interactsh-client.'
-Write-Host '    OOB_MODE=http — any HTTP request logger (webhook.site etc.); zero infra.'
-Set-EnvKey 'OOB_MODE'         'OOB backend: interactsh (default) or http (blank = interactsh)'
-Set-EnvKey 'OOB_SERVER_URL'   'interactsh server URL (blank = public oast.fun) OR your http logger base URL'
-Set-EnvKey 'OOB_SERVER_TOKEN' 'Auth token for a self-hosted interactsh server (blank if none)'
-Set-EnvKey 'OOB_POLL_URL'     'http mode only: optional poll URL (supports {id}); blank otherwise'
+Write-Host '  Alert channels, out-of-band callbacks, AI red-team scoring keys and the'
+Write-Host '  Smith agent''s model billing are now configured in the dashboard, not here.'
+Write-Host '  Open it (smith start → :7777) → Settings (gear, bottom-left) to add a bot'
+Write-Host '  token/webhook, choose the OOB backend, add provider keys, or switch the'
+Write-Host '  agent to API-key billing — any time, then send a test alert to confirm.'
 
 # ── Claude Code permissions (auto-approve pentest-agent tools) ───────────────
 Write-Host ''

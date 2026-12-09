@@ -79,8 +79,13 @@ def test_scan_pages_are_gated_until_a_scan_is_open_but_platform_pages_are_not():
     # Gating is driven by one body class and enforced in switchTab; the pages
     # about all scans stay reachable, the pages of one scan fall back to Home.
     assert "'scan-gated'" in script
-    assert "const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge'];" in script
+    # Settings is a cross-scan operator page, so it is in the allow-list too —
+    # otherwise the gate below redirects it to Home while no scan is open.
+    assert "const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge', 'settings'];" in script
     assert "if (_cpGated && !_isPlatformTab(name))" in script
+    # The settings tab content carries the class the gate exempts.
+    settings_markup = (REPO_ROOT / "dashboard" / "tabs" / "settings.html").read_text(encoding="utf-8")
+    assert '<div id="tab-settings" class="tab-content tab-platform">' in settings_markup
     assert "body.scan-gated .main > *:not(#scan-bar):not(.tab-platform):not(dialog)" in css
     assert 'body.scan-gated .rail-section[data-group="primary"]' in css
     # Every platform page carries the class the gate exempts.
@@ -132,8 +137,9 @@ def _read(*parts: str) -> str:
 
 
 def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional():
-    """Four short steps: only the target is required, depth has a safe default,
-    and nothing starts until the operator confirms they are authorized."""
+    """Four short steps: the target is OPTIONAL (a code-only white-box review needs
+    none), depth has a safe default, and nothing starts until the operator confirms
+    they are authorized and has given a target OR a source-code folder."""
     markup = _read("tabs", "sessions.html")
     platform = _read("js", "platform.js")
     script = _read("js", "sessions.js")
@@ -142,7 +148,11 @@ def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional(
         start = markup.index(f'<section class="wiz-step" data-step="{n}"')
         return markup[start:markup.index("</section>", start)]
 
-    assert 'id="start-run-target"' in step(1) and "required" in step(1)
+    # Target is optional now — the input must NOT carry `required`, which would block
+    # a code-only scan (and throw on a hidden field at submit).
+    target_input = step(1)[step(1).index('id="start-run-target"'):]
+    target_input = target_input[:target_input.index(">")]
+    assert "required" not in target_input
     assert 'id="start-run-depth" name="depth" type="hidden" value="standard"' in step(2)
     assert [d for d in ("recon", "standard", "thorough", "danger") if f'data-depth="{d}"' in step(2)] == \
         ["recon", "standard", "thorough", "danger"]
@@ -156,6 +166,9 @@ def test_new_scan_wizard_asks_for_target_then_depth_and_keeps_the_rest_optional(
     assert "if (typeof wizardCanSubmit === 'function' && !wizardCanSubmit()) return;" in script
     for field in ("body.codebase", "body.notes", "body.max_time_minutes", "body.max_cost_usd"):
         assert field in script
+    # A scan needs a target OR a code folder — enforced both at submit (wizard) and in the POST body.
+    assert "!_wizVal('start-run-target') && !_wizVal('start-run-codebase')" in platform
+    assert "!body.target && !body.codebase" in script
 
 
 def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id():
@@ -170,6 +183,15 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
     assert [t for t in ("home", "sessions", "scheduler", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
         ["home", "sessions", "scheduler", "all-findings", "apps", "knowledge"]
     assert platform.count('class="tab-btn') == 6
+    # Settings is a footer action (operator-only, gear icon), NOT a platform rail item.
+    assert 'id="tab-btn-settings"' not in platform
+    footer = index[index.index('rail-footer'):index.index("</aside>")]
+    assert 'id="tab-btn-settings"' in footer and "rail-settings-btn" in footer
+    # …and it MUST be in the platform-tab allow-list, or switchTab's gate redirects
+    # it back to Home while no scan is open (the default gated landing state).
+    sessions_js = _read("js", "sessions.js")
+    platform_tabs_line = sessions_js[sessions_js.index("_PLATFORM_TABS ="):sessions_js.index("_PLATFORM_TABS =") + 160]
+    assert "'settings'" in platform_tabs_line
     # ...then ALL the open scan's pages, flat.
     assert [t for t in ("findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log")
             if f'id="tab-btn-{t}"' in primary] == \
@@ -333,4 +355,5 @@ def test_wizard_takes_a_source_code_folder_through_a_server_side_folder_picker()
     # Leaving Details checks the folder; a bad one keeps the operator on the step.
     nxt = platform[platform.index("async function wizardNext"):platform.index("function wizardBack")]
     assert "if (!(await _wizCheckCode())) return;" in nxt
-    assert "['Source code', _wizVal('start-run-codebase')" in platform
+    assert "const codebase = _wizVal('start-run-codebase')" in platform
+    assert "['Source code', codebase" in platform

@@ -57,30 +57,35 @@ class BaseNotifier:
         urgency: str = "normal",
         code: str = "",
         options: Iterable[str] | None = None,
+        dedup_key: str | None = None,
     ) -> bool:
         """Send a notification. Returns True on successful delivery.
 
-        Idempotent within _DEDUP_SECONDS for identical (code, body) pairs.
-        Never raises — HTTP errors are caught and audit-logged so the scan
-        path can stay simple.
+        Idempotent within _DEDUP_SECONDS for identical (code, dedup-body) pairs.
+        By default the dedup-body is the whole composed message, so byte-identical
+        alerts collapse. Pass ``dedup_key`` to dedup on a STABLE identity instead
+        — e.g. when the body carries a volatile counter ("stuck 15min", then
+        "17min"…) that would otherwise defeat the window and re-send every cycle.
+        Never raises — HTTP errors are caught and audit-logged so the scan path
+        can stay simple.
         """
         urgency_prefix = self._urgency_prefix(urgency)
         message = self._compose(urgency_prefix + title, body, options)
-        dedup_key = (code or title, message)
-        if self._is_dup(dedup_key):
-            self._audit("skip-dedup", dedup_key, message)
+        dedup_tuple = (code or title, dedup_key if dedup_key is not None else message)
+        if self._is_dup(dedup_tuple):
+            self._audit("skip-dedup", dedup_tuple, message)
             return False
         try:
             sent = await self._send_message(message)
         except Exception as e:
             _log.warning("%s send failed: %s", type(self).__name__, e)
-            self._audit("error", dedup_key, message, extra={"error": str(e)[:200]})
+            self._audit("error", dedup_tuple, message, extra={"error": str(e)[:200]})
             return False
         if sent:
-            self._last_sent[dedup_key] = datetime.now(timezone.utc)
-            self._audit("sent", dedup_key, message)
+            self._last_sent[dedup_tuple] = datetime.now(timezone.utc)
+            self._audit("sent", dedup_tuple, message)
         else:
-            self._audit("rejected", dedup_key, message)
+            self._audit("rejected", dedup_tuple, message)
         return sent
 
     # ── must override ─────────────────────────────────────────────────────────

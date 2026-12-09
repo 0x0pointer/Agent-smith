@@ -36,6 +36,7 @@ from . import platform_routes  # noqa: E402,F401
 from . import scheduler_routes  # noqa: E402,F401
 from . import knowledge_routes  # noqa: E402,F401
 from . import fs_routes  # noqa: E402,F401
+from . import settings_routes  # noqa: E402,F401
 
 # Re-export handler functions for consumers/tests that import them by name.
 from .dashboard_routes import (  # noqa: E402,F401
@@ -93,4 +94,11 @@ from .misc_routes import (  # noqa: E402,F401
     api_adjudication_log,
     api_quicklog,
     api_logs,
+)
+from .settings_routes import (  # noqa: E402,F401
+    api_get_notification_settings,
+    api_save_notification_settings,
+    api_test_notification,
+    api_get_settings,
+    api_save_settings,
 )

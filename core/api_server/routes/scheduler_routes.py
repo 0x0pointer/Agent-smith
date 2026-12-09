@@ -101,7 +101,11 @@ def _build_schedule(body: dict, producer: str, subject: str, status: str = "acti
     (Source) that awaits operator acceptance. Raises ValueError / RecurrenceError."""
     if not isinstance(body, dict):
         raise ValueError("request body must be an object")
-    payload = orchestrator.validate_scan_request(body)     # scan params
+    # An operator schedule (status 'active') may be a white-box codebase scan with no
+    # live target, like New Scan; a producer proposal ('proposed') may not — its
+    # codebase is stripped and a target is required. ``status`` is server-set per role
+    # (not from the producer-supplied body), so this can't be spoofed by a producer.
+    payload = orchestrator.validate_scan_request(body, allow_codebase=(status == "active"))  # scan params
     reason = str(body.get("reason") or "").strip()[:500]
     if reason:
         payload["proposal_reason"] = reason                # the producer's "why", shown in the Proposals tab

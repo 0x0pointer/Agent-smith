@@ -90,11 +90,12 @@
     if (sec && sec.classList.contains('collapsed')) {
       toggleRailGroup(sec.getAttribute('data-group'));
     }
-    document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
-    document.getElementById(`tab-${name}`).classList.add('active');
-    // Platform pages (about all scans) hide the open scan's command panel.
     const tabEl = document.getElementById(`tab-${name}`);
-    document.body.classList.toggle('on-platform-tab', !!tabEl && tabEl.classList.contains('tab-platform'));
+    if (!tabEl) { console.warn('switchTab: no tab element for', name); return; }
+    document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
+    tabEl.classList.add('active');
+    // Platform pages (about all scans) hide the open scan's command panel.
+    document.body.classList.toggle('on-platform-tab', tabEl.classList.contains('tab-platform'));
     if (typeof platformOnTab === 'function') platformOnTab(name);
     // #needs-you-scope: the top-right "Needs you" button is per-scan — refresh its
     // visibility now that the platform/scan context may have changed.
@@ -111,9 +112,10 @@
     if (name === 'world-model')   pollWorldModel();
     if (name === 'threat-model')  pollThreatModel();
     if (name === 'setup-gates')   pollSetupGates();
-    if (name === 'logs')          pollLogs();
+    if (name === 'logs')          { pollLogs(); pollCot(); }
     if (name === 'session-log')   pollSessionLog();
     if (name === 'sessions')      pollSessions();
+    if (name === 'settings' && typeof loadSettings === 'function') loadSettings();
     if (name === 'scheduler')     pollScheduler();
   }
 

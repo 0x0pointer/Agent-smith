@@ -18,7 +18,7 @@ const _TAB_SEEN_KEY = 'smith_tab_seen';
 const _LOCAL_RUN_ID = 'local';
 // Pages about ALL scans. They stay open when no scan is selected; every other
 // page shows one scan and is locked until one is opened.
-const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge'];
+const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge', 'settings'];
 function _isPlatformTab(name) { return _PLATFORM_TABS.indexOf(name) !== -1; }
 
 function _sessEsc(s) {
@@ -374,7 +374,11 @@ async function startRunFromForm(ev) {
     status.textContent = text;
     status.classList.toggle('is-error', !!isError);
   };
-  if (!body.target) { setStatus('Enter a target.', true); return; }
+  // Target is optional for a code-only (white-box) review — but a scan needs one of them.
+  if (!body.target && !body.codebase) {
+    setStatus('Enter a target, or add a source-code folder for a code-only review.', true);
+    return;
+  }
   _startRunBusy = true;
   setStatus('Starting the agent…', false);
   try {

@@ -1111,6 +1111,55 @@
     .log-line.warning     { color: #faad14; }
     .log-line.error       { color: var(--danger); }
 
+    /* ── Logs tab: raw log + chain-of-thought split ── */
+    .logs-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.25rem; align-items: start; }
+    @media (max-width: 1100px) { .logs-split { grid-template-columns: 1fr; gap: 1.5rem; } }
+    .logs-pane { min-width: 0; display: flex; flex-direction: column; }
+    .logs-pane-head { display: flex; flex-direction: column; gap: 0.5rem; margin-bottom: 0.6rem; }
+    .logs-pane-title { margin: 0; font-family: var(--font-mono); font-size: var(--fs-sm); font-weight: 700;
+      color: var(--text); display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
+    .logs-pane-sub { font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 400; color: var(--text-dim); }
+    /* The raw-log toolbar now sits inside a pane head — drop its stacking margin. */
+    .logs-split #log-toolbar { margin-bottom: 0; flex-wrap: wrap; gap: 0.75rem; }
+    /* Equal-height panes; override the standalone #log-output height. */
+    .logs-split #log-output, #cot-output { height: 600px; }
+    #cot-toolbar { display: flex; align-items: center; gap: 0.75rem; font-size: var(--fs-sm); flex-wrap: wrap; }
+    #cot-filter {
+      background: var(--bg-card); border: 1px solid var(--border); color: var(--text);
+      border-radius: var(--r-sm); padding: 0.2rem 0.6rem; font-size: var(--fs-xs); width: 170px;
+      font-family: var(--font-mono);
+    }
+    #cot-filter:focus { outline: 1px solid var(--green); }
+    #cot-autoscroll-label { color: var(--text-muted); cursor: pointer; user-select: none;
+      font-family: var(--font-mono); font-size: var(--fs-xs); }
+    #cot-output {
+      background: var(--bg-deep); border: 1px solid var(--border-subtle); border-radius: var(--r-md);
+      padding: 0.6rem 0.65rem; overflow-y: auto; overflow-x: hidden;
+      font-family: var(--font-mono); font-size: var(--fs-xs); line-height: 1.5;
+    }
+    #cot-output .empty-placeholder { padding: 0.9rem; }
+    /* Chain-of-thought cards: a left accent bar by type, a badge + time·seq gutter,
+       and the unfolded reasoning. Theme-aware (reuses the Session Log palette). */
+    .cot-item { padding: 0.5rem 0.65rem; margin-bottom: 0.5rem; background: var(--bg-card);
+      border-left: 2px solid var(--border); border-radius: var(--r-sm); }
+    .cot-item:last-child { margin-bottom: 0; }
+    .cot-item.cot-decision { border-left-color: #6ea8ff; }
+    .cot-item.cot-note     { border-left-color: var(--purple); }
+    .cot-head { display: flex; align-items: baseline; gap: 0.5rem; margin-bottom: 0.25rem; flex-wrap: wrap; }
+    .cot-badge { font-family: var(--font-mono); font-size: var(--fs-2xs); font-weight: 700; letter-spacing: 0.04em;
+      padding: 1px 7px; border: 1px solid; border-radius: var(--r-sm); }
+    .cot-decision .cot-badge { color: #6ea8ff; border-color: #6ea8ff; }
+    .cot-note     .cot-badge { color: var(--purple); border-color: var(--purple); background: var(--purple-dim); }
+    .cot-time { font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
+    .cot-conf { margin-left: auto; font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-muted);
+      border: 1px solid var(--border); border-radius: var(--r-pill); padding: 0 0.5rem; }
+    .cot-goal { color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+    .cot-line { color: var(--text-muted); margin-top: 0.15rem; overflow-wrap: anywhere; }
+    .cot-line .cot-k { color: var(--text-dim); }
+    .cot-why { color: var(--text-muted); font-style: italic; margin-top: 0.2rem; overflow-wrap: anywhere; }
+    html[data-theme="light"] .cot-item.cot-decision { border-left-color: #2563b8; }
+    html[data-theme="light"] .cot-decision .cot-badge { color: #2563b8; border-color: #2563b8; }
+
     /* ── Session Log tab (issue #186) ─────────────────────────────────────── */
     #session-log-toolbar { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem; font-size: var(--fs-sm); flex-wrap: wrap; }
     #session-log-filter {
@@ -3887,6 +3936,43 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); line-height:1; }
     @media (max-width:1100px){ .theme-toggle-btn { font-size:0; gap:0; padding:0.45rem 0; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
     @media (max-width:720px){ .theme-toggle-btn { font-size:var(--fs-sm); gap:6px; padding:0.45rem 0.7rem; } .theme-toggle-btn .tt-ico { font-size:var(--fs-lg); } }
+
+/* ── Settings: footer nav button (operator only) ────────────────────────────── */
+/* Lives in .rail-footer next to Theme; shown only to the operator, like the
+   platform rail. Inherits the .theme-toggle-btn look. */
+.rail-settings-btn { display: none; }
+body.cp-operator .rail-settings-btn { display: inline-flex; }
+
+/* ── Settings tab (operator: alert channels + status pings) ─────────────────── */
+.settings-wrap { display: grid; gap: var(--sp-5); max-width: 720px; }
+.settings-card {
+  background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: var(--r-lg); padding: var(--sp-5);
+}
+.settings-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.settings-card-title { font-family: var(--font-display); font-size: var(--fs-md); font-weight: 600; color: var(--text); margin: 0; }
+.settings-card-hint { margin: var(--sp-2) 0 var(--sp-4); font-size: var(--fs-xs); line-height: 1.5; color: var(--text-dim); }
+.settings-card-hint code { font-family: var(--font-mono); font-size: 0.85em; color: var(--text-muted);
+  background: var(--bg-raised); padding: 0.05rem 0.3rem; border-radius: var(--r-sm); }
+.settings-toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: var(--fs-xs);
+  font-family: var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-muted); cursor: pointer; }
+.settings-toggle input { width: auto; cursor: pointer; }
+.settings-fields { display: grid; gap: var(--sp-4); }
+.settings-fields.is-disabled { opacity: 0.45; }
+.settings-field-narrow { max-width: 180px; }
+.settings-card-foot { display: flex; align-items: center; gap: var(--sp-3); margin-top: var(--sp-4); flex-wrap: wrap; }
+.settings-test-result { font-size: var(--fs-xs); color: var(--text-dim); }
+.settings-test-result.is-ok  { color: var(--green); }
+.settings-test-result.is-err { color: var(--danger); }
+.settings-actions { display: flex; align-items: center; gap: var(--sp-4); margin-top: var(--sp-5); max-width: 720px; flex-wrap: wrap; }
+.settings-save-status { font-size: var(--fs-xs); line-height: 1.5; color: var(--text-dim); }
+.settings-save-status.is-ok  { color: var(--green); }
+.settings-save-status.is-err { color: var(--danger); }
+.settings-card .scan-field.has-error input { border-color: var(--danger); outline-color: var(--danger); }
+.settings-clear { display: flex; align-items: center; gap: 0.4rem; margin-top: calc(-1 * var(--sp-2));
+  font-size: var(--fs-xs); color: var(--text-dim); cursor: pointer; }
+.settings-clear[hidden] { display: none; }   /* class display:flex would otherwise beat the [hidden] UA rule */
+.settings-clear input { width: auto; cursor: pointer; }
 
     /* ══════════════════════════════════════════════════════════════════════════
        SCHEDULER tab — year planner · month · queue · new schedule

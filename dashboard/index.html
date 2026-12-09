@@ -22,7 +22,7 @@
   <script src="/static/js/vendor/cytoscape.min.js"></script>
   <!-- Restore the saved theme before the stylesheet applies, to avoid a flash. -->
   <script>try{var _t=localStorage.getItem('smith-theme');if(_t==='light'||_t==='dark')document.documentElement.setAttribute('data-theme',_t);}catch(e){}</script>
-  <link rel="stylesheet" href="/static/css/dashboard.css?v=86">
+  <link rel="stylesheet" href="/static/css/dashboard.css?v=88">
 </head>
 <body>
 <div class="app-shell">
@@ -81,6 +81,10 @@
   </nav>
 
   <div class="rail-footer">
+    <!-- Operator settings (alert channels, status pings) — a footer action, shown
+         only to the operator (body.cp-operator). Keeps id tab-btn-settings so
+         switchTab()'s active-state toggle still finds it. -->
+    <button type="button" class="theme-toggle-btn rail-settings-btn" id="tab-btn-settings" onclick="switchTab('settings')" aria-label="Open settings" title="Settings"><span class="tt-ico" aria-hidden="true">⚙</span> Settings</button>
     <button type="button" class="theme-toggle-btn" id="theme-toggle" onclick="toggleTheme()" aria-label="Toggle light or dark theme" title="Toggle light / dark theme"><span class="tt-ico" aria-hidden="true">◑</span> Theme</button>
     <p class="ai-disclaimer">⚠ AI-generated content may be incorrect. It should always be validated by a person.</p>
   </div>
@@ -256,6 +260,7 @@
 {% include 'tabs/session-log.html' %}
 {% include 'tabs/timeline.html' %}
 {% include 'tabs/sessions.html' %}
+{% include 'tabs/settings.html' %}
 
 <!-- Shared confirmation dialog (confirmAction() in ux.js). Replaces native
      confirm(), which browsers let users suppress, and the old click-twice buttons. -->
@@ -299,17 +304,18 @@
 <script src="/static/js/coverage.js?v=3"></script>
 <script src="/static/js/world-model.js?v=8"></script>
 <script src="/static/js/threat-model.js?v=3"></script>
-<script src="/static/js/logs.js"></script>
+<script src="/static/js/logs.js?v=3"></script>
 <script src="/static/js/session-log.js?v=6"></script>
 <script src="/static/js/sessions.js?v=12"></script>
 <script src="/static/js/platform.js?v=8"></script>
-<script src="/static/js/scheduler.js?v=4"></script>
+<script src="/static/js/scheduler.js?v=6"></script>
 <script src="/static/js/knowledge.js?v=1"></script>
+<script src="/static/js/settings.js?v=4"></script>
 <script src="/static/js/skills.js?v=2"></script>
 <script src="/static/js/activity.js"></script>
 <script src="/static/js/setup-gates.js?v=6"></script>
 <script src="/static/js/tool-results.js"></script>
 <script src="/static/js/ux.js?v=3"></script>
-<script src="/static/js/main.js?v=2"></script>
+<script src="/static/js/main.js?v=3"></script>
 </body>
 </html>

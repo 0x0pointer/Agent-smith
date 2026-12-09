@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -202,6 +203,72 @@ def _sanitize_history(raw: list) -> list[dict]:
     return result
 
 
+def _compact_target(target: str) -> str:
+    """A short, glanceable form of the target for the alert's first line.
+
+    For a URL: scheme and trailing slash stripped (host[:port]/path). For a
+    local codebase path (white-box run): just the basename — the meaningful
+    part — rather than a long absolute path front-truncated into noise.
+    Truncated either way so the title line stays readable.
+    """
+    compact = target.strip()
+    if not compact:
+        return ""
+    if "://" not in compact and compact[0] in ("/", "~", "."):
+        base = compact.rstrip("/").rsplit("/", 1)[-1]
+        if base:
+            compact = base
+    else:
+        for pre in ("https://", "http://"):
+            if compact.startswith(pre):
+                compact = compact[len(pre):]
+                break
+        compact = compact.rstrip("/")
+    return (compact[:47] + "…") if len(compact) > 48 else compact
+
+
+def _scan_descriptor(session_data: dict) -> tuple[str, str]:
+    """Identify THIS run so an operator watching several concurrent scans can
+    tell whose alert a notification is.
+
+    Each scan runs its own per-run QA companion process (``SMITH_WORKDIR`` set),
+    so ``session_data`` here is exactly this run's session.json. Returns:
+      • title_suffix — a compact ``· <target>`` appended to the alert's first
+        line (what a phone notification preview shows). Empty when no target.
+      • body_header  — a structured ``🔎 <target> · <run_id> · <depth>`` line
+        prepended to the message body. Empty when nothing is known.
+    Target distinguishes two scans on different hosts; run_id distinguishes two
+    runs against the same target.
+    """
+    if not isinstance(session_data, dict):
+        return "", ""
+    target = str(session_data.get("target") or "").strip()
+    run_id = str(session_data.get("run_id") or "").strip()
+    depth = str(session_data.get("depth") or "").strip()
+
+    compact = _compact_target(target)
+    title_suffix = f" · {compact}" if compact else ""
+
+    bits = [b for b in (target, run_id, depth) if b]
+    body_header = ("🔎 " + " · ".join(bits)) if bits else ""
+    return title_suffix, body_header
+
+
+# A QA alert's body carries a live age ("logged 155min ago", "for 15min") that
+# increments every cycle. Left in the dedup key it makes each cycle look like a
+# brand-new alert, so the notifier's repeat-suppression window never catches and
+# the same alert is re-sent every couple of minutes. Collapse just that counter.
+_AGE_TOKEN_RE = re.compile(r"\d+\s*min")
+
+
+def _alert_dedup_key(run_id: str, message: str) -> str:
+    """A STABLE dedup identity for a QA alert: the message with its volatile
+    ``<N>min`` age normalised away, scoped by run. The finding title / target in
+    the message is preserved, so two genuinely different alerts of the same code
+    still each notify — only the per-cycle age-churn of one alert collapses."""
+    return f"{run_id}|{_AGE_TOKEN_RE.sub('Nmin', message)}"
+
+
 # ── Daemon ────────────────────────────────────────────────────────────────────
 
 class QADaemon:
@@ -273,17 +340,28 @@ class QADaemon:
 
         _log.info("QA Daemon: %d alert(s) written", len(final_alerts))
 
-        # Out-of-band notification for new high-urgency alerts.
+        # Out-of-band notification for new high-urgency alerts. Each alert is
+        # tagged with THIS run's target + run_id so an operator running several
+        # scans at once can tell the sources apart (see _scan_descriptor).
         # Notifier dedup (30 min window) prevents repeat spam on every cycle.
         try:
             from core.notifiers import notify as _notify
+            title_suffix, body_header = _scan_descriptor(session_data)
+            run_id = str(session_data.get("run_id") or "") if isinstance(session_data, dict) else ""
             for alert in unique_alerts:
                 if alert.get("urgency") == "high":
+                    raw = alert.get("message", "")
+                    message = raw
+                    if body_header:
+                        message = f"{body_header}\n{raw}" if raw else body_header
                     _notify(
-                        title=f"[QA] {alert['code']}",
-                        body=alert.get("message", ""),
+                        title=f"[QA] {alert['code']}{title_suffix}",
+                        body=message,
                         urgency="high",
                         code=alert["code"],
+                        # Dedup on the stable subject, not the per-cycle age, so a
+                        # still-stuck alert pings once per window instead of every cycle.
+                        dedup_key=_alert_dedup_key(run_id, raw),
                     )
         except Exception:
             pass

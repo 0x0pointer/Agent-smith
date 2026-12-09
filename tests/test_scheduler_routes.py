@@ -60,6 +60,36 @@ def test_create_rejects_bad_scan_payload_and_bad_timing(api):
                        json=_once_body(run_at="not-a-date")).status_code == 400
 
 
+def test_operator_can_schedule_codebase_only_scan(api):
+    """An operator schedule may omit the target and give a codebase (white-box),
+    exactly like New Scan; the codebase is persisted for fire time. Neither target
+    nor codebase is still rejected."""
+    client, token = api["client"], api["token"]
+    code = api["tmp"] / "repo"
+    code.mkdir()
+    created = client.post("/api/schedules", headers=_h(token),
+                          json=_once_body(target="", codebase=str(code)))
+    assert created.status_code == 201
+    assert created.json()["payload"]["codebase"]                               # persisted for fire time
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(target="")).status_code == 400          # neither given
+
+
+def test_producer_proposal_cannot_schedule_codebase(api):
+    """A producer proposal may not carry a codebase (an enqueuer must not make the
+    scheduler probe the host filesystem): it is stripped, and a codebase-only proposal
+    has no target left and is rejected."""
+    client, token, repo = api["client"], api["token"], api["repo"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    # codebase-only proposal → no live target after strip → rejected
+    assert client.post("/api/schedule", headers=_h(src),
+                       json=_once_body(target="", codebase="/srv/app")).status_code == 400
+    # a proposal WITH a target is accepted, but the codebase is stripped from the stored payload
+    created = client.post("/api/schedule", headers=_h(src), json=_once_body(codebase="/srv/app"))
+    assert created.status_code == 201
+    assert "codebase" not in (repo.get_schedule(created.json()["id"])["payload"] or {})
+
+
 def test_get_schedule_includes_occurrences(api):
     client, token, repo = api["client"], api["token"], api["repo"]
     sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
