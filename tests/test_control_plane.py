@@ -1067,9 +1067,9 @@ def test_claude_run_uses_strict_mcp_config_flags(monkeypatch, tmp_path):
 def test_codex_run_sets_codex_home(monkeypatch, tmp_path):
     cap = _capture_spawn(monkeypatch, tmp_path, {
         "target": "https://t.example", "depth": "recon",
-        "client": "codex", "model": "gpt-5.5",
+        "client": "codex", "model": "gpt-6-sol",
     })
-    assert "exec" in cap["args"] and "-m" in cap["args"] and "gpt-5.5" in cap["args"]
+    assert "exec" in cap["args"] and "-m" in cap["args"] and "gpt-6-sol" in cap["args"]
     home = cap["env"]["CODEX_HOME"]
     toml = Path(home, "config.toml")
     assert toml.exists() and "mcp_servers.pentest-agent" in toml.read_text(encoding="utf-8")
@@ -1081,8 +1081,8 @@ def test_build_spawn_args_model_override_per_client():
     assert "--model" in claude and "claude-opus-5-5" in claude and claude[-2:] == ["-p", "GO"]
     oc = _build_spawn_args("opencode", "opencode", None, "GO", model="prov/mdl")
     assert oc[:2] == ["opencode", "run"] and "--model" in oc and "prov/mdl" in oc
-    codex = _build_spawn_args("codex", "codex", None, "GO", model="gpt-5.5")
-    assert codex[:2] == ["codex", "exec"] and "-m" in codex and "gpt-5.5" in codex and codex[-1] == "GO"
+    codex = _build_spawn_args("codex", "codex", None, "GO", model="gpt-6-sol")
+    assert codex[:2] == ["codex", "exec"] and "-m" in codex and "gpt-6-sol" in codex and codex[-1] == "GO"
 
 
 def test_opencode_models_grouped_local_remote(monkeypatch, tmp_path):
@@ -1225,6 +1225,11 @@ def test_list_agents_claude_catalog_models(monkeypatch):
     assert by_id["claude-haiku-4-5-20251001"]["label"] == "Haiku 4.5"
     # exactly the curated catalog, no dupes
     assert [m["id"] for m in claude["models"]] == [e[0] for e in agents._CLAUDE_MODELS]
+    # codex gets the GPT-6 family slugs with display labels, grouped remote
+    codex = next(c for c in agents.list_agents()["clients"] if c["id"] == "codex")
+    by_id = {m["id"]: m for m in codex["models"]}
+    assert by_id["gpt-6-sol"] == {"id": "gpt-6-sol", "label": "GPT-6 Sol", "group": "remote"}
+    assert [m["id"] for m in codex["models"]] == [e[0] for e in agents._CODEX_MODELS]
 
 
 def test_api_agents_operator_only(monkeypatch, tmp_path):

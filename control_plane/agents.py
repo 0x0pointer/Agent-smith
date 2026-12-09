@@ -30,11 +30,11 @@ _LOCAL_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "192.168.",
                 "10.", "100.", ".tiiny", ".local")
 
 # Curated models for clients whose list is not discoverable from a local config.
-# A claude entry is an ``(id, label)`` pair — ``id`` is the exact ``--model`` value
-# the CLI accepts (from the Claude model catalog), ``label`` its display name; codex
-# entries are bare ids (best-effort, untested). The run request may still carry any
-# id the client accepts, so this list need not be exhaustive — it is what the New
-# scan picker offers. Order mirrors the claude CLI's own /model menu.
+# Each entry is an ``(id, label)`` pair — ``id`` is the exact value the CLI accepts
+# (``--model`` for claude, ``-m`` for codex; taken from each CLI's own model catalog),
+# ``label`` its display name. The run request may still carry any id the client
+# accepts, so this list need not be exhaustive — it is what the New scan picker
+# offers. Order mirrors each CLI's own model menu.
 _CLAUDE_MODELS = (
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-fable-5-2", "Fable 5.2"),
@@ -52,7 +52,14 @@ _CLAUDE_MODELS = (
     ("claude-mythos-5-2", "Mythos 5.2"),
     ("claude-mythos-5-1", "Mythos 5.1"),
 )
-_CODEX_MODELS = ("gpt-5.5-codex", "gpt-5.5", "gpt-5.5-mini")
+_CODEX_MODELS = (
+    ("gpt-6.2-sol", "GPT-6.2 Sol"),
+    ("gpt-6.1-terra", "GPT-6.1 Terra"),
+    ("gpt-6.1-sol", "GPT-6.1 Sol"),
+    ("gpt-6-astra", "GPT-6 Astra"),
+    ("gpt-6-sol", "GPT-6 Sol"),
+    ("gpt-6-luna", "GPT-6 Luna"),
+)
 
 
 def _opencode_config_path() -> Path:
