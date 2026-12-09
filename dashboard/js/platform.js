@@ -23,6 +23,8 @@ let _pfOverview = null;          // last /api/platform/overview
 let _pfFindings = null;          // last /api/platform/findings (.findings array)
 let _pfFindingFilters = { q: '', app: '', run: '', group: 'app', fp: false, sev: '' };
 let _pfAppsQuery = '';
+let _pfSelectMode = false;        // All findings: bulk-remove checkbox mode
+const _pfSelected = new Set();    // keys ("<run_id>|<finding_id>") ticked for removal
 
 function _pfHeaders() {
   return (typeof _headersFor === 'function' && typeof _operatorToken === 'function')
@@ -42,6 +44,20 @@ async function _pfGet(path) {
 async function _pfPost(path) {
   try {
     const r = await fetch(path, { method: 'POST', headers: _pfHeaders() });
+    const data = await r.json().catch(() => ({}));
+    return { ok: r.ok, status: r.status, data: data };
+  } catch (e) {
+    return { ok: false, status: 0, data: {} };
+  }
+}
+
+async function _pfPostJson(path, body) {
+  try {
+    const r = await fetch(path, {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, _pfHeaders()),
+      body: JSON.stringify(body || {}),
+    });
     const data = await r.json().catch(() => ({}));
     return { ok: r.ok, status: r.status, data: data };
   } catch (e) {
@@ -194,9 +210,11 @@ function _pfKpi(label, value, hint, tone, tab) {
   </button>`;
 }
 
-function _pfFindingRow(f, showApp) {
+function _pfKey(f) { return (f.run_id || '') + '|' + f.id; }
+
+function _pfFindingRow(f, showApp, removable) {
   const when = _pfAgo(f.timestamp);
-  return `<button type="button" class="pf-frow" data-pf-action="open-finding"
+  const row = `<button type="button" class="pf-frow" data-pf-action="open-finding"
       data-finding-id="${esc(f.id)}" data-run-id="${esc(f.run_id)}">
     <span class="pf-sev pf-sev-${esc(f.severity)}">${esc(_PF_SEV_LABEL[f.severity] || f.severity)}</span>
     <span class="pf-frow-main">
@@ -206,6 +224,15 @@ function _pfFindingRow(f, showApp) {
     ${showApp ? `<span class="pf-frow-app">${esc(f.app)}</span>` : ''}
     <span class="pf-frow-time" title="${esc(when.title)}">${esc(when.text)}</span>
   </button>`;
+  if (!removable) return row;
+  // The checkbox / remove button are SIBLINGS of the open-finding button, never
+  // nested inside it (a button inside a button is invalid and breaks the click).
+  const pick = _pfSelectMode
+    ? `<input type="checkbox" class="pf-fpick" data-finding-id="${esc(f.id)}" data-run-id="${esc(f.run_id)}" ${_pfSelected.has(_pfKey(f)) ? 'checked' : ''} aria-label="Select finding">`
+    : '';
+  const rm = `<button type="button" class="pf-frow-remove" data-pf-action="remove-finding"
+      data-finding-id="${esc(f.id)}" data-run-id="${esc(f.run_id)}" title="Remove finding" aria-label="Remove finding">&#10005;</button>`;
+  return `<div class="pf-frow-wrap">${pick}${row}${rm}</div>`;
 }
 
 function _pfRenderHome() {
@@ -330,7 +357,8 @@ function _pfRenderAllFindings() {
 
   const keyOf = { app: f => f.app, severity: f => f.severity, run: f => f.run_id }[fl.group];
   if (!keyOf) {
-    out.innerHTML = `<div class="pf-finding-list">${shown.map(f => _pfFindingRow(f, true)).join('')}</div>`;
+    out.innerHTML = `<div class="pf-finding-list">${shown.map(f => _pfFindingRow(f, true, true)).join('')}</div>`;
+    _pfUpdateRemoveBar();
     return;
   }
   const groups = new Map();
@@ -352,9 +380,79 @@ function _pfRenderAllFindings() {
         <h3>${esc(title(k, items))}</h3>
         ${fl.group === 'severity' ? `<span class="pf-count">${items.length}</span>` : pfSevPills(counts)}
       </header>
-      <div class="pf-finding-list">${items.map(f => _pfFindingRow(f, fl.group !== 'app')).join('')}</div>
+      <div class="pf-finding-list">${items.map(f => _pfFindingRow(f, fl.group !== 'app', true)).join('')}</div>
     </section>`;
   }).join('');
+  _pfUpdateRemoveBar();
+}
+
+// ── All findings: select + remove (individual + bulk) ──────────────────────────
+// Removing archives a finding (soft-delete) in its own scan's store via the
+// operator-only POST /api/platform/findings/delete: it drops out of All findings
+// and out of that scan, but can be restored from the findings store.
+function _pfUpdateRemoveBar() {
+  const bar = document.getElementById('pf-findings-remove');
+  if (!bar) return;
+  const n = _pfSelected.size;
+  bar.hidden = !_pfSelectMode;
+  bar.disabled = !n;
+  bar.textContent = n ? `Remove selected (${n})` : 'Remove selected';
+}
+
+function _pfToggleSelect() {
+  _pfSelectMode = !_pfSelectMode;
+  _pfSelected.clear();
+  const toggle = document.getElementById('pf-findings-select');
+  if (toggle) { toggle.classList.toggle('active', _pfSelectMode); toggle.textContent = _pfSelectMode ? 'Done' : 'Select'; }
+  _pfUpdateRemoveBar();
+  _pfRenderAllFindings();
+}
+
+async function _pfDeleteItems(items) {
+  const res = await _pfPostJson('/api/platform/findings/delete', { items: items });
+  if (!res.ok || !res.data || !res.data.ok) {
+    if (typeof _notify === 'function') _notify('Could not remove', (res.data && res.data.error) || 'Try again.');
+    return false;
+  }
+  // Drop them from the in-memory list so the view updates without waiting for a poll.
+  const gone = new Set(items.map(it => (it.run_id || '') + '|' + it.finding_id));
+  if (Array.isArray(_pfFindings)) _pfFindings = _pfFindings.filter(f => !gone.has(_pfKey(f)));
+  gone.forEach(key => _pfSelected.delete(key));
+  _pfRenderAllFindings();
+  return true;
+}
+
+async function _pfRemoveFinding(findingId, runId) {
+  if (!findingId) return;
+  const list = Array.isArray(_pfFindings) ? _pfFindings : [];
+  const f = list.find(x => x.id === findingId && (x.run_id || '') === (runId || ''));
+  const title = f ? f.title : 'this finding';
+  const ok = (typeof confirmAction === 'function')
+    ? await confirmAction({
+        title: 'Remove finding?',
+        body: `“${title}” is archived — hidden from All findings and from its scan. You can restore it from the findings store.`,
+        confirmLabel: 'Remove',
+      })
+    : window.confirm('Remove “' + title + '”?');
+  if (!ok) return;
+  await _pfDeleteItems([{ run_id: runId || '', finding_id: findingId }]);
+}
+
+async function _pfRemoveSelected() {
+  if (!_pfSelected.size) return;
+  const items = [..._pfSelected].map(key => {
+    const i = key.indexOf('|');
+    return { run_id: key.slice(0, i), finding_id: key.slice(i + 1) };
+  });
+  const ok = (typeof confirmAction === 'function')
+    ? await confirmAction({
+        title: `Remove ${items.length} finding${items.length === 1 ? '' : 's'}?`,
+        body: 'They are archived — hidden from All findings and from their scans. You can restore them from the findings store.',
+        confirmLabel: `Remove ${items.length}`,
+      })
+    : window.confirm(`Remove ${items.length} findings?`);
+  if (!ok) return;
+  await _pfDeleteItems(items);
 }
 
 function _pfCsvCell(value) {
@@ -464,6 +562,7 @@ function _pfOnClick(ev) {
     }
   }
   else if (action === 'open-finding') _pfOpenFinding(el.getAttribute('data-finding-id'), runId);
+  else if (action === 'remove-finding') _pfRemoveFinding(el.getAttribute('data-finding-id'), runId);
   else if (action === 'rescan-app') {
     const a = ((_pfOverview && _pfOverview.apps) || []).find(x => x.app === app);
     if (a && typeof openNewScanDialog === 'function') openNewScanDialog({ target: a.last_target, depth: a.last_depth });
@@ -764,6 +863,19 @@ function _initPlatform() {
   });
   const exportBtn = document.getElementById('pf-findings-export');
   if (exportBtn) exportBtn.addEventListener('click', _pfExportFindings);
+
+  // All findings: bulk-select + remove.
+  const selectBtn = document.getElementById('pf-findings-select');
+  if (selectBtn) selectBtn.addEventListener('click', _pfToggleSelect);
+  const removeBtn = document.getElementById('pf-findings-remove');
+  if (removeBtn) removeBtn.addEventListener('click', _pfRemoveSelected);
+  document.addEventListener('change', (ev) => {
+    const cb = ev.target.closest && ev.target.closest('.pf-fpick');
+    if (!cb) return;
+    const key = (cb.getAttribute('data-run-id') || '') + '|' + (cb.getAttribute('data-finding-id') || '');
+    if (cb.checked) _pfSelected.add(key); else _pfSelected.delete(key);
+    _pfUpdateRemoveBar();
+  });
 
   const appsQ = document.getElementById('pf-apps-q');
   if (appsQ) appsQ.addEventListener('input', () => { _pfAppsQuery = appsQ.value; _pfRenderApps(); });
