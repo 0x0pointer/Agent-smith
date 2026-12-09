@@ -59,14 +59,16 @@
   }
 
   // ── Chain-of-thought telemetry (Logs tab, right pane) ───────────────────────
-  // Streams the LLM's reasoning SIGNAL (decision + note + finding events) from the
-  // same /api/session-log feed the Session Log tab uses — no new backend. Newest
+  // Streams the LLM's reasoning SIGNAL (decision + note events) from the same
+  // /api/session-log feed the Session Log tab uses — no new backend. Newest
   // session, reasoning channel only, rendered as a compact live telemetry feed
-  // alongside the raw pentest.log. A richer card than the Session Log row: a
-  // decision unfolds its goal → hypothesis → technique/tool → expected signals →
-  // stop condition → alternatives → why, plus a confidence chip when captured.
+  // alongside the raw pentest.log. This pane is about HOW the model thought and
+  // WHY it chose each next action, not outcomes — findings are deliberately
+  // excluded (see the Findings tab). A decision unfolds its goal → hypothesis →
+  // technique/tool → expected signals → stop condition → alternatives → why,
+  // plus a confidence chip when captured.
   let _cotEvents = [];
-  const _COT_TYPES = ['decision', 'note', 'finding'];
+  const _COT_TYPES = ['decision', 'note'];
 
   async function pollCot() {
     // Deliberately NOT gated on scanDone: you review the chain of thought after a
@@ -105,7 +107,6 @@
   function _cotFlat(ev) {
     const p = ev.payload || {};
     if (ev.event_type === 'note')    return p.message || '';
-    if (ev.event_type === 'finding') return `${p.severity || ''} ${p.title || ''} ${p.target || ''}`;
     if (ev.event_type === 'decision') {
       const parts = [p.goal, p.hypothesis, p.technique, p.chosen_tool,
                      (p.operation && p.operation !== 'call') ? p.operation : '', p.explanation];
@@ -155,7 +156,7 @@
     if (!events.length) {
       out.innerHTML = `<div class="empty-placeholder">${q
         ? 'No reasoning matches that filter.'
-        : "No reasoning captured yet. Smith's decisions, notes and findings stream here as it works."}</div>`;
+        : "No reasoning captured yet. Smith's decisions and notes stream here as it works."}</div>`;
       return;
     }
     out.innerHTML = events.map(ev => {
@@ -171,16 +172,9 @@
           head('DECISION', conf ? `<span class="cot-conf">${esc(conf)}</span>` : '') +
           _cotDecisionBody(p) + `</div>`;
       }
-      if (ev.event_type === 'note') {
-        return `<div class="cot-item cot-note">` + head('NOTE') +
-          `<div class="cot-line">${esc(p.message || '')}</div></div>`;
-      }
-      // finding — the chain's outcome (accent by its real severity)
-      const sev = String(p.severity || 'info').toLowerCase();
-      const sevCls = ['critical', 'high', 'medium', 'low', 'info'].includes(sev) ? sev : 'info';
-      return `<div class="cot-item cot-finding cot-sev-${sevCls}">` + head('FINDING') +
-        `<div class="cot-line">[${esc((p.severity || '').toUpperCase())}] ${esc(p.title || '')}` +
-        `${p.target ? ' @ ' + esc(p.target) : ''}</div></div>`;
+      // note — a reasoning observation / lesson the model recorded
+      return `<div class="cot-item cot-note">` + head('NOTE') +
+        `<div class="cot-line">${esc(p.message || '')}</div></div>`;
     }).join('');
     if (scroll) out.scrollTop = out.scrollHeight;
   }

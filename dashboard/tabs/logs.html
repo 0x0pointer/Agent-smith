@@ -1,6 +1,6 @@
 <!-- ── Tab: Logs ─────────────────────────────────────────────────────────── -->
 <div id="tab-logs" class="tab-content">
-  <div class="tab-head"><h2>Raw Logs</h2><p>Left: the unprocessed <code>pentest.log</code> stream — full tool-call and result dumps in order. Right: the <strong>chain-of-thought</strong> telemetry — the LLM's reasoning signal (decisions, notes, findings) streamed live from the current session. For the full per-session replay see Session Log; for the synthesised view see Timeline.</p></div>
+  <div class="tab-head"><h2>Raw Logs</h2><p>Left: the unprocessed <code>pentest.log</code> stream — full tool-call and result dumps in order. Right: the <strong>chain-of-thought</strong> telemetry — how the model reasoned and why it chose each next action (decisions and notes), streamed live from the current session. For the full per-session replay see Session Log; for the synthesised view see Timeline.</p></div>
   <div class="logs-split">
 
     <!-- ── Raw pentest.log ── -->
@@ -34,7 +34,7 @@
           <span id="cot-meta" class="air-sub-note"></span>
         </div>
       </div>
-      <div id="cot-output"><div class="empty-placeholder">No reasoning captured yet. Smith's decisions, notes and findings stream here as it works.</div></div>
+      <div id="cot-output"><div class="empty-placeholder">No reasoning captured yet. Smith's decisions and notes stream here as it works.</div></div>
     </section>
 
   </div>
