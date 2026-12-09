@@ -213,12 +213,12 @@ function _schRenderQueue() {
     const paused = sch.status === 'paused';
     const acts = [];
     if (canReschedule && o.occurrence_id != null)
-      acts.push(`<button class="btn btn-sm" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
+      acts.push(`<button class="btn btn-sm btn-secondary" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
     if (!canReschedule && o.status !== 'running')
-      acts.push(`<button class="btn btn-sm" onclick="schRunNow('${esc(o.schedule_id)}')">Run now</button>`);
-    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schTogglePause('${esc(o.schedule_id)}',${paused})">${paused ? 'Resume' : 'Pause'}</button>`);
-    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit</button>`);
-    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
+      acts.push(`<button class="btn btn-sm btn-secondary" onclick="schRunNow('${esc(o.schedule_id)}')">Run now</button>`);
+    acts.push(`<button class="btn btn-sm btn-secondary" onclick="schTogglePause('${esc(o.schedule_id)}',${paused})">${paused ? 'Resume' : 'Pause'}</button>`);
+    acts.push(`<button class="btn btn-sm btn-secondary" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit</button>`);
+    acts.push(`<button class="btn btn-sm btn-danger" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
     return `<div class="sch-qrow">
       <div class="when"><b>${esc(fmt(o.scheduled_for || ''))}</b>${esc(_schTime(o))} UTC</div>
       <div class="sch-qmain">
@@ -244,9 +244,9 @@ function schOpenDay(key) {
     const prod = o.producer || 'operator';
     const acts = [];
     if ((o.status === 'skipped' || o.status === 'failed') && o.occurrence_id != null)
-      acts.push(`<button class="btn btn-sm" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
-    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit / move</button>`);
-    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
+      acts.push(`<button class="btn btn-sm btn-secondary" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
+    acts.push(`<button class="btn btn-sm btn-secondary" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit / move</button>`);
+    acts.push(`<button class="btn btn-sm btn-danger" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
     return `<div class="sch-di"${fam === 'skipped' ? ' style="border-color:var(--danger);background:rgba(255,77,79,0.06)"' : ''}>
       <div class="t">${esc(o.target || '')}<span class="sch-tag ${fam === 'source' ? 'source' : (fam === 'recurring' ? 'recurring' : 'manual')}">${esc(prod)}</span><span class="sch-st ${o.status}">${esc(o.status)}</span></div>
       <div class="m">${esc(_schTime(o))} UTC · ${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}</div>
@@ -321,8 +321,8 @@ function _schRenderProposals() {
         <span class="sch-st proposed">proposed</span>
         <div class="sch-qacts">
           <button class="btn btn-sm btn-primary" onclick="schAcceptProposal('${id}')">Accept</button>
-          <button class="btn btn-sm" onclick="schEditProposal('${id}')">Edit</button>
-          <button class="btn btn-sm btn-ghost" onclick="schDelete('${id}')">Remove</button>
+          <button class="btn btn-sm btn-secondary" onclick="schEditProposal('${id}')">Edit</button>
+          <button class="btn btn-sm btn-danger" onclick="schDelete('${id}')">Remove</button>
         </div>
       </div>
     </div>`;
