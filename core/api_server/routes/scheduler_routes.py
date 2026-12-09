@@ -1,10 +1,14 @@
-"""Scan scheduler API — operator CRUD + planner, and a scoped producer enqueue.
+"""Scan scheduler API — operator CRUD + planner + proposal review, and a scoped
+producer API.
 
-Operator endpoints need the operator token. ``POST /api/schedule`` and
-``DELETE /api/schedule/{id}`` also accept a *producer* token (Source / CI): a
-producer may enqueue and manage only its own schedules, never read or steer the
-operator's. All schedules live in the control-plane DB, so these routes need it
-(503 otherwise).
+Operator endpoints need the operator token. The producer API (Source / CI, with a
+*producer* token):
+  * ``POST /api/schedule`` — PROPOSE a scan (stored ``status='proposed'``); an
+    operator reviews it in the Proposals tab and accepts it onto the planner.
+  * ``GET  /api/schedule`` — read-only view of the committed plan plus the
+    producer's own proposals (minimal fields; no budgets/scope/secrets).
+Producers cannot delete — deletion is operator-only (the dashboard). All schedules
+live in the control-plane DB, so these routes need it (503 otherwise).
 """
 from __future__ import annotations
 
@@ -28,6 +32,7 @@ UTC = timezone.utc
 
 _GRACE_MAX = 7 * 24 * 3600            # a week; stops a typo locking an item "pending" forever
 _PLANNER_MAX = 4000
+_PRODUCER_PLAN_HORIZON_DAYS = 180     # how far ahead a producer's read-only plan view projects
 
 # Fixed client-facing error messages — we log the exception server-side rather than
 # echo it back (never expose an exception string to an API caller).
@@ -61,6 +66,27 @@ def _public(sched: dict) -> dict:
     return {k: v for k, v in sched.items() if k not in drop}
 
 
+def _proposal_public(s: dict) -> dict:
+    """A producer proposal shaped for the Proposals tab / producer read view."""
+    p = s.get("payload") or {}
+    return {
+        "id": s.get("id", ""),
+        "producer": s.get("producer", ""),
+        "label": s.get("label", ""),
+        "status": s.get("status", ""),
+        "target": p.get("target", ""),
+        "depth": p.get("depth", ""),
+        "client": p.get("client", ""),
+        "model": p.get("model", ""),
+        "schedule_kind": s.get("schedule_kind", "once"),
+        "run_at": s.get("run_at", ""),
+        "recurrence": s.get("recurrence") or {},
+        "reason": p.get("proposal_reason", ""),
+        "next_fire_at": s.get("next_fire_at", ""),
+        "created_at": s.get("created_at", ""),
+    }
+
+
 def _clean_grace(value) -> int:
     try:
         g = int(value)
@@ -69,19 +95,23 @@ def _clean_grace(value) -> int:
     return max(0, min(g, _GRACE_MAX))
 
 
-def _build_schedule(body: dict, producer: str, subject: str) -> dict:
-    """Validate a create/enqueue body and shape it for the repo. Raises
-    ValueError / RecurrenceError on bad input."""
+def _build_schedule(body: dict, producer: str, subject: str, status: str = "active") -> dict:
+    """Validate a create/enqueue body and shape it for the repo. ``status`` is
+    'active' for a direct operator schedule and 'proposed' for a producer proposal
+    (Source) that awaits operator acceptance. Raises ValueError / RecurrenceError."""
     if not isinstance(body, dict):
         raise ValueError("request body must be an object")
     payload = orchestrator.validate_scan_request(body)     # scan params
+    reason = str(body.get("reason") or "").strip()[:500]
+    if reason:
+        payload["proposal_reason"] = reason                # the producer's "why", shown in the Proposals tab
     recurrence.validate(body)                              # timing
     kind = str(body.get("schedule_kind") or "once").strip()
     sched = {
         "producer": producer,
         "created_by": subject,
         "label": str(body.get("label") or "")[:200],
-        "status": "active",
+        "status": status,
         "payload": payload,
         "schedule_kind": kind,
         "grace_seconds": _clean_grace(body.get("grace_seconds", 7200)),
@@ -126,6 +156,49 @@ async def _fire_now(repo, sched: dict) -> dict:
     repo.set_occurrence(occ_id, status="running", run_id=str(run.get("run_id") or ""),
                         started_at=now.isoformat())
     return {"occurrence_id": occ_id, "run_id": run.get("run_id")}
+
+
+def _edit_payload_timing(repo, sched: dict, body: dict):
+    """Rebuild payload + timing from the existing schedule overlaid with the edit
+    fields, re-validate, persist, and recompute next_fire_at. Returns None on
+    success or a JSONResponse(400) on bad input. Powers PATCH's full edit and
+    'move to another day' (change run_at), and editing a proposal before accepting."""
+    scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
+                 "skills", "max_cost_usd", "max_time_minutes", "source")
+    existing = dict(sched.get("payload") or {})
+    reason = existing.pop("proposal_reason", "")
+    merged = dict(existing)
+    for k in scan_keys:
+        if k in body:
+            merged[k] = body[k]
+    kind = str(body.get("schedule_kind") or sched.get("schedule_kind") or "once").strip()
+    merged["schedule_kind"] = kind
+    if kind == "once":
+        merged["run_at"] = body.get("run_at") or sched.get("run_at") or ""
+    else:
+        merged["recurrence"] = (body.get("recurrence") if isinstance(body.get("recurrence"), dict)
+                                else (sched.get("recurrence") or {}))
+    merged["label"] = body.get("label", sched.get("label", ""))
+    merged["grace_seconds"] = body.get("grace_seconds", sched.get("grace_seconds", 7200))
+    if reason and "reason" not in body:
+        merged["reason"] = reason
+    try:
+        rebuilt = _build_schedule(merged, sched.get("producer", "operator"),
+                                  sched.get("created_by", ""), status=sched.get("status", "active"))
+    except (ValueError, RecurrenceError) as exc:
+        _log.info("schedule edit rejected: %s", exc)
+        return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
+    repo.update_schedule(
+        sched["id"],
+        payload=rebuilt["payload"],
+        recurrence=rebuilt.get("recurrence") or {},
+        run_at=rebuilt.get("run_at", ""),
+        schedule_kind=rebuilt["schedule_kind"],
+        label=rebuilt["label"],
+        grace_seconds=rebuilt["grace_seconds"],
+    )
+    _set_next_fire(repo, repo.get_schedule(sched["id"]))
+    return None
 
 
 # ── operator: schedules CRUD ────────────────────────────────────────────────────
@@ -173,29 +246,47 @@ async def api_get_schedule(sched_id: str, request: Request) -> JSONResponse:
 
 @router.patch("/api/schedules/{sched_id}")
 async def api_patch_schedule(sched_id: str, request: Request) -> JSONResponse:
-    """v1 edits: status (pause/resume/active), label, grace_seconds. Change the
-    timing by deleting and recreating — keeps occurrence bookkeeping simple."""
+    """Edit a schedule in place. Simple fields: status (active/paused/archived),
+    label, grace_seconds. Full edit / 'move to another day': pass timing
+    (schedule_kind / run_at / recurrence) and/or scan params (target, depth, scope,
+    budgets, client, model, …) — re-validated, next_fire_at recomputed. Also used
+    to tweak a Source proposal before accepting it."""
     if _role(request) != "operator":
         return JSONResponse({"error": "forbidden"}, status_code=403)
     repo = _repo()
     if repo is None:
         return _unavailable()
-    if repo.get_schedule(sched_id) is None:
+    sched = repo.get_schedule(sched_id)
+    if sched is None:
         return JSONResponse({"error": "not found"}, status_code=404)
     body = await request.json() if request.headers.get("content-length") else {}
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "request body must be an object"}, status_code=400)
+
+    scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
+                 "skills", "max_cost_usd", "max_time_minutes", "source")
+    rebuilt = any(k in body for k in ("schedule_kind", "run_at", "recurrence", *scan_keys))
+    if rebuilt:
+        err = _edit_payload_timing(repo, sched, body)
+        if err is not None:
+            return err
+
     fields: dict = {}
     status = str(body.get("status") or "").strip()
     if status:
         if status not in ("active", "paused", "archived"):
             return JSONResponse({"error": "invalid status"}, status_code=400)
         fields["status"] = status
-    if "label" in body:
-        fields["label"] = str(body.get("label") or "")[:200]
-    if "grace_seconds" in body:
-        fields["grace_seconds"] = _clean_grace(body.get("grace_seconds"))
-    if not fields:
+    if not rebuilt:
+        if "label" in body:
+            fields["label"] = str(body.get("label") or "")[:200]
+        if "grace_seconds" in body:
+            fields["grace_seconds"] = _clean_grace(body.get("grace_seconds"))
+    if fields:
+        repo.update_schedule(sched_id, **fields)
+
+    if not (rebuilt or fields):
         return JSONResponse({"error": "nothing to update"}, status_code=400)
-    repo.update_schedule(sched_id, **fields)
     return JSONResponse({"ok": True, "schedule": _public(repo.get_schedule(sched_id))})
 
 
@@ -260,6 +351,39 @@ async def api_reschedule(occ_id: int, request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=201)
 
 
+# ── operator: proposals (Source / producer items awaiting review) ────────────────
+
+@router.get("/api/proposals")
+async def api_list_proposals(request: Request) -> JSONResponse:
+    """Pending producer proposals — what the Proposals tab lists for review."""
+    if _role(request) != "operator":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    repo = _repo()
+    if repo is None:
+        return _unavailable()
+    props = repo.list_schedules(status="proposed")
+    return JSONResponse({"proposals": [_proposal_public(s) for s in props]})
+
+
+@router.post("/api/schedules/{sched_id}/accept")
+async def api_accept_proposal(sched_id: str, request: Request) -> JSONResponse:
+    """Accept a producer proposal: flip 'proposed' → 'active' so the control plane
+    starts materialising and firing it. Edit it first (PATCH) to adjust before accept."""
+    if _role(request) != "operator":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    repo = _repo()
+    if repo is None:
+        return _unavailable()
+    sched = repo.get_schedule(sched_id)
+    if sched is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    if sched.get("status") != "proposed":
+        return JSONResponse({"error": "not a proposal"}, status_code=409)
+    repo.update_schedule(sched_id, status="active")
+    _set_next_fire(repo, repo.get_schedule(sched_id))
+    return JSONResponse({"ok": True, "schedule": _public(repo.get_schedule(sched_id))})
+
+
 # ── operator: planner ───────────────────────────────────────────────────────────
 
 @router.get("/api/planner")
@@ -307,8 +431,8 @@ async def api_planner(request: Request) -> JSONResponse:
         }
 
     for sched in repo.list_schedules():
-        if sched.get("status") == "archived":
-            continue
+        if sched.get("status") in ("archived", "proposed"):
+            continue   # proposals live in the Proposals tab, not on the planner, until accepted
         # Don't project a schedule BEFORE it existed: those fires never happened, so
         # they must not read as "skipped". Clamp the lower bound to its creation time.
         created = recurrence.parse_dt(sched.get("created_at"))
@@ -364,7 +488,48 @@ async def api_revoke_producer_token(producer: str, request: Request) -> JSONResp
     return JSONResponse({"revoked": dashboard_auth.revoke_producer_tokens(producer)})
 
 
-# ── producer enqueue (producer OR operator) ──────────────────────────────────────
+# ── producer enqueue / read (producer OR operator) ───────────────────────────────
+
+@router.get("/api/schedule")
+async def api_producer_plan(request: Request) -> JSONResponse:
+    """Read-only plan view for a producer (Source): the committed (active) upcoming
+    occurrences — target / day / status / label only, no budgets, scope, or other
+    producers' internals — plus this producer's own pending proposals. Lets Source
+    see what's already planned before it proposes."""
+    role = _role(request)
+    if role not in ("producer", "operator"):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    repo = _repo()
+    if repo is None:
+        return _unavailable()
+    now = datetime.now(UTC)
+    hi = now + timedelta(days=_PRODUCER_PLAN_HORIZON_DAYS)
+    plan: list[dict] = []
+    for sched in repo.list_schedules(status="active"):
+        payload = sched.get("payload") or {}
+        try:
+            times = recurrence.occurrences_between(sched, now, hi, cap=200)
+        except RecurrenceError:
+            times = []
+        for t in times:
+            plan.append({
+                "scheduled_for": t.isoformat(),
+                "target": payload.get("target", ""),
+                "depth": payload.get("depth", ""),
+                "label": sched.get("label", ""),
+                "status": "scheduled",
+            })
+            if len(plan) >= 500:
+                break
+        if len(plan) >= 500:
+            break
+    plan.sort(key=lambda x: x["scheduled_for"])
+    out: dict = {"plan": plan[:500]}
+    if role == "producer":
+        mine = repo.list_schedules(status="proposed", producer=_subject(request))
+        out["proposals"] = [_proposal_public(s) for s in mine]
+    return JSONResponse(out)
+
 
 @router.post("/api/schedule")
 async def api_enqueue(request: Request) -> JSONResponse:
@@ -383,12 +548,14 @@ async def api_enqueue(request: Request) -> JSONResponse:
         return JSONResponse({"error": "request body must be an object"}, status_code=400)
     if role == "producer":
         producer = _subject(request) or "producer"
+        status = "proposed"           # producers PROPOSE; an operator accepts in the Proposals tab
     elif role == "operator":
         producer = str(body.get("producer") or "api").strip() or "api"
+        status = "active"
     else:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
-        sched = _build_schedule(body, producer, producer)
+        sched = _build_schedule(body, producer, producer, status=status)
     except (ValueError, RecurrenceError) as exc:
         _log.info("enqueue rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
@@ -400,18 +567,17 @@ async def api_enqueue(request: Request) -> JSONResponse:
 
 @router.delete("/api/schedule/{sched_id}")
 async def api_producer_cancel(sched_id: str, request: Request) -> JSONResponse:
-    """Cancel (archive) a schedule. A producer may cancel only its own."""
+    """Archive a schedule. Deletion is operator-only (the agent-smith dashboard);
+    producers propose and cannot delete — a producer token gets 403 here."""
     role = _role(request)
     repo = _repo()
     if repo is None:
         return _unavailable()
-    sched = repo.get_schedule(sched_id)
-    if sched is None:
-        return JSONResponse({"error": "not found"}, status_code=404)
     if role == "producer":
-        if sched.get("producer") != _subject(request):
-            return JSONResponse({"error": "forbidden"}, status_code=403)
-    elif role != "operator":
+        return JSONResponse({"error": "deletion is operator-only"}, status_code=403)
+    if role != "operator":
         return JSONResponse({"error": "forbidden"}, status_code=403)
+    if repo.get_schedule(sched_id) is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
     repo.update_schedule(sched_id, status="archived")
     return JSONResponse({"ok": True})

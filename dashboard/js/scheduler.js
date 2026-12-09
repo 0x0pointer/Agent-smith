@@ -10,6 +10,10 @@ let _schView = 'year';
 let _schSchedMode = 'once';
 let _schPlanner = [];
 let _schSchedules = [];
+let _schProposals = [];
+let _schAgents = null;        // cached GET /api/agents (platform + model choices)
+let _schEditId = null;        // when set, the form edits this schedule (PATCH) instead of creating
+let _schEditReturn = 'year';  // view to return to after an edit
 
 const _SCH_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December'];
@@ -43,14 +47,24 @@ async function _schSend(method, path, body) {
 
 async function pollScheduler() {
   _schFillYearSelect();
-  const [p, s] = await Promise.all([
+  const [p, s, pr] = await Promise.all([
     _schGet('/api/planner?year=' + _schYear + '&_=' + Date.now()),
     _schGet('/api/schedules?_=' + Date.now()),
+    _schGet('/api/proposals?_=' + Date.now()),
   ]);
   if (p.status === 503 || s.status === 503) { _schUnavailable(); return; }
   if (p.ok && Array.isArray(p.data.occurrences)) _schPlanner = p.data.occurrences;
   if (s.ok && Array.isArray(s.data.schedules)) _schSchedules = s.data.schedules;
+  if (pr.ok && Array.isArray(pr.data.proposals)) _schProposals = pr.data.proposals;
+  _schUpdatePropBadge();
   _schRender();
+}
+
+function _schUpdatePropBadge() {
+  const b = document.getElementById('sch-prop-badge');
+  if (!b) return;
+  b.textContent = String(_schProposals.length);
+  b.hidden = _schProposals.length === 0;
 }
 
 function _schUnavailable() {
@@ -61,7 +75,7 @@ function _schUnavailable() {
 // ── view switching ──
 function schSetView(v) {
   _schView = v;
-  ['year', 'month', 'queue', 'new'].forEach(x => {
+  ['year', 'month', 'queue', 'proposals', 'new'].forEach(x => {
     const el = document.getElementById('sch-view-' + x); if (el) el.hidden = (x !== v);
   });
   document.querySelectorAll('.sch-views button').forEach(b => b.classList.toggle('active', b.dataset.v === v));
@@ -108,6 +122,7 @@ function _schRender() {
   if (_schView === 'year') _schRenderYear();
   else if (_schView === 'month') _schRenderMonth();
   else if (_schView === 'queue') _schRenderQueue();
+  else if (_schView === 'proposals') _schRenderProposals();
 }
 
 // ── Year planner ──
@@ -202,6 +217,7 @@ function _schRenderQueue() {
     if (!canReschedule && o.status !== 'running')
       acts.push(`<button class="btn btn-sm" onclick="schRunNow('${esc(o.schedule_id)}')">Run now</button>`);
     acts.push(`<button class="btn btn-sm btn-ghost" onclick="schTogglePause('${esc(o.schedule_id)}',${paused})">${paused ? 'Resume' : 'Pause'}</button>`);
+    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit</button>`);
     acts.push(`<button class="btn btn-sm btn-ghost" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
     return `<div class="sch-qrow">
       <div class="when"><b>${esc(fmt(o.scheduled_for || ''))}</b>${esc(_schTime(o))} UTC</div>
@@ -231,6 +247,10 @@ function schOpenDay(key) {
     return `<div class="sch-di"${fam === 'skipped' ? ' style="border-color:var(--danger);background:rgba(255,77,79,0.06)"' : ''}>
       <div class="t">${esc(o.target || '')}<span class="sch-tag ${fam === 'source' ? 'source' : (fam === 'recurring' ? 'recurring' : 'manual')}">${esc(prod)}</span><span class="sch-st ${o.status}">${esc(o.status)}</span></div>
       <div class="m">${esc(_schTime(o))} UTC · ${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}</div>
+      <div class="m" style="margin-top:.4rem">
+        <a href="#" onclick="schEditSchedule('${esc(o.schedule_id)}');return false" style="color:var(--teal)">Edit / move</a>
+        · <a href="#" onclick="schDelete('${esc(o.schedule_id)}');return false" style="color:var(--danger)">Remove</a>
+      </div>
       ${o.skip_reason ? `<div class="m" style="color:#ffb3b4;margin-top:.3rem">⚠ ${esc(o.skip_reason)}${resched}</div>` : (resched ? `<div class="m" style="margin-top:.3rem">${resched}</div>` : '')}
     </div>`;
   }).join('') || '<p class="dim">Nothing scheduled.</p>';
@@ -259,11 +279,86 @@ async function schDelete(id) {
     : window.confirm('Remove this schedule?');
   if (!ok) return;
   await _schSend('DELETE', '/api/schedules/' + encodeURIComponent(id));
+  schCloseDay();
+  pollScheduler();
+}
+
+// ── Proposals (Source / automated producers) ──
+function _schWhen(o) {
+  if ((o.schedule_kind || 'once') === 'recurring') {
+    const r = o.recurrence || {};
+    const k = r.kind || 'weekly';
+    const t = r.time ? ' ' + r.time : '';
+    if (k === 'weekly') return `Weekly · ${(r.weekdays && r.weekdays[0]) || 'mon'}${t}`;
+    if (k === 'monthly') return `Monthly · day ${r.day_of_month || 1}${t}`;
+    if (k === 'daily') return `Daily${t}`;
+    return `${k}${t}`;
+  }
+  const ra = o.run_at || '';
+  if (ra.length >= 16) {
+    const d = ra.slice(0, 10).split('-');
+    return `${_SCH_MONTHS[(+d[1]) - 1].slice(0, 3)} ${+d[2]} · ${ra.slice(11, 16)} UTC`;
+  }
+  return 'one-off';
+}
+
+function _schRenderProposals() {
+  const wrap = document.getElementById('sch-prop-list');
+  if (!wrap) return;
+  if (!_schProposals.length) {
+    wrap.innerHTML = '<div class="empty-placeholder">No proposals waiting. Source &amp; CI producers can propose scans here for your review.</div>';
+    return;
+  }
+  wrap.innerHTML = _schProposals.map(o => {
+    const id = esc(o.id);
+    return `<div class="sch-qrow">
+      <div class="when"><b>${esc(_schWhen(o))}</b></div>
+      <div class="sch-qmain">
+        <div class="t">${esc(o.target || '')}<span class="sch-tag source">${esc(o.producer || 'producer')}</span></div>
+        <div class="meta">${esc(o.depth || '')}${o.model ? ' · ' + esc(o.model) : ''}${o.label ? ' · ' + esc(o.label) : ''}${o.reason ? ' · “' + esc(o.reason) + '”' : ''}</div>
+      </div>
+      <div class="sch-qend">
+        <span class="sch-st proposed">proposed</span>
+        <div class="sch-qacts">
+          <button class="btn btn-sm btn-primary" onclick="schAcceptProposal('${id}')">Accept</button>
+          <button class="btn btn-sm" onclick="schEditProposal('${id}')">Edit</button>
+          <button class="btn btn-sm btn-ghost" onclick="schDelete('${id}')">Remove</button>
+        </div>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function schAcceptProposal(id) {
+  const res = await _schSend('POST', '/api/schedules/' + encodeURIComponent(id) + '/accept');
+  if (!res.ok && typeof _notify === 'function')
+    _notify('Could not accept proposal', (res.data && res.data.error) || 'Try again.');
   pollScheduler();
 }
 
 // ── New-schedule form ──
 function _schV(id) { const el = document.getElementById(id); return el ? el.value.trim() : ''; }
+
+// "+ New schedule" / tab button — always a fresh, non-edit form.
+function schNewSchedule() {
+  _schEditId = null;
+  _schEditReturn = 'year';
+  _schResetForm();
+  schSetView('new');
+}
+
+function _schResetForm() {
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  set('sch-f-target', ''); set('sch-f-depth', 'standard');
+  set('sch-f-client', ''); set('sch-f-model', '');
+  set('sch-f-scope', ''); set('sch-f-oos', '');
+  set('sch-f-cost', ''); set('sch-f-time', ''); set('sch-f-label', '');
+  set('sch-f-grace', '120'); set('sch-f-tz', 'UTC'); set('sch-f-starttime', '02:00');
+  const d = document.getElementById('sch-f-date');
+  if (d) d.value = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+  _schSchedMode = 'once';
+  _schErr('');
+}
 
 function _schInitForm() {
   const d = document.getElementById('sch-f-date');
@@ -271,7 +366,97 @@ function _schInitForm() {
     const t = new Date(Date.now() + 7 * 864e5);
     d.value = t.toISOString().slice(0, 10);
   }
+  _schFillAgents();
+  const btn = document.getElementById('sch-save-btn');
+  if (btn) btn.textContent = _schEditId ? 'Save changes' : 'Save to planner';
   schSetSched(_schSchedMode);
+}
+
+// Load a schedule (or proposal) into the form for editing. 'Move to another day'
+// is just editing the date here. GET returns the full payload so scan params fill.
+async function schEditSchedule(id, ret) {
+  schCloseDay();
+  const r = await _schGet('/api/schedules/' + encodeURIComponent(id));
+  if (!r.ok || !r.data || !r.data.schedule) {
+    if (typeof _notify === 'function') _notify('Could not load schedule', (r.data && r.data.error) || 'Try again.');
+    return;
+  }
+  _schEditId = id;
+  _schEditReturn = ret || 'year';
+  schSetView('new');          // shows + inits the form (fills agents, sets the button label)
+  await _schFillAgents();      // ensure the selects are populated before we set values
+  _schPrefill(r.data.schedule);
+}
+function schEditProposal(id) { return schEditSchedule(id, 'proposals'); }
+
+function _schPrefill(sched) {
+  const p = (sched && sched.payload) || {};
+  const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
+  set('sch-f-target', p.target || '');
+  set('sch-f-depth', p.depth || 'standard');
+  set('sch-f-scope', Array.isArray(p.scope) ? p.scope.join(', ') : (p.scope || ''));
+  set('sch-f-oos', Array.isArray(p.out_of_scope) ? p.out_of_scope.join(', ') : (p.out_of_scope || ''));
+  set('sch-f-cost', p.max_cost_usd != null ? p.max_cost_usd : '');
+  set('sch-f-time', p.max_time_minutes != null ? p.max_time_minutes : '');
+  set('sch-f-label', sched.label || '');
+  set('sch-f-grace', String(Math.round((Number(sched.grace_seconds) || 7200) / 60)));
+  const clientSel = document.getElementById('sch-f-client');
+  if (clientSel) { clientSel.value = p.client || ''; _schFillModels(clientSel.value); }
+  const modelSel = document.getElementById('sch-f-model');
+  if (modelSel && p.model) {
+    if (!Array.from(modelSel.options).some(o => o.value === p.model))
+      modelSel.insertAdjacentHTML('beforeend', `<option value="${esc(p.model)}">${esc(p.model)}</option>`);
+    modelSel.value = p.model;
+  }
+  if ((sched.schedule_kind || 'once') === 'recurring') {
+    const rec = sched.recurrence || {};
+    schSetSched('repeat');
+    set('sch-f-rec', rec.kind || 'weekly');
+    schRecKind(rec.kind || 'weekly');
+    if (rec.time) set('sch-f-starttime', rec.time);
+    if (rec.tz) set('sch-f-tz', rec.tz);
+    if (Array.isArray(rec.weekdays) && rec.weekdays[0]) set('sch-f-weekday', rec.weekdays[0]);
+    if (rec.day_of_month) set('sch-f-dom', rec.day_of_month);
+  } else {
+    schSetSched('once');
+    const ra = sched.run_at || '';
+    if (ra.length >= 16) { set('sch-f-date', ra.slice(0, 10)); set('sch-f-starttime', ra.slice(11, 16)); }
+  }
+  const btn = document.getElementById('sch-save-btn');
+  if (btn) btn.textContent = 'Save changes';
+}
+
+// Platform + Model dropdowns, filled from GET /api/agents (same source as New Scan).
+async function _schFillAgents() {
+  const clientSel = document.getElementById('sch-f-client');
+  const modelSel = document.getElementById('sch-f-model');
+  if (!clientSel || !modelSel) return;
+  if (!_schAgents) {
+    const r = await _schGet('/api/agents');
+    if (r.ok && r.data && Array.isArray(r.data.clients)) _schAgents = r.data;
+  }
+  if (!_schAgents || !Array.isArray(_schAgents.clients)) return;   // leave the static fallback options
+  const keep = clientSel.value;
+  clientSel.innerHTML = '<option value="">Server default</option>' + _schAgents.clients.map(c =>
+    `<option value="${esc(c.id)}">${esc(c.label)}${c.installed ? '' : ' (not installed)'}</option>`).join('');
+  const wanted = keep || _schAgents.default_client || '';
+  if (_schAgents.clients.some(c => c.id === wanted)) clientSel.value = wanted;
+  _schFillModels(clientSel.value);
+}
+
+function _schFillModels(clientId) {
+  const modelSel = document.getElementById('sch-f-model');
+  if (!modelSel || !_schAgents || !Array.isArray(_schAgents.clients)) return;
+  const keep = modelSel.value;
+  const client = _schAgents.clients.find(c => c.id === clientId);
+  const groups = { recent: [], local: [], remote: [] };
+  ((client && client.models) || []).forEach(m => { (groups[m.group] || groups.remote).push(m); });
+  const og = (label, list) => list.length
+    ? `<optgroup label="${label}">` + list.map(m => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('') + '</optgroup>'
+    : '';
+  modelSel.innerHTML = '<option value="">Platform default</option>' +
+    og('Recently used', groups.recent) + og('Local', groups.local) + og('Remote', groups.remote);
+  if (Array.from(modelSel.options).some(o => o.value === keep)) modelSel.value = keep;
 }
 
 function schSetSched(mode) {
@@ -326,12 +511,17 @@ async function schSubmit(ev) {
     body.recurrence = rec;
   }
 
+  const editing = _schEditId;
+  const ret = _schEditReturn || 'year';
   const btn = document.getElementById('sch-save-btn');
   if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-  const res = await _schSend('POST', '/api/schedules', body);
-  if (btn) { btn.disabled = false; btn.textContent = 'Save to planner'; }
+  const res = editing
+    ? await _schSend('PATCH', '/api/schedules/' + encodeURIComponent(editing), body)
+    : await _schSend('POST', '/api/schedules', body);
+  if (btn) { btn.disabled = false; btn.textContent = editing ? 'Save changes' : 'Save to planner'; }
   if (!res.ok) { _schErr((res.data && res.data.error) || 'Could not save the schedule.'); return false; }
-  schSetView('year');
+  _schEditId = null;
+  schSetView(editing ? ret : 'year');
   pollScheduler();
   return false;
 }

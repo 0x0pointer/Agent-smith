@@ -7,14 +7,15 @@
       <h2>Scheduler</h2>
       <p>Plan scans ahead and watch the control plane run them on time. Source &amp; CI can queue scans here too.</p>
     </div>
-    <button type="button" class="btn btn-primary btn-sm" id="sch-new-btn" onclick="schSetView('new')">+ New schedule</button>
+    <button type="button" class="btn btn-primary btn-sm" id="sch-new-btn" onclick="schNewSchedule()">+ New schedule</button>
   </div>
 
   <div class="sch-views" role="tablist" aria-label="Scheduler view">
     <button class="active" data-v="year" onclick="schSetView('year')">Year</button>
     <button data-v="month" onclick="schSetView('month')">Month</button>
     <button data-v="queue" onclick="schSetView('queue')">Queue</button>
-    <button data-v="new" onclick="schSetView('new')">New schedule</button>
+    <button data-v="proposals" onclick="schSetView('proposals')">Proposals <span class="sch-badge" id="sch-prop-badge" hidden>0</span></button>
+    <button data-v="new" onclick="schNewSchedule()">New schedule</button>
   </div>
 
   <!-- YEAR -->
@@ -52,6 +53,14 @@
     <div class="sch-q" id="sch-queue-list"></div>
   </div>
 
+  <!-- PROPOSALS (Source / automated producers propose; operator reviews) -->
+  <div id="sch-view-proposals" hidden>
+    <div class="sch-toolbar">
+      <span class="sch-filter dim">Scans proposed by Source&nbsp;/ automated producers. Review, edit if needed, then <b>Accept</b> onto the planner — or <b>Remove</b>.</span>
+    </div>
+    <div class="sch-q" id="sch-prop-list"><div class="empty-placeholder">Loading…</div></div>
+  </div>
+
   <!-- NEW -->
   <div id="sch-view-new" hidden>
     <form class="sch-form" id="sch-form" onsubmit="return schSubmit(event)">
@@ -65,14 +74,14 @@
           <option value="danger">Danger · thorough + internal hosts</option>
         </select></div>
       <div class="sch-field"><label for="sch-f-client">Platform</label>
-        <select id="sch-f-client">
+        <select id="sch-f-client" onchange="_schFillModels(this.value)">
           <option value="">Server default</option>
           <option value="opencode">opencode</option>
           <option value="claude">claude</option>
           <option value="codex">codex</option>
         </select></div>
-      <div class="sch-field full"><label for="sch-f-model">Model <span class="sch-hint">(optional — client's default if blank)</span></label>
-        <input id="sch-f-model" placeholder="e.g. claude-opus-5-5 or provider/model"></div>
+      <div class="sch-field full"><label for="sch-f-model">Model <span class="sch-hint">(optional — platform default if blank)</span></label>
+        <select id="sch-f-model"><option value="">Platform default</option></select></div>
       <div class="sch-field"><label for="sch-f-scope">Scope <span class="sch-hint">(comma-separated)</span></label>
         <input id="sch-f-scope" placeholder="*.example.test"></div>
       <div class="sch-field"><label for="sch-f-oos">Out of scope</label>

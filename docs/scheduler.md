@@ -4,7 +4,8 @@ Plan pentests ahead of time instead of starting each one by hand. A **scheduled
 scan** is a saved scan request (target, depth, client/model, skills, scope,
 budgets, Source binding) plus a *when* — a one-off date/time or a repeat. The
 control plane fires each one automatically at its time; the dashboard's
-**Scheduler** tab shows the whole year on a planner, a month grid, and a queue.
+**Scheduler** tab shows the whole year on a planner, a month grid, a queue, and a
+**Proposals** list for scans that producers (Source / CI) submit for review.
 
 The scheduler is a **control-plane** feature: it needs the DB + orchestrator, so
 run it with `smith start`. Without the control plane the Scheduler tab shows a
@@ -56,19 +57,24 @@ the operator token.
 | `GET /api/schedules` | List schedules. |
 | `POST /api/schedules` | Create (scan payload + schedule). |
 | `GET /api/schedules/{id}` | One schedule + its occurrences. |
-| `PATCH /api/schedules/{id}` | Edit `status` (pause/resume/active), `label`, `grace_seconds`. |
-| `DELETE /api/schedules/{id}` | Archive (soft; stops firing). |
+| `PATCH /api/schedules/{id}` | Edit in place: `status` (pause/resume/archive), `label`, `grace_seconds`, **and** the timing (`run_at` / `recurrence` / `schedule_kind`) and scan params (`target`, `depth`, `scope`, budgets, `client`, `model`, …). Re-validated; `next_fire_at` recomputed. 'Move to another day' = `PATCH run_at`. |
+| `DELETE /api/schedules/{id}` | Archive (soft; stops firing). Operator-only. |
 | `POST /api/schedules/{id}/run-now` | Launch immediately. |
+| `POST /api/schedules/{id}/accept` | Accept a producer proposal → `active` (edit first with `PATCH` if needed). |
+| `GET /api/proposals` | List pending producer proposals (the Proposals tab). |
 | `POST /api/occurrences/{id}/reschedule` | Re-launch a skipped/failed occurrence. |
-| `GET /api/planner?year=YYYY` | Occurrences for the year/month views. |
+| `GET /api/planner?year=YYYY` | Occurrences for the year/month views (proposals excluded). |
 | `POST /api/producer-tokens` `{producer}` | Mint a scoped producer token (returned once). |
 | `DELETE /api/producer-tokens/{producer}` | Revoke a producer's tokens. |
 
 ### Producers (the Source project, CI)
 
-A **producer token** is enqueue-only and own-items-only — it can add and cancel
-its own schedules, never read or steer the operator's. Mint one as the operator,
-hand it to the producer, and the producer calls:
+A **producer token** lets an external system **propose** scans and **read the
+plan** — it never fires, steers, or deletes anything. Proposals land in the
+operator's **Proposals** tab for review. Mint one as the operator, hand it over,
+and the producer calls:
+
+**Propose a scan** — `POST /api/schedule`:
 
 ```http
 POST /api/schedule
@@ -82,21 +88,42 @@ Content-Type: application/json
   "model":       "spark-qwen4/Qwen4-35B",
   "skills":      ["/api-security"],
   "source":      "nullpointer-notes",
-  "run_at":      "2026-03-21T02:00:00Z",          // or "recurrence": {"kind":"weekly","weekdays":["mon"],"time":"02:00","tz":"UTC"}
-  "dedupe_key":  "source:api.example.io:weekly"    // idempotent — re-POST is safe
+  "reason":      "notes changed on api.example.io",   // optional; shown to the operator
+  "run_at":      "2026-03-21T02:00:00Z",               // or "recurrence": {"kind":"weekly","weekdays":["mon"],"time":"02:00","tz":"UTC"}
+  "dedupe_key":  "source:api.example.io:weekly"        // idempotent — re-POST updates the same proposal
 }
 ```
 
-`→ 201 {"id": "sch_…", "status": "active", "next_fire_at": "…"}`. The schedule
-appears on the planner tagged by producer. `DELETE /api/schedule/{id}` cancels
-the producer's own schedule.
+`→ 201 {"id": "sch_…", "status": "proposed", "next_fire_at": "…"}`. A proposal is
+**not** on the planner and **does not fire** — it waits in the operator's
+Proposals tab, where the operator edits, **accepts** (→ `active`), or removes it.
+
+**Read the plan** — `GET /api/schedule`:
+
+```http
+GET /api/schedule
+Authorization: Bearer <producer-token>
+→ 200 {
+  "plan":      [{"scheduled_for": "…", "target": "…", "depth": "…", "label": "…", "status": "scheduled"}, …],
+  "proposals": [ … this producer's own pending proposals … ]
+}
+```
+
+A minimal, read-only view of the committed plan (target / day / status / label
+only — no budgets, scope, or other producers' internals) plus the producer's own
+proposals, so Source can see what's already planned before it proposes.
+
+**Deletion is operator-only.** A producer token cannot delete — `DELETE
+/api/schedule/{id}` returns `403`; items are removed from the agent-smith
+dashboard by the operator.
 
 ## Scope notes (v1)
 
 - Recurrence: one-off + **daily / weekly / monthly** in the UI. `cron` is
   validated and materialises when `croniter` is installed; the UI picker is a
   fast-follow.
-- Editing a schedule's **timing** is delete-and-recreate in v1 (status, label and
-  grace are editable in place).
+- Editing a schedule (timing, scan params, label, grace, status) is **in place**
+  via `PATCH`; 'move to another day' is just editing the date. Drag-and-drop on
+  the calendar grid is a fast-follow.
 - Per-producer target allow-lists, month-agenda polish, per-occurrence edits and
   iCal export are fast-follows.

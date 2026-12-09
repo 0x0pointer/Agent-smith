@@ -114,7 +114,8 @@ def test_operator_endpoints_are_operator_only(api):
     run_token = dashboard_auth.mint_run_token("run-x")
     prod_token = dashboard_auth.mint_producer_token("source")
     for method, path in [("get", "/api/schedules"), ("post", "/api/schedules"),
-                         ("get", "/api/planner"), ("post", "/api/producer-tokens")]:
+                         ("get", "/api/planner"), ("get", "/api/proposals"),
+                         ("post", "/api/producer-tokens")]:
         assert getattr(client, method)(path).status_code == 401               # no token
         assert getattr(client, method)(path, headers=_h(run_token)).status_code == 403
         assert getattr(client, method)(path, headers=_h(prod_token)).status_code == 403
@@ -145,14 +146,16 @@ def test_producer_can_enqueue_but_not_read_operator_schedules(api):
     assert len(srclist) == 1 and srclist[0]["created_by"] == "source"
 
 
-def test_producer_can_cancel_only_its_own(api):
+def test_producer_cannot_delete(api):
+    """Deletion is operator-only (the dashboard); a producer token is refused."""
     client, token = api["client"], api["token"]
     src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
-    other = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()["id"]   # operator's
     mine = client.post("/api/schedule", headers=_h(src), json=_once_body(dedupe_key="k")).json()["id"]
-
-    assert client.delete(f"/api/schedule/{other}", headers=_h(src)).status_code == 403   # not mine
-    assert client.delete(f"/api/schedule/{mine}", headers=_h(src)).status_code == 200    # mine
+    # the producer cannot delete, even its own
+    assert client.delete(f"/api/schedule/{mine}", headers=_h(src)).status_code == 403
+    assert api["repo"].get_schedule(mine)["status"] == "proposed"          # untouched
+    # the operator can
+    assert client.delete(f"/api/schedules/{mine}", headers=_h(token)).json() == {"ok": True}
     assert api["repo"].get_schedule(mine)["status"] == "archived"
 
 
@@ -198,3 +201,71 @@ def test_planner_does_not_project_before_a_schedule_existed(api):
     next_year = datetime.datetime.now(datetime.timezone.utc).year + 1
     assert client.get(f"/api/planner?year={last_year}", headers=_h(token)).json()["occurrences"] == []
     assert len(client.get(f"/api/planner?year={next_year}", headers=_h(token)).json()["occurrences"]) > 0
+
+
+# ── proposals: producer proposes → operator reviews / accepts ────────────────────
+
+def _next_year():
+    import datetime
+    return datetime.datetime.now(datetime.timezone.utc).year + 1
+
+
+def test_producer_post_creates_a_proposal_not_an_active_schedule(api):
+    client, token = api["client"], api["token"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    r = client.post("/api/schedule", headers=_h(src),
+                    json=_weekly_body(dedupe_key="src:a", reason="notes changed on a.test"))
+    assert r.status_code == 201 and r.json()["status"] == "proposed"
+    sid = r.json()["id"]
+    assert api["repo"].get_schedule(sid)["status"] == "proposed"
+    # a proposal is NOT on the planner (it lives in the Proposals tab until accepted)
+    planner = client.get(f"/api/planner?year={_next_year()}", headers=_h(token)).json()["occurrences"]
+    assert all(o["schedule_id"] != sid for o in planner)
+    # the operator sees it under /api/proposals with its reason
+    props = client.get("/api/proposals", headers=_h(token)).json()["proposals"]
+    assert [p["id"] for p in props] == [sid]
+    assert props[0]["reason"] == "notes changed on a.test" and props[0]["producer"] == "source"
+
+
+def test_operator_accepts_a_proposal(api):
+    client, token = api["client"], api["token"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    sid = client.post("/api/schedule", headers=_h(src), json=_weekly_body(dedupe_key="src:b")).json()["id"]
+    acc = client.post(f"/api/schedules/{sid}/accept", headers=_h(token))
+    assert acc.status_code == 200 and acc.json()["schedule"]["status"] == "active"
+    assert api["repo"].get_schedule(sid)["status"] == "active"
+    # no longer pending; it now projects onto the planner; a second accept is 409
+    assert client.get("/api/proposals", headers=_h(token)).json()["proposals"] == []
+    planner = client.get(f"/api/planner?year={_next_year()}", headers=_h(token)).json()["occurrences"]
+    assert any(o["schedule_id"] == sid for o in planner)
+    assert client.post(f"/api/schedules/{sid}/accept", headers=_h(token)).status_code == 409
+
+
+def test_producer_can_read_minimal_plan(api):
+    client, token = api["client"], api["token"]
+    src = client.post("/api/producer-tokens", headers=_h(token), json={"producer": "source"}).json()["token"]
+    client.post("/api/schedules", headers=_h(token),
+                json=_weekly_body(max_cost_usd=15, label="op weekly"))     # operator's active schedule
+    client.post("/api/schedule", headers=_h(src), json=_once_body(dedupe_key="src:c"))  # producer's proposal
+    view = client.get("/api/schedule", headers=_h(src))
+    assert view.status_code == 200
+    data = view.json()
+    # the committed plan is visible, but ONLY minimal fields (no budgets/scope/secrets)
+    assert data["plan"]
+    assert all(set(item) == {"scheduled_for", "target", "depth", "label", "status"} for item in data["plan"])
+    # and the producer sees its own pending proposal
+    assert data["proposals"] and data["proposals"][0]["producer"] == "source"
+
+
+def test_patch_moves_a_one_off_and_edits_target(api):
+    client, token = api["client"], api["token"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()["id"]
+    # "move" = change the date; next_fire_at follows
+    r = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"run_at": "2027-06-15T03:00:00Z"})
+    assert r.status_code == 200
+    sched = r.json()["schedule"]
+    assert sched["run_at"].startswith("2027-06-15T03:00")
+    assert sched["next_fire_at"].startswith("2027-06-15T03:00")
+    # edit a scan param in place
+    r2 = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"target": "https://b.test"})
+    assert r2.json()["schedule"]["payload"]["target"] == "https://b.test"
