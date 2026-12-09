@@ -1214,6 +1214,19 @@ def test_list_agents_prepends_recent_group_and_dedupes(monkeypatch, tmp_path):
     assert {"id": "cloud/big", "label": "big", "group": "remote"} in oc["models"]  # others untouched
 
 
+def test_list_agents_claude_catalog_models(monkeypatch):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_list_runs", lambda: [])  # no recent group, deterministic
+    claude = next(c for c in agents.list_agents()["clients"] if c["id"] == "claude")
+    by_id = {m["id"]: m for m in claude["models"]}
+    # the added catalog models are offered, each with its display label, grouped remote
+    assert by_id["claude-opus-4-8"] == {"id": "claude-opus-4-8", "label": "Opus 4.8", "group": "remote"}
+    assert by_id["claude-mythos-5-2"]["label"] == "Mythos 5.2"
+    assert by_id["claude-haiku-4-5-20251001"]["label"] == "Haiku 4.5"
+    # exactly the curated catalog, no dupes
+    assert [m["id"] for m in claude["models"]] == [e[0] for e in agents._CLAUDE_MODELS]
+
+
 def test_api_agents_operator_only(monkeypatch, tmp_path):
     _configure_authenticated_multi_run(monkeypatch, tmp_path)
     client = TestClient(app)

@@ -29,10 +29,29 @@ _CLIENT_LABELS = {"opencode": "opencode", "claude": "Claude", "codex": "Codex"}
 _LOCAL_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "192.168.",
                 "10.", "100.", ".tiiny", ".local")
 
-# Curated model ids for clients whose models are not discoverable from a local
-# config. Short on purpose; the run request may still carry any id the client
-# accepts. claude ids follow the Claude 5 family; codex are best-effort (untested).
-_CLAUDE_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+# Curated models for clients whose list is not discoverable from a local config.
+# A claude entry is an ``(id, label)`` pair — ``id`` is the exact ``--model`` value
+# the CLI accepts (from the Claude model catalog), ``label`` its display name; codex
+# entries are bare ids (best-effort, untested). The run request may still carry any
+# id the client accepts, so this list need not be exhaustive — it is what the New
+# scan picker offers. Order mirrors the claude CLI's own /model menu.
+_CLAUDE_MODELS = (
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-fable-5-2", "Fable 5.2"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-haiku-5-5", "Haiku 5.5"),
+    ("claude-opus-4-8", "Opus 4.8"),
+    ("claude-fable-5-1", "Fable 5.1"),
+    ("claude-haiku-4-5-20251001", "Haiku 4.5"),
+    ("claude-sonnet-5", "Sonnet 5"),
+    ("claude-opus-5", "Opus 5"),
+    ("claude-fable-5", "Fable 5"),
+    ("claude-opus-4-7", "Opus 4.7"),
+    ("claude-opus-4-6", "Opus 4.6"),
+    ("claude-sonnet-4-6", "Sonnet 4.6"),
+    ("claude-mythos-5-2", "Mythos 5.2"),
+    ("claude-mythos-5-1", "Mythos 5.1"),
+)
 _CODEX_MODELS = ("gpt-5.5-codex", "gpt-5.5", "gpt-5.5-mini")
 
 
@@ -72,8 +91,15 @@ def _opencode_models() -> list[dict]:
     return models
 
 
-def _static_models(ids: tuple[str, ...], group: str) -> list[dict]:
-    return [{"id": mid, "label": mid, "group": group} for mid in ids]
+def _static_models(entries: tuple, group: str) -> list[dict]:
+    """Curated models → picker dicts. Each entry is either a bare ``id`` string
+    (label = id) or an ``(id, label)`` pair, so a client with human-friendly model
+    names (claude) shows them while a bare-id client (codex) still works."""
+    out: list[dict] = []
+    for entry in entries:
+        mid, label = entry if isinstance(entry, (tuple, list)) else (entry, entry)
+        out.append({"id": mid, "label": label, "group": group})
+    return out
 
 
 # `opencode models` output is stable for the process lifetime; cache it briefly so
