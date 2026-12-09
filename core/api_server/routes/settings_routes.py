@@ -437,7 +437,11 @@ def _resolve_agent(block: dict, env: dict, set_map: dict, clear: list) -> None:
 def _resolve_platform(block: dict, env: dict, set_map: dict, clear: list) -> None:
     if "max_parallel_scans" not in block:
         return
-    raw = str(block.get("max_parallel_scans", "") or "").strip()
+    # Distinguish "unset" (None / empty string → inherit the default) from a real
+    # value. Using `or ""` here would swallow a literal 0 (falsy) as empty and
+    # silently reset instead of rejecting it below as < 1.
+    value = block.get("max_parallel_scans")
+    raw = ("" if value is None else str(value)).strip()
     if raw == "":
         clear.append("SMITH_MAX_PARALLEL_SCANS")   # unset → inherit the default (3)
         return

@@ -427,7 +427,10 @@ async def api_run_report(run_id: str, request: Request):
         html = await asyncio.to_thread(reporting.build_report_html, run_id, workdir)
         filename = reporting.report_filename(run_id, workdir)
     except Exception as exc:  # report generation must never 500 the dashboard
-        _LOG.exception("report generation failed for %s: %s", run_id, exc)
+        # Sanitise the user-supplied run_id before logging (CWE-117 log injection):
+        # sanitize_run_id restricts it to [a-z0-9-], so CR/LF cannot forge log lines.
+        _LOG.exception("report generation failed for %s: %s",
+                       _run_context.sanitize_run_id(run_id), exc)
         return JSONResponse({"error": "report generation failed"}, status_code=500)
     headers = {}
     if str(request.query_params.get("download") or "").lower() in ("1", "true", "yes"):
