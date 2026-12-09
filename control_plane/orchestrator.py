@@ -1142,6 +1142,35 @@ def _wait_for_orchestrator(timeout_s: float = 5.0) -> bool:
     return _orchestrator_healthy()
 
 
+def validate_scan_request(payload: object) -> dict:
+    """Validate a scan request exactly as ``create_run`` does, WITHOUT launching
+    it, and return a normalised payload safe to persist. Used by the scheduler so
+    a bad schedule is rejected at create time, not at fire time. Raises ValueError.
+    """
+    target, depth, scope, out_of_scope = _validate(payload)
+    source = _validate_source(payload)
+    client, model = _validate_agent(payload)
+    scan_mode = _validate_scan_mode(payload)
+    # A scheduled scan does NOT accept a white-box ``codebase`` path in v1: strip it
+    # before validating extras so an enqueuer (including a producer token) can't use
+    # the scheduler to probe the host's local filesystem. White-box scheduling is a
+    # fast-follow. (Manual runs still take codebase via create_run as before.)
+    extras_payload = {k: v for k, v in payload.items() if k != "codebase"} if isinstance(payload, dict) else {}
+    extras = _validate_extras(extras_payload)
+    norm: dict = {"target": target, "depth": depth, "client": client,
+                  "model": model, "scan_mode": scan_mode}
+    if scope:
+        norm["scope"] = scope
+    if out_of_scope:
+        norm["out_of_scope"] = out_of_scope
+    if source:
+        norm["source"] = source
+    norm.update(extras)
+    if isinstance(payload, dict) and isinstance(payload.get("skills"), list):
+        norm["skills"] = [str(s).strip() for s in payload["skills"] if str(s).strip()][:20]
+    return norm
+
+
 def create_run(payload: object) -> dict:
     target, depth, scope, out_of_scope = _validate(payload)
     source = _validate_source(payload)
@@ -1191,6 +1220,16 @@ def create_run(payload: object) -> dict:
 
     token = dashboard_auth.mint_run_token(run_id)
     session_doc["status"] = "running"
+    # Link a scheduler-launched run back to its schedule so the dashboard can show
+    # it as "scheduled" and the scheduler loop can reconcile it (see control_plane/
+    # scheduler.py). Ignored for a manual run (neither key present in the payload).
+    if isinstance(payload, dict):
+        producer = str(payload.get("producer") or "").strip()
+        if producer:
+            session_doc["producer"] = producer
+        occ_id = payload.get("scheduled_occurrence_id")
+        if occ_id is not None:
+            session_doc["scheduled_occurrence_id"] = occ_id
     repo.save_snapshot(run_id, "session", session_doc)
     try:
         worker_pid = _spawn_worker(

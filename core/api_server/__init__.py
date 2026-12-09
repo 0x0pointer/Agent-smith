@@ -121,6 +121,8 @@ async def _work_queue_loop() -> None:
          (the control-plane equivalent of the single-run watchdog; work_queue only
          resumes runs that have QUEUED work, so without this a one-shot scan that dies
          mid-run is never restarted).
+      3. scheduler.tick() — materialise, reconcile, and fire due scheduled scans
+         (see control_plane/scheduler.py).
     """
     try:
         interval = max(10, int(os.environ.get("SMITH_WORK_POLL_SECONDS", "30")))
@@ -132,9 +134,10 @@ async def _work_queue_loop() -> None:
             from core import db as _db
             if not _db.database_enabled():
                 continue
-            from control_plane import supervisor, work_queue
+            from control_plane import scheduler, supervisor, work_queue
             await asyncio.to_thread(work_queue.tick)
             await asyncio.to_thread(supervisor.tick)
+            await asyncio.to_thread(scheduler.tick)       # fire due scheduled scans
         except asyncio.CancelledError:
             raise
         except Exception:

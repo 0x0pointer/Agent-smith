@@ -79,12 +79,12 @@ def test_scan_pages_are_gated_until_a_scan_is_open_but_platform_pages_are_not():
     # Gating is driven by one body class and enforced in switchTab; the pages
     # about all scans stay reachable, the pages of one scan fall back to Home.
     assert "'scan-gated'" in script
-    assert "const _PLATFORM_TABS = ['home', 'sessions', 'all-findings', 'apps', 'knowledge'];" in script
+    assert "const _PLATFORM_TABS = ['home', 'sessions', 'scheduler', 'all-findings', 'apps', 'knowledge'];" in script
     assert "if (_cpGated && !_isPlatformTab(name))" in script
     assert "body.scan-gated .main > *:not(#scan-bar):not(.tab-platform):not(dialog)" in css
     assert 'body.scan-gated .rail-section[data-group="primary"]' in css
     # Every platform page carries the class the gate exempts.
-    for tab in ("home", "sessions", "all-findings", "apps", "knowledge"):
+    for tab in ("home", "sessions", "scheduler", "all-findings", "apps", "knowledge"):
         markup = (REPO_ROOT / "dashboard" / "tabs" / f"{tab}.html").read_text(encoding="utf-8")
         assert f'<div id="tab-{tab}" class="tab-content tab-platform">' in markup
         assert f"'{tab}'" in common[common.index("const TAB_NAMES"):common.index("function switchTab")]
@@ -167,9 +167,9 @@ def test_rail_has_platform_pages_then_the_open_scans_pages_and_tabs_switch_by_id
     primary = index[index.index('id="rail-items-primary"'):index.index('</nav>')]
 
     # Pages about all scans come first...
-    assert [t for t in ("home", "sessions", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
-        ["home", "sessions", "all-findings", "apps", "knowledge"]
-    assert platform.count('class="tab-btn') == 5
+    assert [t for t in ("home", "sessions", "scheduler", "all-findings", "apps", "knowledge") if f'id="tab-btn-{t}"' in platform] == \
+        ["home", "sessions", "scheduler", "all-findings", "apps", "knowledge"]
+    assert platform.count('class="tab-btn') == 6
     # ...then ALL the open scan's pages, flat.
     assert [t for t in ("findings", "coverage", "activity", "setup-gates", "skills", "world-model", "timeline", "logs", "session-log")
             if f'id="tab-btn-{t}"' in primary] == \
