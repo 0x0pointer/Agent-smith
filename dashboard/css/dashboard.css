@@ -3136,7 +3136,7 @@ body.scan-gated .rail-section[data-group="more"] { display: none; }
 
 /* On a platform page the open scan's command panel is out of place. */
 body.on-platform-tab #cmd-center { display: none; }
-body.scan-gated .main > *:not(#scan-bar):not(.tab-platform):not(dialog) { display: none !important; }
+body.scan-gated .main > *:not(#scan-bar):not(.tab-platform):not(dialog):not(.sch-overlay) { display: none !important; }
 body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-btn { display: none; }
 
 /* ── Shared pieces ── */
@@ -3844,8 +3844,10 @@ body.scan-gated .rail-footer .tunnel-btn, body.scan-gated .rail-footer .clear-bt
     /* ══════════════════════════════════════════════════════════════════════════
        SCHEDULER tab — year planner · month · queue · new schedule
        ══════════════════════════════════════════════════════════════════════════ */
-    :root { --teal: #45c7b8; --teal-dim: rgba(69,199,184,0.15); }
-    html[data-theme="light"] { --teal: #0f9b8e; --teal-dim: rgba(15,155,142,0.12); }
+    /* Scheduler "Source" / automated-producer accent. Amber (NOT teal despite the
+       name) so it reads clearly distinct from --green (recurring/running). */
+    :root { --teal: #f2b24a; --teal-dim: rgba(242,178,74,0.16); }
+    html[data-theme="light"] { --teal: #b5720a; --teal-dim: rgba(181,114,10,0.12); }
 
     @keyframes sch-pulse { 0%,100% { box-shadow:0 0 0 2px rgba(91,242,155,0.25);} 50% { box-shadow:0 0 0 5px rgba(91,242,155,0);} }
 
