@@ -4017,7 +4017,7 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
     .sch-d.manual { background:var(--purple); } .sch-d.recurring { background:var(--green); }
     .sch-d.source { background:var(--teal); } .sch-d.running { background:var(--green); box-shadow:0 0 0 2px rgba(91,242,155,0.3); animation:sch-pulse 1.6s infinite; }
     .sch-d.skipped { background:var(--danger); box-shadow:0 0 0 2px rgba(255,77,79,0.28); }
-    .sch-cap-sw { width:12px; height:12px; border-radius:3px; flex-shrink:0; }
+    .sch-cap-sw { width:12px; height:12px; border-radius:var(--r-sm); flex-shrink:0; }
     .sch-cap-sw.ok { background:rgba(91,242,155,0.22); box-shadow:inset 2px 0 0 var(--green); }
     .sch-cap-sw.warn { background:rgba(249,115,22,0.22); box-shadow:inset 2px 0 0 var(--warn); }
     .sch-cap-sw.full { background:rgba(255,77,79,0.22); box-shadow:inset 2px 0 0 var(--danger); }
