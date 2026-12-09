@@ -1144,27 +1144,35 @@ def _wait_for_orchestrator(timeout_s: float = 5.0) -> bool:
     return _orchestrator_healthy()
 
 
-def validate_scan_request(payload: object) -> dict:
+def validate_scan_request(payload: object, allow_codebase: bool = False) -> dict:
     """Validate a scan request exactly as ``create_run`` does, WITHOUT launching
     it, and return a normalised payload safe to persist. Used by the scheduler so
     a bad schedule is rejected at create time, not at fire time. Raises ValueError.
+
+    ``allow_codebase``: an OPERATOR-initiated schedule may schedule a white-box
+    ``codebase`` scan, so (as in create_run) target becomes optional when a code
+    folder is given, and the folder is preserved in the payload for fire time. A
+    PRODUCER proposal keeps it False — the codebase is stripped and a live target is
+    required, so an enqueuer (a Source/CI token) can't use the scheduler to probe the
+    host's local filesystem.
     """
     target, depth, scope, out_of_scope = _validate(payload)
-    # ``_validate`` lets target be empty (create_run falls back to a white-box
-    # ``codebase`` folder), but a scheduled scan strips codebase below and so has no
-    # such fallback — require a live target here, else a code-only payload would be
-    # accepted and then fail at fire time.
-    if not target:
-        raise ValueError("target required")
     source = _validate_source(payload)
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)
-    # A scheduled scan does NOT accept a white-box ``codebase`` path in v1: strip it
-    # before validating extras so an enqueuer (including a producer token) can't use
-    # the scheduler to probe the host's local filesystem. White-box scheduling is a
-    # fast-follow. (Manual runs still take codebase via create_run as before.)
-    extras_payload = {k: v for k, v in payload.items() if k != "codebase"} if isinstance(payload, dict) else {}
-    extras = _validate_extras(extras_payload)
+    if allow_codebase:
+        # Operator schedule: keep the codebase path; it may stand in for a live target
+        # (create_run reconciles target←codebase at fire time), exactly as a manual run.
+        extras = _validate_extras(payload)
+        if not target and not str(extras.get("codebase") or ""):
+            raise ValueError("target or code folder required")
+    else:
+        # Producer/default: a live target is required, and the codebase is stripped
+        # before validating extras (don't let an enqueuer probe the host filesystem).
+        if not target:
+            raise ValueError("target required")
+        extras_payload = {k: v for k, v in payload.items() if k != "codebase"} if isinstance(payload, dict) else {}
+        extras = _validate_extras(extras_payload)
     norm: dict = {"target": target, "depth": depth, "client": client,
                   "model": model, "scan_mode": scan_mode}
     if scope:

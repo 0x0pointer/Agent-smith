@@ -349,7 +349,7 @@ function schNewSchedule() {
 
 function _schResetForm() {
   const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
-  set('sch-f-target', ''); set('sch-f-depth', 'standard');
+  set('sch-f-target', ''); set('sch-f-codebase', ''); set('sch-f-depth', 'standard');
   set('sch-f-client', ''); set('sch-f-model', '');
   set('sch-f-scope', ''); set('sch-f-oos', '');
   set('sch-f-cost', ''); set('sch-f-time', ''); set('sch-f-label', '');
@@ -393,6 +393,7 @@ function _schPrefill(sched) {
   const p = (sched && sched.payload) || {};
   const set = (id, v) => { const el = document.getElementById(id); if (el && v != null) el.value = v; };
   set('sch-f-target', p.target || '');
+  set('sch-f-codebase', p.codebase || '');
   set('sch-f-depth', p.depth || 'standard');
   set('sch-f-scope', Array.isArray(p.scope) ? p.scope.join(', ') : (p.scope || ''));
   set('sch-f-oos', Array.isArray(p.out_of_scope) ? p.out_of_scope.join(', ') : (p.out_of_scope || ''));
@@ -483,8 +484,11 @@ async function schSubmit(ev) {
   if (ev) ev.preventDefault();
   _schErr('');
   const target = _schV('sch-f-target');
-  if (!target) { _schErr('Target is required.'); return false; }
-  const body = { target, depth: _schV('sch-f-depth') };
+  const codebase = _schV('sch-f-codebase');
+  if (!target && !codebase) { _schErr('Enter a target URL, or a codebase folder for a code-only review.'); return false; }
+  const body = { depth: _schV('sch-f-depth') };
+  if (target) body.target = target;
+  if (codebase) body.codebase = codebase;
   const client = _schV('sch-f-client'); if (client) body.client = client;
   const model = _schV('sch-f-model'); if (model) body.model = model;
   const scope = _schV('sch-f-scope'); if (scope) body.scope = scope.split(',').map(s => s.trim()).filter(Boolean);

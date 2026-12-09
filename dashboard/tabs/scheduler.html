@@ -64,8 +64,10 @@
   <!-- NEW -->
   <div id="sch-view-new" hidden>
     <form class="sch-form" id="sch-form" onsubmit="return schSubmit(event)">
-      <div class="sch-field full"><label for="sch-f-target">Target</label>
-        <input id="sch-f-target" value="https://staging.example.test" required></div>
+      <div class="sch-field full"><label for="sch-f-target">Target <span class="sch-hint">(optional for a code-only review)</span></label>
+        <input id="sch-f-target" placeholder="https://example.com" spellcheck="false"></div>
+      <div class="sch-field full"><label for="sch-f-codebase">Codebase <span class="sch-hint">(optional — local source folder for a white-box review)</span></label>
+        <input id="sch-f-codebase" placeholder="/path/to/repo" spellcheck="false"></div>
       <div class="sch-field"><label for="sch-f-depth">Depth</label>
         <select id="sch-f-depth">
           <option value="recon">Recon</option>
