@@ -1214,22 +1214,61 @@ def test_list_agents_prepends_recent_group_and_dedupes(monkeypatch, tmp_path):
     assert {"id": "cloud/big", "label": "big", "group": "remote"} in oc["models"]  # others untouched
 
 
-def test_list_agents_claude_catalog_models(monkeypatch):
+def test_claude_catalog_models_from_cache(monkeypatch, tmp_path):
     from control_plane import agents
-    monkeypatch.setattr(agents, "_list_runs", lambda: [])  # no recent group, deterministic
-    claude = next(c for c in agents.list_agents()["clients"] if c["id"] == "claude")
-    by_id = {m["id"]: m for m in claude["models"]}
-    # the added catalog models are offered, each with its display label, grouped remote
-    assert by_id["claude-opus-4-8"] == {"id": "claude-opus-4-8", "label": "Opus 4.8", "group": "remote"}
-    assert by_id["claude-mythos-5-2"]["label"] == "Mythos 5.2"
-    assert by_id["claude-haiku-4-5-20251001"]["label"] == "Haiku 4.5"
-    # exactly the curated catalog, no dupes
-    assert [m["id"] for m in claude["models"]] == [e[0] for e in agents._CLAUDE_MODELS]
-    # codex gets the GPT-6 family slugs with display labels, grouped remote
-    codex = next(c for c in agents.list_agents()["clients"] if c["id"] == "codex")
-    by_id = {m["id"]: m for m in codex["models"]}
-    assert by_id["gpt-6-sol"] == {"id": "gpt-6-sol", "label": "GPT-6 Sol", "group": "remote"}
-    assert [m["id"] for m in codex["models"]] == [e[0] for e in agents._CODEX_MODELS]
+    cat = tmp_path / "model-catalog"
+    cat.mkdir()
+    (cat / "abc-cc.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        {"id": "claude-opus-4-8", "name": "Opus 4.8"},
+        {"id": "claude-mythos-5-2", "name": "Mythos 5.2"},
+    ]}}}), encoding="utf-8")
+    # a sibling badges file repeats the ids WITHOUT names — must be ignored, not win
+    (cat / "abc-cc.badges.json").write_text(json.dumps({"catalog": {"config": {"models": [
+        {"id": "claude-opus-4-8"}, {"id": "claude-mythos-5-2"},
+    ]}}}), encoding="utf-8")
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", cat)
+    assert agents._claude_catalog_models() == [
+        {"id": "claude-opus-4-8", "label": "Opus 4.8", "group": "remote"},
+        {"id": "claude-mythos-5-2", "label": "Mythos 5.2", "group": "remote"},
+    ]
+
+
+def test_claude_catalog_models_fallback_when_cache_missing(monkeypatch, tmp_path):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", tmp_path / "missing")
+    assert agents._claude_catalog_models() == agents._static_models(agents._CLAUDE_MODELS, "remote")
+
+
+def test_codex_catalog_models_from_cache_filters_hidden(monkeypatch, tmp_path):
+    from control_plane import agents
+    cache = tmp_path / "models_cache.json"
+    cache.write_text(json.dumps({"models": [
+        {"slug": "gpt-6-sol", "display_name": "GPT-6 Sol", "visibility": "list"},
+        {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "hide"},
+        {"slug": "gpt-6-luna", "display_name": "GPT-6 Luna", "visibility": "list"},
+    ]}), encoding="utf-8")
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", cache)
+    assert agents._codex_catalog_models() == [
+        {"id": "gpt-6-sol", "label": "GPT-6 Sol", "group": "remote"},
+        {"id": "gpt-6-luna", "label": "GPT-6 Luna", "group": "remote"},
+    ]  # gpt-reserve (hidden) excluded
+
+
+def test_codex_catalog_models_fallback_when_cache_missing(monkeypatch, tmp_path):
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", tmp_path / "nope.json")
+    assert agents._codex_catalog_models() == agents._static_models(agents._CODEX_MODELS, "remote")
+
+
+def test_list_agents_uses_catalog_discovery_with_fallback(monkeypatch, tmp_path):
+    # With both caches absent, list_agents falls back to the curated lists (deterministic).
+    from control_plane import agents
+    monkeypatch.setattr(agents, "_list_runs", lambda: [])  # no recent group
+    monkeypatch.setattr(agents, "_CLAUDE_CATALOG_DIR", tmp_path / "no-claude")
+    monkeypatch.setattr(agents, "_CODEX_MODELS_CACHE", tmp_path / "no-codex.json")
+    clients = {c["id"]: c for c in agents.list_agents()["clients"]}
+    assert clients["claude"]["models"] == agents._static_models(agents._CLAUDE_MODELS, "remote")
+    assert clients["codex"]["models"] == agents._static_models(agents._CODEX_MODELS, "remote")
 
 
 def test_api_agents_operator_only(monkeypatch, tmp_path):

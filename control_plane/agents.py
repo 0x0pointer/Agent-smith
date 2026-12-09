@@ -30,11 +30,12 @@ _LOCAL_HINTS = ("127.0.0.1", "localhost", "0.0.0.0", "::1", "192.168.",
                 "10.", "100.", ".tiiny", ".local")
 
 # Curated models for clients whose list is not discoverable from a local config.
-# Each entry is an ``(id, label)`` pair — ``id`` is the exact value the CLI accepts
-# (``--model`` for claude, ``-m`` for codex; taken from each CLI's own model catalog),
-# ``label`` its display name. The run request may still carry any id the client
-# accepts, so this list need not be exhaustive — it is what the New scan picker
-# offers. Order mirrors each CLI's own model menu.
+# FALLBACK model lists for claude and codex. At runtime the picker prefers each
+# CLI's own model-catalog cache (``_claude_catalog_models`` / ``_codex_catalog_models``)
+# so it self-updates; these curated lists are used only when that cache is missing or
+# unreadable. Each entry is an ``(id, label)`` pair — ``id`` the exact value the CLI
+# accepts (``--model`` for claude, ``-m`` for codex), ``label`` its display name. The
+# run request may still carry any id the client accepts.
 _CLAUDE_MODELS = (
     ("claude-opus-5-5", "Opus 5.5"),
     ("claude-fable-5-2", "Fable 5.2"),
@@ -60,6 +61,59 @@ _CODEX_MODELS = (
     ("gpt-6-sol", "GPT-6 Sol"),
     ("gpt-6-luna", "GPT-6 Luna"),
 )
+
+# Each CLI's own model-catalog cache — the live source the picker prefers over the
+# curated fallbacks above. Both are cloud-only clients, so every discovered model is
+# ``remote`` (no local/remote dimension — that applies only to opencode). Module-level
+# so tests can point them at fixtures.
+_CLAUDE_CATALOG_DIR = Path(os.path.expanduser("~/.claude/cache/model-catalog"))
+_CODEX_MODELS_CACHE = Path(os.path.expanduser("~/.codex/models_cache.json"))
+
+
+def _claude_catalog_models() -> list[dict]:
+    """Claude models from Claude Code's own model-catalog cache, so the picker
+    self-updates with the CLI instead of a hand-kept list. Claude is cloud-only, so
+    each is a ``remote`` entry. Fail-soft: a missing/unreadable cache (or one the CLI
+    has not populated) falls back to the curated ``_CLAUDE_MODELS``.
+
+    The cache is an internal Claude Code file with an opaque UUID name, so we scan the
+    dir for whichever JSON holds ``catalog.config.models`` (newest first) and read ids
+    + display names from it.
+    """
+    try:
+        files = sorted(_CLAUDE_CATALOG_DIR.glob("*.json"),
+                       key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        files = []
+    for path in files:
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        models = [m for m in ((((doc.get("catalog") or {}).get("config") or {}).get("models")) or [])
+                  if isinstance(m, dict) and m.get("id")]
+        # A sibling file (e.g. ``*.badges.json``) repeats the ids WITHOUT display names;
+        # skip it and use the catalog that actually carries names, so labels stay human.
+        if models and any(m.get("name") for m in models):
+            return [{"id": m["id"], "label": m.get("name") or m["id"], "group": "remote"}
+                    for m in models]
+    return _static_models(_CLAUDE_MODELS, "remote")
+
+
+def _codex_catalog_models() -> list[dict]:
+    """Codex models from the codex CLI's models cache (``slug`` + ``display_name``),
+    hidden entries (``visibility == 'hide'``) excluded. Codex is cloud-only, so each is
+    a ``remote`` entry. Fail-soft: a missing/unreadable cache falls back to the curated
+    ``_CODEX_MODELS``.
+    """
+    try:
+        doc = json.loads(_CODEX_MODELS_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _static_models(_CODEX_MODELS, "remote")
+    entries = [{"id": m["slug"], "label": m.get("display_name") or m["slug"], "group": "remote"}
+               for m in (doc.get("models") or [])
+               if isinstance(m, dict) and m.get("slug") and m.get("visibility") != "hide"]
+    return entries or _static_models(_CODEX_MODELS, "remote")
 
 
 def _opencode_config_path() -> Path:
@@ -236,8 +290,8 @@ def list_agents() -> dict:
     """
     models_by_client = {
         "opencode": _opencode_all_models(),
-        "claude": _static_models(_CLAUDE_MODELS, "remote"),
-        "codex": _static_models(_CODEX_MODELS, "remote"),
+        "claude": _claude_catalog_models(),
+        "codex": _codex_catalog_models(),
     }
     recent = _recent_models_by_client()
     clients = [
