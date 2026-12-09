@@ -242,16 +242,16 @@ function schOpenDay(key) {
   document.getElementById('sch-day-items').innerHTML = list.map(o => {
     const fam = _schDot(o);
     const prod = o.producer || 'operator';
-    const resched = (o.status === 'skipped' || o.status === 'failed') && o.occurrence_id != null
-      ? ` · <a href="#" onclick="schReschedule(${Number(o.occurrence_id)});return false" style="color:var(--green)">Reschedule</a>` : '';
+    const acts = [];
+    if ((o.status === 'skipped' || o.status === 'failed') && o.occurrence_id != null)
+      acts.push(`<button class="btn btn-sm" onclick="schReschedule(${Number(o.occurrence_id)})">Reschedule</button>`);
+    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schEditSchedule('${esc(o.schedule_id)}')">Edit / move</button>`);
+    acts.push(`<button class="btn btn-sm btn-ghost" onclick="schDelete('${esc(o.schedule_id)}')">Remove</button>`);
     return `<div class="sch-di"${fam === 'skipped' ? ' style="border-color:var(--danger);background:rgba(255,77,79,0.06)"' : ''}>
       <div class="t">${esc(o.target || '')}<span class="sch-tag ${fam === 'source' ? 'source' : (fam === 'recurring' ? 'recurring' : 'manual')}">${esc(prod)}</span><span class="sch-st ${o.status}">${esc(o.status)}</span></div>
       <div class="m">${esc(_schTime(o))} UTC · ${esc(o.depth || '')}${o.label ? ' · ' + esc(o.label) : ''}</div>
-      <div class="m" style="margin-top:.4rem">
-        <a href="#" onclick="schEditSchedule('${esc(o.schedule_id)}');return false" style="color:var(--teal)">Edit / move</a>
-        · <a href="#" onclick="schDelete('${esc(o.schedule_id)}');return false" style="color:var(--danger)">Remove</a>
-      </div>
-      ${o.skip_reason ? `<div class="m" style="color:#ffb3b4;margin-top:.3rem">⚠ ${esc(o.skip_reason)}${resched}</div>` : (resched ? `<div class="m" style="margin-top:.3rem">${resched}</div>` : '')}
+      ${o.skip_reason ? `<div class="m" style="color:#ffb3b4;margin-top:.3rem">⚠ ${esc(o.skip_reason)}</div>` : ''}
+      <div class="sch-qacts" style="margin-top:.5rem">${acts.join('')}</div>
     </div>`;
   }).join('') || '<p class="dim">Nothing scheduled.</p>';
   document.getElementById('sch-overlay').classList.add('show');
