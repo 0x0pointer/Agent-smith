@@ -872,6 +872,37 @@ def test_run_whose_agent_stopped_is_idle_and_can_be_resumed(monkeypatch, tmp_pat
     popen.assert_not_called()
 
 
+def test_resume_run_updates_session_worker_pid(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
+    run_id = created["run_id"]
+    repo = orchestrator._db.get_repository()
+    row = repo.get_run(run_id)
+    workdir = Path(row["workdir"])
+    session_doc = repo.load_snapshot(run_id, "session") or {}
+    session_doc["kept"] = {"from": "snapshot"}
+    repo.save_snapshot(run_id, "session", session_doc)
+    session_path = workdir / "session.json"
+    session_path.write_text(json.dumps({"id": run_id, "status": "running"}), encoding="utf-8")
+    session_file = json.loads(session_path.read_text(encoding="utf-8"))
+    session_file["kept"] = {"from": "file"}
+    session_path.write_text(json.dumps(session_file), encoding="utf-8")
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_spawn_worker", return_value=5555):
+        result = orchestrator.resume_run(run_id)
+
+    assert result == {"run_id": run_id, "resumed": True, "pid": 5555}
+    saved = repo.load_snapshot(run_id, "session") or {}
+    assert saved["worker_pid"] == 5555
+    assert saved["kept"] == {"from": "snapshot"}
+    written = json.loads(session_path.read_text(encoding="utf-8"))
+    assert written["worker_pid"] == 5555
+    assert written["kept"] == {"from": "file"}
+    assert orchestrator._worker_pid(repo, run_id) == 5555
+
+
 def test_worker_pid_survives_the_tool_server_rewriting_the_session(monkeypatch, tmp_path):
     """The run's tool server persists its own session document, which has no
     worker pid. Stop and idle detection must keep working after that."""
