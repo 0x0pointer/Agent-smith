@@ -419,6 +419,46 @@ def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
     end.assert_called_once_with("run-cap-gap", "stopped", "supervisor_recovery_cap")
 
 
+def test_manual_resume_after_consecutive_cap_can_auto_recover_again(repo, monkeypatch, tmp_path):
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap-resume")
+    workdir = Path(row["workdir"])
+    _seed_output(workdir, findings=1, cells=1)
+    repo.save_snapshot(
+        "run-cap-resume",
+        supervisor._SUP_SNAPSHOT,
+        {
+            "restarts": supervisor._MAX_PER_RUN,
+            "last_restart_ts": 0,
+            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
+            "last_progress_ts": 0,
+            "cap_out_sig": [1, 1],
+        },
+    )
+
+    capped_at = time.time()
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_stop_run_tooling", return_value=[]), \
+         patch.object(supervisor, "_notify"):
+        first = supervisor.supervise_run(repo, row, capped_at)
+
+    assert first["action"] == "capped"
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_spawn_worker", return_value=5555):
+        resumed = orchestrator.resume_run("run-cap-resume")
+
+    assert resumed == {"run_id": "run-cap-resume", "resumed": True, "pid": 5555}
+
+    _seed_output(workdir, findings=2, cells=1)
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 7777}) as rr:
+        second = supervisor.supervise_run(repo, repo.get_run("run-cap-resume"), capped_at + 1)
+
+    assert second["action"] == "resumed"
+    rr.assert_called_once_with("run-cap-resume", prompt=None)
+
+
 def test_tick_recovers_idle_runs(repo, tmp_path):
     _make_run(repo, "run-a", tmp_root=tmp_path)
     _make_run(repo, "run-b", tmp_root=tmp_path)

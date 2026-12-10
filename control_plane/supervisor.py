@@ -520,7 +520,7 @@ def _pause_recovery_capped(repo, run_id: str, state: dict, label: str, alive: bo
         _log.exception("supervisor: recovery cap pause of %s failed", run_id)
         return {"run_id": run_id, "state": label, "action": "cap_error", "error": str(exc)[:200]}
     state["last_action"] = "supervisor_recovery_cap"
-    state["last_restart_ts"] = now
+    state["last_recovery_cap_ts"] = now
     state["restarts"] = _state_int(state, "restarts")
     state["total_restarts"] = _state_int(state, "total_restarts")
     _save_state(repo, run_id, state)
