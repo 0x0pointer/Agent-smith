@@ -6,9 +6,12 @@
     Mirrors install_opencode.sh on Windows. Registers the MCP SSE server in
     opencode's config, installs slash commands + the compaction recovery
     plugin, and schedules MCP auto-start via Windows Task Scheduler.
+
+.PARAMETER Yes
+    Non-interactive: accept every prompt's default (same as SMITH_INSTALL_YES=1).
 #>
 [CmdletBinding()]
-param()
+param([switch]$Yes)
 
 $ErrorActionPreference = 'Stop'
 
@@ -47,45 +50,179 @@ function Read-JsonFile {
     catch { Write-Warn "Existing JSON at $Path is invalid — starting fresh"; return [pscustomobject]@{} }
 }
 
+function Write-Info  { param([string]$m) Write-Host "  $m" -ForegroundColor DarkGray }
+
+# ── Non-interactive mode ──────────────────────────────────────────────────────
+# -Yes (or SMITH_INSTALL_YES=1) accepts every prompt's default, for an unattended run.
+$script:AssumeYes = $Yes.IsPresent -or ($env:SMITH_INSTALL_YES -eq '1')
+
+# ── Progress: a [k/N] step counter for the whole install ──────────────────────
+$script:StepNum = 0
+$script:TotalSteps = 8
+function Write-Step {
+    param([string]$Title)
+    $script:StepNum++
+    Write-Host ''
+    Write-Host ("[{0}/{1}] " -f $script:StepNum, $script:TotalSteps) -ForegroundColor Cyan -NoNewline
+    Write-Host $Title -ForegroundColor White
+}
+
+# ── Prompts (honour -Yes) ─────────────────────────────────────────────────────
+function Confirm-Yes {
+    param([string]$Prompt)
+    if ($script:AssumeYes) { Write-Host "$Prompt [Y/n] y"; return $true }
+    $ans = Read-Host "$Prompt [Y/n]"
+    return ($ans -eq '' -or $ans -match '^[Yy]')
+}
+function Confirm-Default {
+    param([string]$Prompt, [bool]$Default = $true)
+    $hint = if ($Default) { '[Y/n]' } else { '[y/N]' }
+    if ($script:AssumeYes) {
+        $d = if ($Default) { 'y' } else { 'n' }
+        Write-Host ("{0} {1} {2}" -f $Prompt, $hint, $d)
+        return $Default
+    }
+    $ans = Read-Host "$Prompt $hint"
+    if ($ans -eq '') { return $Default }
+    return ($ans -match '^[Yy]')
+}
+
+# ── Temp log + spinner ────────────────────────────────────────────────────────
+function New-TempLog {
+    param([string]$Tag = 'run')
+    $g = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    Join-Path ([System.IO.Path]::GetTempPath()) ("agent-smith-{0}-{1}.log" -f $Tag, $g)
+}
+function Resolve-Exe {
+    param([string]$Name)
+    $c = Get-Command $Name -ErrorAction SilentlyContinue
+    if ($c -and $c.Source) { return $c.Source }
+    return $Name
+}
+# Run an external command, show a live spinner + elapsed seconds, and return
+# @{ Code; Log }. Output is redirected to the log, keeping the console clean —
+# this is what hides git's ~1,100-line fabro branch flood during the skills fetch.
+$script:SpinFrames = @('|', '/', '-', '\')
+function Invoke-WithSpinner {
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$ArgumentList = @(),
+        [string]$WorkingDirectory = $RepoDir
+    )
+    $log = New-TempLog
+    $err = "$log.err"
+    try {
+        $p = Start-Process -FilePath (Resolve-Exe $FilePath) -ArgumentList $ArgumentList `
+                 -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru `
+                 -RedirectStandardOutput $log -RedirectStandardError $err
+    } catch {
+        Write-Host ''
+        return [pscustomobject]@{ Code = 1; Log = $log }
+    }
+    if (-not [Console]::IsOutputRedirected) {
+        $i = 0; $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not $p.HasExited) {
+            Write-Host ("`r  {0} {1}  ({2}s)" -f $script:SpinFrames[$i % 4], $Message, [int]$sw.Elapsed.TotalSeconds) -NoNewline -ForegroundColor Cyan
+            $i++
+            Start-Sleep -Milliseconds 120
+        }
+        Write-Host ("`r{0}`r" -f (' ' * 78)) -NoNewline
+    } else {
+        Write-Host "  -> $Message..."
+    }
+    $p.WaitForExit()
+    if (Test-Path $err) {
+        Get-Content $err -ErrorAction SilentlyContinue | Add-Content -Path $log -ErrorAction SilentlyContinue
+        Remove-Item $err -Force -ErrorAction SilentlyContinue
+    }
+    return [pscustomobject]@{ Code = $p.ExitCode; Log = $log }
+}
+
+# ── Scanner images: the PINNED @sha256 digests the runners actually use ───────
+# Derived from tools\<name>.py so the warm cache matches runtime exactly and can't
+# drift. The old list pulled floating ":latest" tags, which warmed a DIFFERENT
+# image than the pinned digest the runner loads (first use re-pulled anyway) and
+# is what flakily failed for httpx.
+function Get-ScannerImages {
+    $runners = @('nmap', 'naabu', 'httpx', 'nuclei', 'subfinder', 'trufflehog')
+    $pat = '[a-z0-9]+([.-][a-z0-9]+)*(/[a-z0-9._-]+)*@sha256:[a-f0-9]{64}'
+    $images = @()
+    foreach ($r in $runners) {
+        $py = Join-Path $RepoDir "tools\$r.py"
+        if (Test-Path $py) {
+            $txt = Get-Content $py -Raw -ErrorAction SilentlyContinue
+            if ($txt) {
+                $m = [regex]::Match($txt, $pat)
+                if ($m.Success) { $images += $m.Value }
+            }
+        }
+    }
+    if ($images.Count -eq 0) {
+        $images = @(
+            'instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827'
+            'projectdiscovery/naabu@sha256:4b28540e4de8209ba5f499f704f43f6f780dfd5b19e97533d44053bfb309da5b'
+            'projectdiscovery/httpx@sha256:043677c2c4ec10d8ba5e01d82eb368a29f54348893a391b8e95b7119b41db292'
+            'projectdiscovery/nuclei@sha256:cd763beb886f99dbac2526847431059077d67cda77c51bfae73f45987cc5fd92'
+            'projectdiscovery/subfinder@sha256:5e62f2c278b6b32c957b8afd6bbefaed3e1ae0fd5b3c67a4d08eb15c65531399'
+            'trufflesecurity/trufflehog@sha256:d30c74906d19a1c7e3021d9d615e245bf159acece38bbc269c5dde9a8d775480'
+        )
+    }
+    return $images
+}
+
 Write-Host ''
 Write-Host '  pentest-agent installer (opencode / Windows)'
 Write-Host '  ============================================'
-Write-Host ''
+if ($script:AssumeYes) { Write-Info 'non-interactive mode (-Yes): accepting all defaults' }
 
+# ── [1/8] Prerequisites ───────────────────────────────────────────────────────
+Write-Step 'Checking prerequisites'
 # Detect-and-offer-to-install instead of hard-failing (shared helper).
 . (Join-Path $RepoDir 'installers\_prereqs.ps1')
 Invoke-PrereqBootstrap -Need @('docker', 'poetry', 'opencode')
 
-Write-Host ''
-Write-Host 'Updating skills submodule...'
-try {
-    Push-Location $RepoDir
-    git submodule update --init --recursive --remote skills | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        git submodule update --init --recursive skills | Out-Null
-    }
-    $sha = git -C (Join-Path $RepoDir 'skills') rev-parse --short HEAD
-    Write-Ok "Skills submodule at $sha"
-} finally { Pop-Location }
+# ── [2/8] Skills submodule ────────────────────────────────────────────────────
+# The upstream skills repo carries ~1,100 automation branches (fabro/*); git
+# prints a line per branch. The spinner redirects that flood to a log.
+Write-Step 'Updating skills from upstream'
+$r = Invoke-WithSpinner -Message 'Fetching the latest skills' -FilePath 'git' `
+        -ArgumentList @('-C', $RepoDir, 'submodule', 'update', '--init', '--recursive', '--remote', 'skills')
+if ($r.Code -ne 0) {
+    $r = Invoke-WithSpinner -Message 'Upstream unreachable — using the pinned commit' -FilePath 'git' `
+            -ArgumentList @('-C', $RepoDir, 'submodule', 'update', '--init', '--recursive', 'skills')
+}
+$sha = (git -C (Join-Path $RepoDir 'skills') rev-parse --short HEAD 2>$null)
+if ($r.Code -eq 0) { Write-Ok "Skills submodule at $sha" }
+else { Write-Warn "Skills submodule update had problems (log: $($r.Log))" }
+Remove-Item $r.Log -ErrorAction SilentlyContinue
 
-Write-Host ''
-Write-Host 'Installing Python dependencies...'
-poetry -C $RepoDir install --no-interaction
-if ($LASTEXITCODE -ne 0) { Write-Fail 'poetry install failed' }
-Write-Ok 'Poetry dependencies installed'
+# ── [3/8] Python dependencies ─────────────────────────────────────────────────
+Write-Step 'Installing Python dependencies'
+$r = Invoke-WithSpinner -Message 'Resolving and installing with Poetry' -FilePath 'poetry' `
+        -ArgumentList @('-C', $RepoDir, 'install', '--no-interaction')
+if ($r.Code -eq 0) {
+    Write-Ok 'Poetry dependencies installed'
+    Remove-Item $r.Log -ErrorAction SilentlyContinue
+} else {
+    Write-Warn "Poetry install failed. Log: $($r.Log)"
+    if (Test-Path $r.Log) { Get-Content $r.Log -Tail 20 | ForEach-Object { Write-Host "    $_" } }
+    Write-Fail 'poetry install failed'
+}
 
+# ── [4/8] Start the MCP SSE server ────────────────────────────────────────────
+Write-Step 'Starting the MCP server'
 $TaskName = 'agent-smith-mcp-sse'
 if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
 }
-
-Write-Host ''
-Write-Host 'Starting MCP SSE server...'
+Write-Info 'Bringing up the MCP SSE server on :7778...'
 & (Join-Path $RepoDir 'installers\start-mcp-server.ps1') restart
 if ($LASTEXITCODE -ne 0) { Write-Fail 'MCP SSE server failed to start' }
 Write-Ok 'MCP SSE server running on localhost:7778'
 
-# ── Register MCP in opencode.json ────────────────────────────────────────────
+# ── [5/8] Register MCP in opencode.json ───────────────────────────────────────
+Write-Step 'Registering the MCP server in opencode config'
 New-Item -ItemType Directory -Path $OpencodeConfigDir -Force | Out-Null
 $cfg = Read-JsonFile $OpencodeConfig
 if (-not $cfg.mcp)         { $cfg | Add-Member -NotePropertyName mcp -NotePropertyValue ([pscustomobject]@{}) -Force }
@@ -127,7 +264,8 @@ if ($cfg.instructions -notcontains $claudeMd) { $cfg.instructions += $claudeMd }
 Write-TextNoBom -Path $OpencodeConfig -Content ($cfg | ConvertTo-Json -Depth 100)
 Write-Ok 'opencode config updated (MCP + CLAUDE.md + doom_loop=allow)'
 
-# ── Task Scheduler entry for MCP auto-start ──────────────────────────────────
+# ── [6/8] Task Scheduler entry for MCP auto-start ─────────────────────────────
+Write-Step 'Setting up auto-start on logon'
 $startScript = Join-Path $RepoDir 'installers\start-mcp-server.ps1'
 $action  = New-ScheduledTaskAction -Execute 'powershell.exe' `
             -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$startScript`" start" `
@@ -150,7 +288,8 @@ try {
     Write-Warn "Task Scheduler entry skipped (needs elevation): $($_.Exception.Message)"
 }
 
-# ── Plugin + slash commands ──────────────────────────────────────────────────
+# ── [7/8] Plugin, slash commands & agent-callable skills ──────────────────────
+Write-Step 'Installing skills, commands & recovery plugin'
 New-Item -ItemType Directory -Path $OpencodeCommandsDir -Force | Out-Null
 New-Item -ItemType Directory -Path $OpencodePluginsDir  -Force | Out-Null
 
@@ -184,8 +323,7 @@ Write-Ok "$installed slash commands installed"
 # Populate the canonical opencode location so Smith can call
 # `skill({name: "web-exploit"})` directly instead of round-tripping through
 # bash + cat (the workaround pattern in older agent-smith versions).
-Write-Host ''
-Write-Host 'Installing skills for opencode''s agent-side skill() tool...'
+Write-Info 'Installing agent-callable skills (opencode skill() tool)...'
 New-Item -ItemType Directory -Path $OpencodeSkillsDir -Force | Out-Null
 $agentSkillCount = 0
 
@@ -221,30 +359,13 @@ Get-ChildItem -Path (Join-Path $RepoDir 'skills') -Recurse -File -Filter 'SKILL.
 }
 Write-Ok "$agentSkillCount agent-callable skills installed in $OpencodeSkillsDir"
 
-# ── Docker images ────────────────────────────────────────────────────────────
+# ── [8/8] Docker images ───────────────────────────────────────────────────────
 #
 # WSL2 prerequisite: Docker Desktop must use the WSL 2 based engine
 # (Settings -> General). Hyper-V classic backend cannot build the Linux
 # images Kali ships. `docker build` will fail loudly if the wrong backend
 # is in use; we fall through to "build later" in that case.
-Write-Host ''
-Write-Host '  Docker images'
-Write-Host '  -------------'
-Write-Host ''
-
-function Confirm-Yes {
-    param([string]$Prompt)
-    $ans = Read-Host "$Prompt [Y/n]"
-    return ($ans -eq '' -or $ans -match '^[Yy]')
-}
-
-function Confirm-Default {
-    param([string]$Prompt, [bool]$Default = $true)
-    $hint = if ($Default) { '[Y/n]' } else { '[y/N]' }
-    $ans = Read-Host "$Prompt $hint"
-    if ($ans -eq '') { return $Default }
-    return ($ans -match '^[Yy]')
-}
+Write-Step 'Setting up Docker images (optional)'
 
 # The Docker daemon must be running to pull/build. Docker Desktop is frequently
 # freshly installed (or simply not launched) at this point, so probe the engine
@@ -286,32 +407,19 @@ if (-not $DockerUp) {
     }
 }
 
-$ScannerImages = @(
-    'instrumentisto/nmap'
-    'projectdiscovery/naabu'
-    'projectdiscovery/httpx'
-    'projectdiscovery/nuclei'
-    'projectdiscovery/subfinder'
-    'semgrep/semgrep'
-    'trufflesecurity/trufflehog'
-)
-
-if ($DockerUp -and (Confirm-Yes '  Pull lightweight scanner images? (~2 min)')) {
-    # Discard both streams (2>$null 1>$null) rather than merging stderr with 2>&1:
-    # a native command's stderr piped into the success stream raises a terminating
-    # NativeCommandError under $ErrorActionPreference='Stop'. Drop EAP too, belt
-    # and suspenders, so a single failed pull only warns instead of aborting.
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+# Scanner images pulled by their PINNED @sha256 digest (see Get-ScannerImages).
+$ScannerImages = Get-ScannerImages
+if ($DockerUp -and (Confirm-Yes ("  Pull the {0} pinned scanner images now? (~2 min)" -f $ScannerImages.Count))) {
+    $pulled = 0; $failed = @()
     foreach ($img in $ScannerImages) {
-        docker pull $img 2>$null 1>$null
-        if ($LASTEXITCODE -eq 0) {
-            Write-Ok "Pulled $img"
-        } else {
-            Write-Warn "Failed to pull $img (will auto-pull on first use)"
-        }
+        $name = (($img -split '@')[0] -split '/')[-1]
+        $res = Invoke-WithSpinner -Message "Pulling $name" -FilePath 'docker' -ArgumentList @('pull', $img)
+        if ($res.Code -eq 0) { Write-Ok "Pulled $name"; $pulled++ }
+        else { Write-Warn "Could not pull $name (will auto-pull on first use)"; $failed += $name }
+        Remove-Item $res.Log -ErrorAction SilentlyContinue
     }
-    $ErrorActionPreference = $prevEAP
+    Write-Info ("Pulled {0}/{1} scanner images." -f $pulled, $ScannerImages.Count)
+    if ($failed.Count -gt 0) { Write-Warn ("Deferred to first use: {0}" -f ($failed -join ', ')) }
 } else {
     Write-Warn 'Scanner image pull skipped — images will auto-pull on first use'
 }
@@ -381,7 +489,7 @@ if ($DockerUp -and (Confirm-Default '  Build Garak image now? (~5 min - LLM red-
 
 # ── Done ─────────────────────────────────────────────────────────────────────
 Write-Host ''
-Write-Host '  Install complete!'
+Write-Host '  Install complete!' -ForegroundColor Green
 Write-Warn 'Tool approvals: opencode has no auto-approve mechanism. Each MCP tool will prompt'
 Write-Warn 'for confirmation on first use in a session — this is expected behaviour.'
 Write-Host '  Edit API keys in .env when ready; the bridge is opt-in.'
@@ -389,4 +497,6 @@ Write-Host ''
 Write-Host '  To rebuild images after adding new skills:'
 Write-Host "    docker build -t pentest-agent/kali-mcp $KaliCtx"
 Write-Host "    docker build -t pentest-agent/metasploit $MsfCtx"
+Write-Host ''
+Write-Info "Re-run non-interactively with:  powershell -File $($MyInvocation.MyCommand.Path) -Yes"
 Write-Host ''
