@@ -979,6 +979,7 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
         model=str(stored.get("model") or ""),
     )
     _save_worker(repo, run_id, pid)
+    _mirror_session_worker_pid(repo, run_id, workdir, pid)
     if resumable_terminal:
         _revive_run_status(repo, run_id, workdir, row)
     return {"run_id": run_id, "resumed": True, "pid": pid}
@@ -996,6 +997,30 @@ def _revive_run_status(repo, run_id: str, workdir: Path, row: dict) -> None:
     repo.upsert_run(run_id, session_doc, workdir_s)
     repo.save_snapshot(run_id, "session", session_doc)
     _write_run_session_file(run_id, workdir_s, {"status": "running"})
+
+
+def _mirror_session_worker_pid(repo, run_id: str, workdir: Path, pid: int) -> None:
+    """Expose the current worker pid through the run session snapshot and file."""
+    session_doc = repo.load_snapshot(run_id, "session")
+    if not isinstance(session_doc, dict):
+        session_doc = {"run_id": run_id}
+    session_doc["worker_pid"] = int(pid or 0)
+    repo.save_snapshot(run_id, "session", session_doc)
+
+    path = workdir / _paths.SESSION_FILE.name
+    file_doc: dict = {}
+    try:
+        if path.exists():
+            file_doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        file_doc = {}
+    if not isinstance(file_doc, dict) or not file_doc:
+        file_doc = dict(session_doc)
+    file_doc["worker_pid"] = int(pid or 0)
+    try:
+        path.write_text(json.dumps(file_doc, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 def _read_json(url: str, timeout: float = 2.0) -> tuple[int | None, object]:

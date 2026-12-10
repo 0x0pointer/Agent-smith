@@ -322,8 +322,8 @@ def test_intervention_required_run_is_skipped(repo, tmp_path):
     assert action is None and not rr.called
 
 
-def test_recovery_cap_pauses_after_max_restarts(repo, tmp_path):
-    row = _make_run(repo, "run-cap", tmp_root=tmp_path)
+def test_recovery_cap_pauses_after_max_restarts(repo, monkeypatch, tmp_path):
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap")
     # Pre-seed the supervisor state at the cap with the run's ACTUAL current progress
     # fingerprint, so the next tick sees no advance and the cap is enforced (seeding a
     # stale tuple would read as "progressed" and legitimately reset the cap).
@@ -332,9 +332,91 @@ def test_recovery_cap_pauses_after_max_restarts(repo, tmp_path):
                        {"restarts": supervisor._MAX_PER_RUN, "last_restart_ts": 0,
                         "last_progress": prog, "last_progress_ts": 0})
     with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["action"] == "capped" and not rr.called
+    assert action["action"] == "capped" and action["status"] == "stopped" and not rr.called
+    end.assert_called_once_with("run-cap", "stopped", "supervisor_recovery_cap")
+
+
+def test_total_restarts_increment_on_every_successful_resume(repo, tmp_path):
+    row = _make_run(repo, "run-total", tmp_root=tmp_path)
+    _seed_output(Path(row["workdir"]), findings=1, cells=1)
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 7}):
+        first = supervisor.supervise_run(repo, row, time.time())
+
+    assert first["action"] == "resumed"
+    assert supervisor._load_state(repo, "run-total")["total_restarts"] == 1
+
+    _seed_output(Path(row["workdir"]), findings=2, cells=1)
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 8}):
+        second = supervisor.supervise_run(repo, repo.get_run("run-total"), time.time() + 1000)
+
+    state = supervisor._load_state(repo, "run-total")
+    assert second["action"] == "resumed"
+    assert state["restarts"] == 1
+    assert state["total_restarts"] == 2
+
+
+def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, tmp_path):
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-total-cap")
+    workdir = Path(row["workdir"])
+    _seed_output(workdir, findings=2, cells=3)
+    repo.save_snapshot(
+        "run-total-cap",
+        supervisor._SUP_SNAPSHOT,
+        {
+            "restarts": max(0, supervisor._MAX_PER_RUN - 1),
+            "total_restarts": supervisor._MAX_PER_RUN,
+            "last_restart_ts": 0,
+            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
+            "last_progress_ts": 0,
+            "cap_out_sig": [1, 2],
+        },
+    )
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert action == {
+        "run_id": "run-total-cap",
+        "state": supervisor.DEAD,
+        "action": "capped",
+        "status": "stopped",
+    }
+    assert not rr.called
+    end.assert_called_once_with("run-total-cap", "stopped", "supervisor_recovery_cap")
+
+
+def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap-gap")
+    repo.save_snapshot(
+        "run-cap-gap",
+        supervisor._SUP_SNAPSHOT,
+        {
+            "restarts": 0,
+            "total_restarts": supervisor._MAX_PER_RUN,
+            "last_restart_ts": time.time(),
+            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
+            "last_progress_ts": 0,
+        },
+    )
+
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert action["action"] == "capped"
+    assert action["status"] == "stopped"
+    assert not rr.called
+    end.assert_called_once_with("run-cap-gap", "stopped", "supervisor_recovery_cap")
 
 
 def test_tick_recovers_idle_runs(repo, tmp_path):
