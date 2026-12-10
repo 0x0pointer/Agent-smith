@@ -191,6 +191,41 @@ async def test_run_authenticated_injects_env(_image_present):
     assert "authenticated" in res["note"]
 
 
+@pytest.mark.parametrize("spec,mb", [("4g", 4096), ("4096m", 4096), ("2GB", 2048),
+                                     ("1048576k", 1024), ("4294967296", 4096), ("lots", None)])
+def test_memory_mb_parses_docker_sizes(spec, mb):
+    assert zr._memory_mb(spec) == mb
+
+
+def test_heap_flag_is_half_the_container(monkeypatch):
+    monkeypatch.delenv("SMITH_ZAP_HEAP", raising=False)
+    monkeypatch.setattr(zr, "_MEMORY", "4g")
+    assert zr._heap_flag() == "-Xmx2048m"
+    monkeypatch.setattr(zr, "_MEMORY", "garbage")
+    assert zr._heap_flag() is None            # unparseable -> leave ZAP's own sizing
+    monkeypatch.setenv("SMITH_ZAP_HEAP", "3g")
+    assert zr._heap_flag() == "-Xmx3072m"
+    monkeypatch.setenv("SMITH_ZAP_HEAP", "auto")
+    assert zr._heap_flag() is None
+
+
+@pytest.mark.asyncio
+async def test_run_passes_heap_cap_to_zap(_image_present, monkeypatch):
+    monkeypatch.delenv("SMITH_ZAP_HEAP", raising=False)
+    monkeypatch.setattr(zr, "_MEMORY", "4g")
+    seen = {}
+
+    async def _capture(*cmd, **_kw):
+        seen["cmd"] = cmd
+        return _comm_proc(0, _stdout_with_urls("http://t/a"))
+
+    with patch("tools.zap_runner.asyncio.create_subprocess_exec", side_effect=_capture):
+        await zr.run_client_spider("http://t")
+    cmd = seen["cmd"]
+    assert cmd[cmd.index("-z") + 1] == "-Xmx2048m"
+    assert cmd.index("-z") > cmd.index(zr.ZAP_IMAGE)     # a zap-baseline arg, not a docker one
+
+
 @pytest.mark.asyncio
 async def test_run_timeout_branch(_image_present):
     proc = MagicMock()
