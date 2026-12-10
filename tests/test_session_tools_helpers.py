@@ -1141,19 +1141,33 @@ class TestDoComplete:
             _do_complete()
         assert st._complete_attempts == initial + 1
 
-    def test_no_blockers_standard_depth_marks_complete(self, tmp_path, monkeypatch):
+    def test_no_blockers_not_saturated_keeps_working(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch, depth="standard")
         with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
              patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
             result = _do_complete()
-        # With no blockers the scan passes all quality gates and is HELD for
-        # human sign-off via the dashboard (finding-adjudication flow), rather
-        # than being auto-marked complete.
-        assert (
-            "completion held" in result.lower()
-            or "sign-off" in result.lower()
-            or "complete" in result.lower()
-        )
+        # Passing the blocker gates is necessary but NOT sufficient: a fresh session is still in
+        # Phase A and the A→B→C pipeline is not saturated, so the scan must NOT finish early — it
+        # is sent back to the work still owed, not held for a human sign-off and not finalized.
+        assert "NOT YET COMPLETE" in result.upper()
+        assert "SCAN COMPLETE" not in result            # did not finalize
+
+    def test_no_blockers_fully_saturated_autonomously_finalizes(self, tmp_path, monkeypatch):
+        import core.session as scan_session
+        import mcp_server.session_tools.complete as cmod
+        self._setup_session(tmp_path, monkeypatch, depth="standard")
+        seen = {}
+        monkeypatch.setattr(
+            scan_session, "complete",
+            lambda notes="", stop_reason=None, quality_gate=None: seen.update(
+                notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or {})
+        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
+             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+            result = _do_complete()
+        # Gates pass AND the whole pipeline is saturated → self-complete, no operator click needed.
+        assert "SCAN COMPLETE" in result
+        assert seen["quality_gate"] == "passed" and seen["stop_reason"] == "autonomous_saturated"
 
     def test_no_blockers_schedule_source_digest_writeback(self, tmp_path, monkeypatch):
         import core.session as scan_session
@@ -1202,14 +1216,14 @@ class TestDoComplete:
         # The counter-flush path never ran, so the file was not recreated.
         assert not (tmp_path / "session.json").exists()
 
-    def test_thorough_enforces_3_passes_then_operator_terminated(self, tmp_path, monkeypatch):
-        # THOROUGH = MY LAYOUT: 3 mandatory escalating re-run passes, THEN
-        # unlimited/operator-terminated. The first (_min_iterations()-1) complete()
-        # calls each hand back that pass's deepen brief and require another complete();
-        # only once the 3-pass floor is met does it flip to operator-terminated. The
-        # agent's complete() NEVER ends the scan and NEVER counts as a complete()
-        # attempt (so it can't trip HIR_FORCE_COMPLETE). Regression for the bug where
-        # thorough short-circuited BEFORE the pass gate, making the 3 passes dead code.
+    def test_thorough_enforces_3_passes_then_keeps_working_until_saturated(self, tmp_path, monkeypatch):
+        # THOROUGH = 3 mandatory escalating re-run passes, THEN keep working until the A→B→C
+        # pipeline is saturated (no longer operator-TERMINATED — it auto-completes on saturation,
+        # or keeps digging until then). The first (_min_iterations()-1) complete() calls each hand
+        # back that pass's deepen brief and require another complete(). The agent's complete()
+        # NEVER ends the scan early and NEVER counts as a complete() attempt (can't trip
+        # HIR_FORCE_COMPLETE). Regression for the bug where thorough short-circuited BEFORE the
+        # pass gate, making the 3 passes dead code.
         import mcp_server.session_tools as st
         monkeypatch.setattr(st, "_complete_attempts", 0)
         monkeypatch.setattr(st, "_analysis_passes", 0)
@@ -1221,16 +1235,34 @@ class TestDoComplete:
         # Pass 1 and 2 → escalating pass brief, NOT done, still zero attempts.
         r1 = _do_complete()
         assert "THOROUGH PASS 1/3" in r1 and "DEEPEN-BRIEF-PASS-1" in r1
-        assert "does NOT auto-complete" not in r1
+        assert "SCAN COMPLETE" not in r1
         r2 = _do_complete()
         assert "THOROUGH PASS 2/3" in r2 and "DEEPEN-BRIEF-PASS-2" in r2
 
-        # Pass 3 → 3-phase floor met → unlimited/operator-terminated message.
+        # Pass 3 → 3-pass floor met, pipeline NOT yet saturated → keep-working directive,
+        # NOT a finish. (A fresh session has no findings/coverage, so nothing is saturated.)
         r3 = _do_complete()
-        assert "does NOT auto-complete" in r3
-        assert "operator" in r3.lower() and "keep" in r3.lower()
+        assert "NOT YET COMPLETE" in r3.upper()
+        assert "SCAN COMPLETE" not in r3
+        assert "keep" in r3.lower()
 
         assert st._complete_attempts == 0  # thorough never counts a complete() attempt
+
+    def test_thorough_keep_working_finalizes_when_saturated(self, tmp_path, monkeypatch):
+        # Once the whole pipeline is saturated, the thorough keep-working path finalizes the scan
+        # autonomously (no operator click), with quality_gate='passed'.
+        import core.session as scan_session
+        import mcp_server.session_tools.complete as cmod
+        self._setup_session(tmp_path, monkeypatch, depth="thorough")
+        seen = {}
+        monkeypatch.setattr(
+            scan_session, "complete",
+            lambda notes="", stop_reason=None, quality_gate=None: seen.update(
+                quality_gate=quality_gate, stop_reason=stop_reason) or {})
+        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
+        out = cmod._thorough_keep_working_response(scan_session.get())
+        assert "SCAN COMPLETE" in out
+        assert seen.get("quality_gate") == "passed" and seen.get("stop_reason") == "autonomous_saturated"
 
     def test_multiple_blockers_full_profile_shows_all(self, tmp_path, monkeypatch):
         """Full profile (large context, ``condensed_directives=False``) gets the

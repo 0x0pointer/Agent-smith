@@ -373,15 +373,46 @@ def set_step(step: str) -> dict | None:
     return _sess._current
 
 
+def _phases_operator_gated() -> bool:
+    """Opt-out: ``SMITH_OPERATOR_GATED_PHASES`` restores the old purely operator-driven
+    progression (maybe_advance_phase becomes an advisory no-op; only the dashboard advances
+    phases). Default OFF → phases auto-advance on saturation for every scan type."""
+    import os
+    return os.environ.get("SMITH_OPERATOR_GATED_PHASES", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
+    """Move scan_phase forward one step and log it. ``actor`` is 'operator' (dashboard/steer) or
+    'auto/saturation' (saturation-driven). Shared by advance_phase() and maybe_advance_phase()."""
+    from core.session import phases as _phases
+    _sess._current["scan_phase"] = nxt
+    _sess._current["phase_advice"] = None
+    _sess._flush()
+    try:
+        from core import logger as _log
+        _log.note(f"PHASE_ADVANCE {cur} → {nxt} ({actor}): {_phases.phase_label(nxt)}")
+    except Exception:
+        pass
+
+
 def maybe_advance_phase() -> str | None:
-    """Phases are OPERATOR-GATED — this NO LONGER auto-advances. Auto-advancing on a saturation
-    check risked a buggy/early check cutting the deep Phase-A pass short (exactly what the operator
-    wants to avoid: Phase A should run thorough and unbounded until the human says otherwise). This
-    now only computes an ADVISORY hint — whether the current phase LOOKS saturated, i.e. which phase
-    the operator COULD advance to — stores it on the session as `phase_advice` for the dashboard,
-    and returns None. The phase only changes via advance_phase() (dashboard button / typed
-    'advance to phase B' steer). Kept as a callable no-op so its existing callers
-    (status / recovery / completion) stay valid without auto-advancing."""
+    """Auto-advance A→B→C when the CURRENT phase is genuinely SATURATED; return the new phase
+    (or None if it did not move).
+
+    Saturation is measured by the dischargeable predicates in ``core.session.phases``
+    (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``). Each one always
+    terminates — a documented dead-end counts as discharged — so this can neither run away nor
+    deadlock, and it never cuts a phase short: ``next_phase()`` only returns a forward phase once
+    the current phase's OWN goal is exhausted (all applicable skills worked, every high/critical
+    finding pursued, no unattempted bridge for A; every closeable cell tested for B).
+
+    Why this replaced the old operator-gated no-op: an autonomous run (benchmark, or any run the
+    operator is not actively driving) never left Phase A, so the systematic coverage sweep (Phase
+    B) never ran and the scan finished with only the deep-hunt findings — far fewer than a full
+    sweep surfaces. Auto-advancing on saturation makes EVERY scan type dig through depth AND
+    breadth AND synthesis before it can complete. The operator can still advance manually
+    (``advance_phase``), and ``SMITH_OPERATOR_GATED_PHASES=1`` restores the old operator-only
+    behavior."""
     from core.session import phases as _phases
     _sess._reconcile_if_external_write()
     if _sess._current is None or _sess._current.get("status") != "running":
@@ -392,10 +423,14 @@ def maybe_advance_phase() -> str | None:
         advice = _phases.next_phase(cur, _sess._current, _findings._load(), _cov.get_matrix())
     except Exception:
         advice = None
+    if advice and not _phases_operator_gated():
+        _apply_phase_transition(cur, advice, actor="auto/saturation")
+        return advice
+    # Operator-gated (opt-out) or nothing saturated: record the advisory hint only.
     if _sess._current.get("phase_advice") != advice:
         _sess._current["phase_advice"] = advice
         _sess._flush()
-    return None   # never auto-advances — the operator decides via advance_phase()
+    return None
 
 
 def advance_phase(target: str | None = None) -> dict:
@@ -423,14 +458,7 @@ def advance_phase(target: str | None = None) -> dict:
         nxt = _phases.forced_next(cur)
     if not nxt:
         return {"ok": False, "error": "already at the final phase (synthesis)", "from": cur, "to": cur}
-    _sess._current["scan_phase"] = nxt
-    _sess._current["phase_advice"] = None
-    _sess._flush()
-    try:
-        from core import logger as _log
-        _log.note(f"PHASE_ADVANCE {cur} → {nxt} (operator): {_phases.phase_label(nxt)}")
-    except Exception:
-        pass
+    _apply_phase_transition(cur, nxt, actor="operator")
     return {"ok": True, "from": cur, "to": nxt}
 
 

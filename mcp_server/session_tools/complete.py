@@ -43,20 +43,63 @@ async def _autoclose_crosscutting_best_effort() -> None:
         log.note("auto_crosscutting (pre-complete) failed — non-fatal")
 
 
+def _fully_saturated(current: dict, findings_data: dict) -> bool:
+    """The scan is genuinely EXHAUSTED: it has reached Phase C (synthesis) AND every saturation
+    predicate holds — depth mined out, the coverage matrix drained, every provable cross-finding
+    bridge proven or dismissed. All three predicates are dischargeable (a documented dead-end
+    counts), so this always terminates. maybe_advance_phase() walks scan_phase forward as each
+    phase saturates, so reaching synthesis already implies A and B saturated; we re-check
+    defensively. Returns False (keep digging) until the whole A→B→C pipeline is done."""
+    from core.session import phases as _phases
+    from core.coverage import get_matrix
+    if _phases.current_phase(current) != _phases.SYNTHESIS:
+        return False
+    return (_phases.depth_saturated(current, findings_data)
+            and _phases.coverage_saturated(get_matrix())
+            and _phases.synthesis_saturated(findings_data))
+
+
+def _autonomous_finalize(reason: str) -> str:
+    """Self-complete a genuinely-exhausted scan — no operator click needed. This is NOT an early
+    finish: it only fires once _fully_saturated() holds (all three phases drained). The operator
+    can still force-complete EARLIER from the dashboard, and can keep steering before saturation.
+    Applies to every scan type (benchmark, thorough/danger, standard) so an autonomous run can
+    actually end instead of hanging on a human sign-off that never comes."""
+    _st.scan_session.complete(
+        notes=("autonomous completion — all phases saturated (deep exploitation, systematic "
+               "coverage, synthesis); every applicable skill ran and every provable chain was pursued"),
+        stop_reason=reason, quality_gate="passed")
+    _st._complete_attempts = 0
+    _st._analysis_passes = 0
+    _schedule_digest_writeback_best_effort()
+    return (
+        "SCAN COMPLETE — all three phases saturated (deep exploitation → systematic coverage → "
+        "synthesis). Findings, chains and the coverage matrix are persisted. Write ONE brief final "
+        "summary of the findings for the user, then END your turn. Do NOT start a new scan."
+    )
+
+
 def _thorough_keep_working_response(current: dict) -> str:
-    """Directive returned to the AGENT when it calls complete() in thorough mode —
-    thorough is OPERATOR-TERMINATED, so the agent never ends the scan; it keeps
-    working until the operator clicks Complete Scan. PHASE-AWARE: in Phase A it hands back the
-    deep hunt (not 'burn cells'), Phase B drains the matrix, Phase C composes — thorough is the
-    default depth, so the three-phase ordering must apply here too."""
+    """Directive returned to the AGENT when it calls complete() but the scan is NOT yet fully
+    saturated — it keeps working (never finishes early). PHASE-AWARE: Phase A hands back the deep
+    hunt (not 'burn cells'), Phase B drains the matrix, Phase C composes. Phases auto-advance on
+    saturation (maybe_advance_phase), and once the whole A→B→C pipeline is saturated the caller
+    finalizes autonomously — so this directive is only ever the 'still work to do' branch."""
     from core import session as _sess
     from core.session import phases as _phases
-    _sess.maybe_advance_phase()   # thorough progresses through the phases on each complete() call
-    phase = _phases.current_phase(_sess.get() or current)
+    from core import findings as _findings
+    _sess.maybe_advance_phase()   # progress through the phases on each complete() call (on saturation)
+    now = _sess.get() or current
+    # Genuinely exhausted after that advance? Finalize instead of looping on 'keep working'.
+    if _fully_saturated(now, _findings._load()):
+        return _autonomous_finalize("autonomous_saturated")
+    phase = _phases.current_phase(now)
     header = (
-        "THOROUGH MODE — the scan does NOT auto-complete; only the OPERATOR ends it (the "
-        "dashboard 'Complete Scan' button). Do NOT call session(action='complete') again — no "
-        f"cost/time/call limits; keep working. Current phase: {_phases.phase_label(phase)}."
+        "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
+        "The scan auto-completes once ALL THREE phases are saturated (deep exploitation → "
+        "systematic coverage → synthesis); it will NOT finish early. The operator may force-"
+        "complete sooner from the dashboard. Do NOT stop or hand off. "
+        f"Current phase: {_phases.phase_label(phase)}."
     )
     # PR-C: append the ADVISORY uncovered per-instance surface to the next-work directive
     # (non-blocking — the agent may cover these or skip them). Fail-soft.
@@ -95,7 +138,7 @@ def _thorough_keep_working_response(current: dict) -> str:
             "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
-    lines.append("Keep going. The operator will complete the scan when satisfied.")
+    lines.append("Keep going — the scan auto-completes once the matrix is drained and synthesis saturates.")
     return "\n".join(lines)
 
 
@@ -259,23 +302,24 @@ def _do_complete():
     if resp is not None:
         return resp
 
+    _schedule_digest_writeback_best_effort()   # progress digest to Source on each clean complete()
+
+    # Quality gates pass. Walk the phase forward on saturation, then decide: FINISH only when
+    # the whole A→B→C pipeline is genuinely exhausted (_fully_saturated) — otherwise there is
+    # still a phase to drain, so keep digging. This is what stops a scan ending early on a thin
+    # surface: passing the blocker gates is necessary but not sufficient; the systematic coverage
+    # (Phase B) and synthesis (Phase C) sweeps must also saturate first. Applies to every scan
+    # type, so an autonomous run self-completes instead of hanging on a human sign-off.
+    scan_session.maybe_advance_phase()
+    current_now = scan_session.get() or current0
+    if _fully_saturated(current_now, data):
+        return _autonomous_finalize("autonomous_saturated")
+
     _st._complete_attempts = 0
-    _st._analysis_passes = 0
-    _schedule_digest_writeback_best_effort()
 
-    # Only the human operator can mark a scan complete.
-    # Smith passes all quality gates here — the scan is ready — but completion
-    # is deliberately reserved for the human via the dashboard "Complete Scan"
-    # button or the Instruct Smith panel.
-    log.note(
-        f"complete() called by Smith (attempt {_st._complete_attempts}) — "
-        "all quality gates passed; awaiting human completion via dashboard."
-    )
-
-    # Inject any active steering directives directly into this response so
-    # Smith sees them immediately without needing another tool call.
-    # (session() bypasses the envelope pipeline, so directives won't reach
-    # Smith otherwise if it stops making scan tool calls here.)
+    # Surface any active steering directives inline (session() bypasses the envelope pipeline),
+    # then send the agent back to the work still owed in the current phase.
+    keep_working = _thorough_keep_working_response(current_now)
     try:
         from core.steering import steering_queue
         active = steering_queue.get_active()
@@ -284,23 +328,10 @@ def _do_complete():
                 f"  ⚠ STEERING [{d.priority.upper()}]: {d.message}" for d in active
             )
             steering_queue.mark_injected(active[0].id)
-            return (
-                "COMPLETION HELD — human sign-off required via dashboard.\n"
-                "Do NOT summarise findings. Do NOT explain the situation to the user.\n"
-                "EXECUTE NOW: act on the pending human instructions below, then call "
-                "session(action='status') to check for more directives.\n\n"
-                f"{directive_lines}"
-            )
+            return keep_working + "\n\nPENDING HUMAN INSTRUCTIONS — act on these now:\n" + directive_lines
     except Exception:
         pass
-
-    return (
-        "COMPLETION HELD — human sign-off required via dashboard.\n"
-        "Do NOT summarise findings. Do NOT explain the situation to the user. "
-        "Do NOT call session(action='complete') again.\n"
-        "EXECUTE NOW: call session(action='status') to check for pending QA alerts "
-        "and steering directives, then act on them. Keep making tool calls."
-    )
+    return keep_working
 
 
 def _schedule_digest_writeback_best_effort() -> None:
