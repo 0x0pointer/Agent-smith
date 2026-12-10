@@ -363,6 +363,15 @@ def _agent_view(env: dict) -> dict:
     }
 
 
+def _platform_view(env: dict) -> dict:
+    raw = str(env.get("SMITH_MAX_PARALLEL_SCANS") or env.get("SMITH_SCHEDULER_MAX_CONCURRENT") or "").strip()
+    try:
+        n = max(1, int(raw)) if raw else 3
+    except ValueError:
+        n = 3
+    return {"max_parallel_scans": n}
+
+
 def _resolve_oob(block: dict, env: dict, set_map: dict, clear: list) -> None:
     if "mode" in block:
         mode = str(block.get("mode") or "").strip().lower()
@@ -425,12 +434,35 @@ def _resolve_agent(block: dict, env: dict, set_map: dict, clear: list) -> None:
             clear.extend(["SMITH_SPAWN_USE_API_KEY", "ANTHROPIC_API_KEY"])
 
 
+def _resolve_platform(block: dict, env: dict, set_map: dict, clear: list) -> None:
+    if "max_parallel_scans" not in block:
+        return
+    # Distinguish "unset" (None / empty string → inherit the default) from a real
+    # value. Using `or ""` here would swallow a literal 0 (falsy) as empty and
+    # silently reset instead of rejecting it below as < 1.
+    value = block.get("max_parallel_scans")
+    raw = ("" if value is None else str(value)).strip()
+    if raw == "":
+        clear.append("SMITH_MAX_PARALLEL_SCANS")   # unset → inherit the default (3)
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        raise _FieldError("platform.max_parallel_scans", "Max parallel scans must be a whole number (1 or more).")
+    if n < 1:
+        raise _FieldError("platform.max_parallel_scans", "Max parallel scans must be at least 1.")
+    if n > 50:
+        raise _FieldError("platform.max_parallel_scans", "Max parallel scans is capped at 50.")
+    set_map["SMITH_MAX_PARALLEL_SCANS"] = str(n)
+
+
 def _full_view(env: dict) -> dict:
     """The whole Settings page: notification fields (top level) + the groups."""
     view = dict(_channels_view(env))
     view["oob"] = _oob_view(env)
     view["scoring"] = _scoring_view(env)
     view["agent"] = _agent_view(env)
+    view["platform"] = _platform_view(env)
     return view
 
 
@@ -443,6 +475,8 @@ def _resolve_full(body: dict, env: dict) -> tuple[dict, list]:
         _resolve_scoring(_block(body["scoring"], "scoring"), env, set_map, clear)
     if "agent" in body:
         _resolve_agent(_block(body["agent"], "agent"), env, set_map, clear)
+    if "platform" in body:
+        _resolve_platform(_block(body["platform"], "platform"), env, set_map, clear)
     return set_map, clear
 
 

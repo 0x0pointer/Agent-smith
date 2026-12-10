@@ -299,3 +299,107 @@ def test_patch_moves_a_one_off_and_edits_target(api):
     # edit a scan param in place
     r2 = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"target": "https://b.test"})
     assert r2.json()["schedule"]["payload"]["target"] == "https://b.test"
+
+
+# ── duration-aware per-day capacity cap ───────────────────────────────────────
+
+def test_day_cap_is_duration_aware(api, monkeypatch):
+    """The per-day cap reserves a slot on EVERY day a scan spans, not just its start
+    day. With cap=1 and no history, a thorough scan (3-day floor) started on the 20th
+    fills the 20th–22nd, so a 1-day scan on the 21st is refused but the 23rd is free."""
+    monkeypatch.setenv("SMITH_MAX_PARALLEL_SCANS", "1")
+    client, token = api["client"], api["token"]
+    # thorough has no history in a fresh DB -> 3-day floor span (20th, 21st, 22nd)
+    r1 = client.post("/api/schedules", headers=_h(token),
+                     json=_once_body(depth="thorough", run_at="2027-03-20T02:00:00Z"))
+    assert r1.status_code == 201
+    # a continuation day (21st) is full for a cap of 1
+    r2 = client.post("/api/schedules", headers=_h(token),
+                     json=_once_body(depth="standard", run_at="2027-03-21T02:00:00Z"))
+    assert r2.status_code == 409 and "full" in r2.json()["error"].lower()
+    # the day after the 3-day span (23rd) is free
+    r3 = client.post("/api/schedules", headers=_h(token),
+                     json=_once_body(depth="standard", run_at="2027-03-23T02:00:00Z"))
+    assert r3.status_code == 201
+
+
+def test_day_cap_counts_overlap_up_to_cap(api, monkeypatch):
+    """With cap=2, two one-off scans may share a day; a third on that day is refused."""
+    monkeypatch.setenv("SMITH_MAX_PARALLEL_SCANS", "2")
+    client, token = api["client"], api["token"]
+    day = "2027-04-10T02:00:00Z"
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(depth="standard", run_at=day)).status_code == 201
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(depth="standard", run_at=day)).status_code == 201
+    third = client.post("/api/schedules", headers=_h(token),
+                        json=_once_body(depth="standard", run_at=day))
+    assert third.status_code == 409
+
+
+def test_patch_move_respects_day_cap(api, monkeypatch):
+    """Moving/editing a schedule onto a full day is refused; its own slot is excluded."""
+    monkeypatch.setenv("SMITH_MAX_PARALLEL_SCANS", "1")
+    client, token = api["client"], api["token"]
+    a = client.post("/api/schedules", headers=_h(token),
+                    json=_once_body(run_at="2027-05-01T02:00:00Z")).json()["id"]
+    b = client.post("/api/schedules", headers=_h(token),
+                    json=_once_body(run_at="2027-05-02T02:00:00Z")).json()["id"]
+    # moving b onto the 1st collides with a -> 409
+    assert client.patch(f"/api/schedules/{b}", headers=_h(token),
+                        json={"run_at": "2027-05-01T02:00:00Z"}).status_code == 409
+    # editing a in place on its own day is fine (self is excluded from the tally)
+    assert client.patch(f"/api/schedules/{a}", headers=_h(token),
+                        json={"label": "renamed", "run_at": "2027-05-01T02:00:00Z"}).status_code == 200
+
+
+def test_recurring_schedules_are_not_day_capped(api, monkeypatch):
+    monkeypatch.setenv("SMITH_MAX_PARALLEL_SCANS", "1")
+    client, token = api["client"], api["token"]
+    assert client.post("/api/schedules", headers=_h(token), json=_weekly_body()).status_code == 201
+    assert client.post("/api/schedules", headers=_h(token), json=_weekly_body()).status_code == 201
+
+
+def test_duration_estimates_endpoint(api):
+    client, token = api["client"], api["token"]
+    r = client.get("/api/scan-duration-estimates", headers=_h(token))
+    assert r.status_code == 200
+    data = r.json()
+    est = data["estimates"]
+    # known depths present, with per-depth floors on a fresh DB (no history)
+    assert est["thorough"]["days"] == 3 and est["thorough"]["source"] == "default"
+    assert est["danger"]["days"] == 3
+    assert est["standard"]["days"] == 1 and est["recon"]["days"] == 1
+    assert isinstance(data["max_parallel_scans"], int)
+
+
+def test_duration_estimate_in_planner_item(api):
+    client, token = api["client"], api["token"]
+    client.post("/api/schedules", headers=_h(token),
+                json=_once_body(depth="danger", run_at="2027-07-04T02:00:00Z"))
+    occ = client.get("/api/planner?year=2027", headers=_h(token)).json()["occurrences"]
+    danger = [o for o in occ if o["depth"] == "danger"]
+    assert danger and danger[0]["est_days"] == 3
+
+
+# ── notes + knowledge-vault (source) carried on a schedule ────────────────────
+
+def test_schedule_persists_notes(api):
+    client, token = api["client"], api["token"]
+    created = client.post("/api/schedules", headers=_h(token),
+                          json=_once_body(notes="test acct bob@a.test; focus checkout")).json()
+    assert created["payload"]["notes"] == "test acct bob@a.test; focus checkout"
+    # edit the notes in place
+    r = client.patch(f"/api/schedules/{created['id']}", headers=_h(token),
+                     json={"notes": "new notes"})
+    assert r.status_code == 200
+    assert r.json()["schedule"]["payload"]["notes"] == "new notes"
+    # clearing the notes (empty) drops them
+    r2 = client.patch(f"/api/schedules/{created['id']}", headers=_h(token), json={"notes": ""})
+    assert "notes" not in r2.json()["schedule"]["payload"]
+
+
+def test_schedule_rejects_overlong_notes(api):
+    client, token = api["client"], api["token"]
+    assert client.post("/api/schedules", headers=_h(token),
+                       json=_once_body(notes="x" * 100000)).status_code == 400

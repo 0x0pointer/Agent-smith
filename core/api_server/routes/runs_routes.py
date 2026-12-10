@@ -99,6 +99,9 @@ async def api_create_run(request: Request) -> JSONResponse:
         # orchestrator's fixed plain-language reasons (never process output).
         _LOG.warning("runs route create: worker did not start: %s", exc.public)
         return JSONResponse({"error": exc.public}, status_code=502)
+    except orchestrator.AtCapacityError as exc:
+        # Max-parallel-scans cap reached — a plain operator message, not a failure.
+        return JSONResponse({"error": str(exc)}, status_code=429)
     except ValueError as exc:
         # A fixed message per validation rule — never the exception text itself.
         return JSONResponse({"error": orchestrator.public_validation_error(exc)}, status_code=400)
@@ -147,6 +150,15 @@ def _public_resume_result(result: dict) -> dict:
 
 def _may_access_run(request: Request, run_id: str) -> bool:
     return getattr(request.state, "role", "") == "operator" or getattr(request.state, "run_id", "") == run_id
+
+
+def _run_workdir(run_id: str):
+    """The run's contained workdir. Raises orchestrator.UnsafeRunPath on a crafted id."""
+    from core import db as _db
+
+    repo = _db.get_repository()
+    recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
+    return orchestrator._contained_workdir(run_id, recorded)
 
 
 # ── Per-run Human-Intervention (HIR) render + respond ─────────────────────────
@@ -393,3 +405,34 @@ async def api_delete_run(run_id: str, request: Request) -> JSONResponse:
     except RuntimeError as exc:
         return _service_unavailable("delete", exc)
     return JSONResponse({"ok": True, "run_id": str(result.get("run_id") or run_id)})
+
+
+# ── Report ────────────────────────────────────────────────────────────────────
+# A deterministic report for a finished run (no agent, no tokens): a styled,
+# self-contained HTML report straight from findings.json — Print-to-PDF in the
+# browser makes a PDF. The dashboard shows the button only on a finished run.
+@router.get("/api/runs/{run_id}/report")
+async def api_run_report(run_id: str, request: Request):
+    """Instant, dependency-free HTML pentest report for a run (operator or run token)."""
+    if not _may_access_run(request, run_id):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    from fastapi.responses import HTMLResponse
+    from core import reporting
+
+    try:
+        workdir = _run_workdir(run_id)
+    except orchestrator.UnsafeRunPath:
+        return JSONResponse({"error": "run not found"}, status_code=404)
+    try:
+        html = await asyncio.to_thread(reporting.build_report_html, run_id, workdir)
+        filename = reporting.report_filename(run_id, workdir)
+    except Exception as exc:  # report generation must never 500 the dashboard
+        # Sanitise the user-supplied run_id before logging (CWE-117 log injection):
+        # sanitize_run_id restricts it to [a-z0-9-], so CR/LF cannot forge log lines.
+        _LOG.exception("report generation failed for %s: %s",
+                       _run_context.sanitize_run_id(run_id), exc)
+        return JSONResponse({"error": "report generation failed"}, status_code=500)
+    headers = {}
+    if str(request.query_params.get("download") or "").lower() in ("1", "true", "yes"):
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return HTMLResponse(content=html, headers=headers)

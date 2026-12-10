@@ -30,6 +30,9 @@
         <span class="sch-lg"><span class="sch-d source"></span>Source / automated</span>
         <span class="sch-lg"><span class="sch-d running"></span>Running</span>
         <span class="sch-lg"><span class="sch-d skipped"></span>Skipped</span>
+        <span class="sch-lg"><span class="sch-cap-sw ok"></span><span id="sch-cap-ok-lbl">Room</span></span>
+        <span class="sch-lg"><span class="sch-cap-sw warn"></span>Filling up</span>
+        <span class="sch-lg"><span class="sch-cap-sw full"></span>Full</span>
       </div>
     </div>
     <div class="sch-year-grid" id="sch-year-grid"><div class="empty-placeholder">Loading…</div></div>
@@ -41,6 +44,11 @@
       <button class="btn btn-sm btn-ghost" onclick="schShiftMonth(-1)" aria-label="Previous month">‹</button>
       <h3 id="sch-month-title">—</h3>
       <button class="btn btn-sm btn-ghost" onclick="schShiftMonth(1)" aria-label="Next month">›</button>
+    </div>
+    <div class="sch-legend" style="justify-content:center;margin:0 0 0.5rem">
+      <span class="sch-lg"><span class="sch-cap-sw ok"></span><span id="sch-cap-ok-lbl-m">Room for another scan</span></span>
+      <span class="sch-lg"><span class="sch-cap-sw warn"></span>Filling up (2+ but not full)</span>
+      <span class="sch-lg"><span class="sch-cap-sw full"></span>Full for that day</span>
     </div>
     <div class="sch-mgrid" id="sch-month-grid"></div>
   </div>
@@ -88,12 +96,13 @@
           </div>
         </div></div>
       <div class="sch-field"><label for="sch-f-depth">Depth</label>
-        <select id="sch-f-depth">
+        <select id="sch-f-depth" onchange="_schUpdateEstimateHint()">
           <option value="recon">Recon</option>
           <option value="standard" selected>Standard</option>
           <option value="thorough">Thorough · runs until you stop it</option>
           <option value="danger">Danger · thorough + internal hosts</option>
-        </select></div>
+        </select>
+        <span class="sch-hint" id="sch-depth-est"></span></div>
       <div class="sch-field"><label for="sch-f-client">Platform</label>
         <select id="sch-f-client" onchange="_schFillModels(this.value)">
           <option value="">Server default</option>
@@ -113,6 +122,13 @@
         <input id="sch-f-time" placeholder="unlimited" inputmode="numeric"></div>
       <div class="sch-field full"><label for="sch-f-label">Label <span class="sch-hint">(optional)</span></label>
         <input id="sch-f-label" placeholder="e.g. pre-release regression"></div>
+
+      <div class="sch-field full"><label for="sch-f-notes">Notes for Smith <span class="sch-hint">(optional — test creds, focus areas, things to avoid)</span></label>
+        <textarea id="sch-f-notes" rows="3" maxlength="4000"
+          placeholder="e.g. test account user@example.com / its password; focus on the checkout flow; do not submit the contact form"></textarea></div>
+      <div class="sch-field full"><label for="sch-f-source">Knowledge vault <span class="sch-hint">(optional — Smith searches it during the scan and writes back what it learns)</span></label>
+        <select id="sch-f-source"><option value="">None</option></select>
+        <span class="sch-hint" id="sch-f-source-hint"></span></div>
 
       <div class="sch-field full"><label>Schedule</label>
         <div class="sch-seg" id="sch-seg">

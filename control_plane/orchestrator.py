@@ -45,6 +45,39 @@ class RunIdCollisionError(RuntimeError):
     pass
 
 
+class AtCapacityError(RuntimeError):
+    """create_run was refused because the max-parallel-scans cap is already met.
+
+    The message is plain-language and safe to show the operator; the New Scan POST
+    turns it into a 429 and the scheduler defers the occurrence instead of failing it.
+    """
+
+
+def _max_parallel_scans() -> int:
+    """The global cap on concurrently-running scans (New Scan + scheduler share it).
+
+    ``SMITH_MAX_PARALLEL_SCANS`` is the setting; the legacy
+    ``SMITH_SCHEDULER_MAX_CONCURRENT`` is honoured as a fallback. Default 3."""
+    for key in ("SMITH_MAX_PARALLEL_SCANS", "SMITH_SCHEDULER_MAX_CONCURRENT"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            try:
+                return max(1, int(raw))
+            except ValueError:
+                pass
+    return 3
+
+
+def _count_active_runs() -> int:
+    """How many scans are live right now (status in _ACTIVE_STATUSES) — every run,
+    manual or scheduled, so the cap is truly global. Best-effort: a DB hiccup → 0."""
+    try:
+        return sum(1 for r in (_db.list_runs() or [])
+                   if str((r or {}).get("status") or "").lower() in _ACTIVE_STATUSES)
+    except Exception:
+        return 0
+
+
 class WorkerStartError(RuntimeError):
     """The scan's agent could not be started or died at once.
 
@@ -1223,6 +1256,16 @@ def create_run(payload: object) -> dict:
     repo = _db.get_repository()
     if repo is None:
         raise RuntimeError("database unavailable")
+
+    # Global parallel-scans cap (New Scan + scheduler share it). The scheduler
+    # pre-gates and defers, so this mainly stops a manual New Scan from exceeding it.
+    cap = _max_parallel_scans()
+    active = _count_active_runs()
+    if active >= cap:
+        raise AtCapacityError(
+            f"At capacity: {active} scan{'s' if active != 1 else ''} already running "
+            f"(max {cap}). Stop a running scan, or raise “Max parallel scans” in Settings."
+        )
 
     run_id = ""
     workdir = Path()

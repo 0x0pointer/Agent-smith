@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from control_plane import orchestrator
 from core import dashboard_auth
 from core import db as _db
-from core.scheduling import recurrence
+from core.scheduling import duration, recurrence
 from core.scheduling.recurrence import RecurrenceError
 
 from ._common import router
@@ -133,6 +133,59 @@ def _build_schedule(body: dict, producer: str, subject: str, status: str = "acti
     return sched
 
 
+def _schedule_depth(sched: dict) -> str:
+    return str((sched.get("payload") or {}).get("depth") or "standard").strip() or "standard"
+
+
+def _occupied_days(run_at, est_days: int) -> list:
+    """The calendar days a scan starting on ``run_at`` reserves: [day, day+est-1]."""
+    day = run_at.date()
+    return [day + timedelta(days=i) for i in range(max(1, est_days))]
+
+
+def _day_cap_error(repo, sched: dict, exclude_id: str = "") -> str:
+    """Per-day planning cap, duration-aware. A scan reserves a capacity slot on EVERY
+    day it is expected to span (its depth's estimated duration), not just its start
+    day — so a 3-day thorough scan on Monday counts against Mon/Tue/Wed. The day is
+    "full" when the scans overlapping it reach ``max_parallel_scans``. Returns an
+    operator message when any day in the candidate's span is already full, else ''.
+    Only one-off ('once') schedules are capped — a recurring rule is one/day by nature.
+    """
+    if str(sched.get("schedule_kind") or "once") != "once":
+        return ""
+    run_at = recurrence.parse_dt(sched.get("run_at"))
+    if run_at is None:
+        return ""
+    cap = orchestrator._max_parallel_scans()
+    stats = duration.duration_stats(repo)
+    cand_days = duration.estimate_days(_schedule_depth(sched), stats=stats)
+    cand_window = set(_occupied_days(run_at, cand_days))
+
+    # Tally how many existing one-off scans already overlap each day.
+    load: dict = {}
+    for s in repo.list_schedules(status="active"):
+        if str(s.get("id") or "") == exclude_id:
+            continue
+        if str(s.get("schedule_kind") or "once") != "once":
+            continue
+        other = recurrence.parse_dt(s.get("run_at"))
+        if other is None:
+            continue
+        for d in _occupied_days(other, duration.estimate_days(_schedule_depth(s), stats=stats)):
+            load[d] = load.get(d, 0) + 1
+
+    full = sorted(d for d in cand_window if load.get(d, 0) >= cap)
+    if full:
+        day = full[0]
+        n = load[day]
+        span = (f"This {cand_days}-day {_schedule_depth(sched)} scan would overlap it."
+                if cand_days > 1 else "")
+        return (f"That day is full: {n} scan{'s' if n != 1 else ''} already running on "
+                f"{day.isoformat()} (max {cap} in parallel). {span} Pick another day, or raise "
+                f"“Max parallel scans” in Settings.").replace("  ", " ")
+    return ""
+
+
 def _set_next_fire(repo, sched: dict) -> dict:
     """Compute + persist next_fire_at for a freshly created/updated schedule."""
     try:
@@ -168,7 +221,7 @@ def _edit_payload_timing(repo, sched: dict, body: dict):
     success or a JSONResponse(400) on bad input. Powers PATCH's full edit and
     'move to another day' (change run_at), and editing a proposal before accepting."""
     scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
-                 "skills", "max_cost_usd", "max_time_minutes", "source")
+                 "skills", "max_cost_usd", "max_time_minutes", "source", "notes")
     existing = dict(sched.get("payload") or {})
     reason = existing.pop("proposal_reason", "")
     merged = dict(existing)
@@ -230,6 +283,9 @@ async def api_create_schedule(request: Request) -> JSONResponse:
     except (ValueError, RecurrenceError) as exc:
         _log.info("schedule create rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
+    day_full = _day_cap_error(repo, sched)
+    if day_full:
+        return JSONResponse({"error": day_full}, status_code=409)
     created = repo.create_schedule(sched)
     return JSONResponse(_public(_set_next_fire(repo, created)), status_code=201)
 
@@ -268,9 +324,18 @@ async def api_patch_schedule(sched_id: str, request: Request) -> JSONResponse:
         return JSONResponse({"error": "request body must be an object"}, status_code=400)
 
     scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
-                 "skills", "max_cost_usd", "max_time_minutes", "source")
+                 "skills", "max_cost_usd", "max_time_minutes", "source", "notes")
     rebuilt = any(k in body for k in ("schedule_kind", "run_at", "recurrence", *scan_keys))
     if rebuilt:
+        # Per-day planning cap on a move/edit: don't let it land this scan on a full
+        # day. Carry the effective depth so the span (duration estimate) is right.
+        eff_depth = body.get("depth") or (sched.get("payload") or {}).get("depth") or "standard"
+        probe = {"schedule_kind": str(body.get("schedule_kind") or sched.get("schedule_kind") or "once"),
+                 "run_at": body.get("run_at") or sched.get("run_at") or "",
+                 "payload": {"depth": eff_depth}}
+        day_full = _day_cap_error(repo, probe, exclude_id=sched_id)
+        if day_full:
+            return JSONResponse({"error": day_full}, status_code=409)
         err = _edit_payload_timing(repo, sched, body)
         if err is not None:
             return err
@@ -412,9 +477,11 @@ async def api_planner(request: Request) -> JSONResponse:
     by_key = {(o["schedule_id"], o["scheduled_for"]): o for o in persisted}
     emitted: set = set()
     out: list[dict] = []
+    dur_stats = duration.duration_stats(repo)
 
     def _item(sched, when_iso, occ):
         payload = sched.get("payload") or {}
+        depth = payload.get("depth", "")
         status = occ["status"] if occ else None
         if status is None:
             when = recurrence.parse_dt(when_iso)
@@ -430,7 +497,8 @@ async def api_planner(request: Request) -> JSONResponse:
             "producer": sched.get("producer", "operator"),
             "label": sched.get("label", ""),
             "target": payload.get("target", ""),
-            "depth": payload.get("depth", ""),
+            "depth": depth,
+            "est_days": duration.estimate_days(depth, stats=dur_stats),
             "schedule_kind": sched.get("schedule_kind", "once"),
         }
 
@@ -461,6 +529,22 @@ async def api_planner(request: Request) -> JSONResponse:
 
     out.sort(key=lambda x: x["scheduled_for"])
     return JSONResponse({"year": year, "occurrences": out[:_PLANNER_MAX]})
+
+
+@router.get("/api/scan-duration-estimates")
+async def api_duration_estimates(request: Request) -> JSONResponse:
+    """Per-depth estimated scan span (days) used by the planner's capacity cap —
+    learned from completed-run wall-clock, with a static fallback. Lets the New
+    schedule form show "thorough ≈ 2 days (from 7 past scans)"."""
+    if _role(request) != "operator":
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    repo = _repo()
+    if repo is None:
+        return _unavailable()
+    return JSONResponse({
+        "estimates": duration.duration_stats(repo),
+        "max_parallel_scans": orchestrator._max_parallel_scans(),
+    })
 
 
 # ── producer tokens (operator mints/revokes) ─────────────────────────────────────

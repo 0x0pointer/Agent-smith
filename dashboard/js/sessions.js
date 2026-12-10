@@ -287,6 +287,28 @@ async function resumeRun(runId, btn) {
   }
 }
 
+// ── Reports (finished runs only) ─────────────────────────────────────────────
+// Instant report: fetch the self-contained HTML (the fetch wrapper attaches the
+// operator token) and open it as a blob in a new tab — print-to-PDF ready.
+async function openRunReport(runId, btn) {
+  if (!runId) return;
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Building…'; }
+  try {
+    const r = await fetch('/api/runs/' + encodeURIComponent(runId) + '/report', { headers: _headersFor(_operatorToken()) });
+    if (!r.ok) throw new Error(String(r.status));
+    const html = await r.text();
+    const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+    const w = window.open(url, '_blank');
+    if (!w && typeof _notify === 'function') _notify('Pop-up blocked', 'Allow pop-ups for this page, then click Report again.');
+    setTimeout(() => URL.revokeObjectURL(url), 120000);
+  } catch (e) {
+    if (typeof _notify === 'function') _notify('Could not build the report', 'The server may be busy, or the scan has no findings. Try again.');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig || 'Report'; }
+  }
+}
+
 // ── New Scan dialog ──────────────────────────────────────────────────────────
 let _startRunBusy = false;
 
@@ -323,6 +345,10 @@ function _startRunError(httpStatus, data) {
   }
   if (httpStatus === 503) {
     return 'The control plane database is not running. Start it with `smith start`, then try again.';
+  }
+  if (httpStatus === 429) {
+    return (data && data.error) ||
+      'At capacity — the maximum number of parallel scans is already running. Stop one, or raise “Max parallel scans” in Settings.';
   }
   const friendly = {
     'code folder not found': 'The source code folder was not found on this computer. Go back to Details and check it.',
@@ -549,6 +575,11 @@ function _renderRuns(rows, total) {
     const resumeBtn = canResume
       ? `<button type="button" class="runs-resume-btn" data-action="resume-run" data-run-id="${_sessEsc(r.run_id)}" title="Resume this scan">Resume</button>`
       : '';
+    // Report: only for finished runs (they have findings to report; a running scan does not yet).
+    const canReport = !isLocal && _FINISHED_RUN_STATUSES.has(st);
+    const reportBtns = canReport
+      ? `<button type="button" class="runs-report-btn" data-action="report-run" data-run-id="${_sessEsc(r.run_id)}" title="Open an instant report (print to PDF from the browser)">Report</button>`
+      : '';
     return `<tr class="sess-row${isSel ? ' sess-new' : ''}" data-run-id="${_sessEsc(r.run_id)}" title="Open this scan">
       <td class="runs-target">${_sessEsc(r.target || '—')}${isSel ? ' <span class="badge-cur">OPEN</span>' : ''}</td>
       <td><span class="sess-status sess-${_sessEsc(st)}">${_sessEsc(st)}</span></td>
@@ -558,7 +589,7 @@ function _renderRuns(rows, total) {
       <td class="runs-type">${_scanTypeCell(r)}</td>
       <td title="${_sessEsc(started.title)}">${_sessEsc(started.text)}</td>
       <td class="sess-id">${_sessEsc(r.run_id || '')}</td>
-      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button>${resumeBtn}${removeBtn}</td>
+      <td class="runs-actions"><button type="button" class="runs-select-btn" data-run-id="${_sessEsc(r.run_id)}">Open</button>${reportBtns}${resumeBtn}${removeBtn}</td>
     </tr>`;
   }).join('');
   out.innerHTML = `<table class="sessions-table">
@@ -589,6 +620,10 @@ function _scanTypeCell(r) {
 // Runs we treat as live (mirror of orchestrator._ACTIVE_STATUSES).
 const _ACTIVE_RUN_STATUSES = new Set(['running', 'starting', 'intervention_required']);
 function _isActiveRun(r) { return _ACTIVE_RUN_STATUSES.has(_runStatus(r)); }
+
+// Finished (terminal) runs: a scan has ended and so has findings to report. The
+// "Report" buttons only show for these — a running scan has nothing final yet.
+const _FINISHED_RUN_STATUSES = new Set(['complete', 'stopped', 'limit_reached', 'incomplete_with_unresolved_blockers']);
 
 // Top-bar scan switcher (#3): only ACTIVE scans, newest first — plus whatever run
 // is currently open, so the control always matches the view. Finished/stopped scans
@@ -732,7 +767,14 @@ async function _loadSources() {
   const keep = sel.value;
   sel.innerHTML = '<option value="">None</option>' + sources.map(s =>
     `<option value="${_sessEsc(s.name)}">${_sessEsc(s.name)}</option>`).join('');
-  if (sources.some(s => s.name === keep)) sel.value = keep;
+  if (sources.some(s => s.name === keep)) {
+    sel.value = keep;
+  } else if (sources.length) {
+    // Default to an existing vault (a ready one preferred) so a scan reuses accumulated
+    // knowledge by default; "None" opts out.
+    const pick = sources.find(s => s.ready) || sources[0];
+    sel.value = pick.name;
+  }
   if (hint) hint.textContent = sources.length ? '' : 'No Sources are registered yet. Add one to sources.yaml to use this.';
 }
 
@@ -820,6 +862,8 @@ function _initScansTab() {
     if (rm) { ev.stopPropagation(); removeRun(rm.getAttribute('data-run-id'), rm); return; }
     const rs = t.closest && t.closest('[data-action="resume-run"]');
     if (rs) { ev.stopPropagation(); resumeRun(rs.getAttribute('data-run-id'), rs); return; }
+    const rp = t.closest && t.closest('[data-action="report-run"]');
+    if (rp) { ev.stopPropagation(); openRunReport(rp.getAttribute('data-run-id'), rp); return; }
     const row = t.closest && t.closest('[data-run-id]');
     if (row) selectRun(row.getAttribute('data-run-id'), { tab: 'findings' });
   });

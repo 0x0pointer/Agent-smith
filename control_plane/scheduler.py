@@ -47,8 +47,11 @@ def _int_env(name: str, default: int) -> int:
 
 
 def _cfg() -> tuple[int, int, int]:
+    # The concurrency cap is the GLOBAL max-parallel-scans setting, shared with New
+    # Scan — so manual and scheduled runs together never exceed it.
+    from control_plane import orchestrator
     return (
-        max(1, _int_env("SMITH_SCHEDULER_MAX_CONCURRENT", 2)),
+        orchestrator._max_parallel_scans(),
         max(0, _int_env("SMITH_SCHEDULER_GRACE_SECONDS", 7200)),
         max(1, _int_env("SMITH_SCHEDULER_HORIZON_DAYS", 120)),
     )
@@ -131,7 +134,7 @@ def _fire(repo, now: datetime, max_conc: int, grace_default: int) -> None:
     from control_plane import orchestrator
 
     now_iso = now.isoformat()
-    active = repo.count_scheduler_active_runs()
+    active = orchestrator._count_active_runs()   # GLOBAL live runs (manual + scheduled)
     for occ in repo.due_occurrences(now_iso):
         sch = repo.get_schedule(occ["schedule_id"])
         if sch is None or sch.get("status") != "active":
@@ -151,6 +154,10 @@ def _fire(repo, now: datetime, max_conc: int, grace_default: int) -> None:
             payload["producer"] = "scheduler"
             payload["scheduled_occurrence_id"] = occ["id"]
             run = orchestrator.create_run(payload)
+        except orchestrator.AtCapacityError:
+            # Capacity filled between the pre-check and create_run — defer, don't fail.
+            repo.set_occurrence(occ["id"], status="scheduled")
+            break
         except Exception as exc:                  # noqa: BLE001 — never let one bad launch stall the rest
             _log.exception("scheduler: create_run failed for occurrence %s", occ["id"])
             repo.set_occurrence(occ["id"], status="failed",
