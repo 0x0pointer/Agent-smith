@@ -1167,15 +1167,36 @@ def test_advance_phase_no_running_scan():
     assert core.session.advance_phase()["ok"] is False   # nothing started
 
 
-def test_maybe_advance_phase_never_auto_advances(monkeypatch):
-    # Even when the phase LOOKS saturated, maybe_advance_phase must NOT change scan_phase —
-    # phases are operator-gated now. It returns None and only records the advisory hint.
+def test_maybe_advance_phase_auto_advances_on_saturation(monkeypatch):
+    # When the current phase is saturated, maybe_advance_phase auto-advances scan_phase and
+    # returns the new phase — so an autonomous run digs A→B→C instead of stalling in Phase A.
+    core.session.start("example.com")
+    from core.session import phases as ph
+    monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
+    assert core.session.maybe_advance_phase() == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"             # advanced
+    assert core.session.get().get("phase_advice") is None             # hint cleared on advance
+
+
+def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
+    # Nothing saturated → no advance, only the advisory hint is (not) recorded.
+    core.session.start("example.com")
+    from core.session import phases as ph
+    monkeypatch.setattr(ph, "next_phase", lambda *a, **k: None)
+    assert core.session.maybe_advance_phase() is None
+    assert core.session.get()["scan_phase"] == "exploit"             # unchanged
+
+
+def test_maybe_advance_phase_operator_gated_optout(monkeypatch):
+    # SMITH_OPERATOR_GATED_PHASES=1 restores the old operator-only behavior: no auto-advance,
+    # just the advisory hint for the dashboard.
+    monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
     assert core.session.maybe_advance_phase() is None
-    assert core.session.get()["scan_phase"] == "exploit"              # unchanged — no auto-advance
-    assert core.session.get().get("phase_advice") == "coverage"       # advisory recorded
+    assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
+    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
 
 
 # ---------------------------------------------------------------------------
