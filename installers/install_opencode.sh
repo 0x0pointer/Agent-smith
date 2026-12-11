@@ -32,18 +32,95 @@ esac
 SYSTEMD_UNIT="agent-smith-mcp.service"
 SYSTEMD_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-# ── Colours ──────────────────────────────────────────────────────────────────
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; NC='\033[0m'
-ok()   { echo -e "${GREEN}✓${NC} $*"; }
-warn() { echo -e "${YELLOW}⚠${NC}  $*"; }
-die()  { echo -e "${RED}✗${NC} $*"; exit 1; }
+# ── Non-interactive mode ──────────────────────────────────────────────────────
+# `--yes` / `-y` (or SMITH_INSTALL_YES=1) takes every prompt's default, so the
+# whole install can run unattended — e.g. in CI or `curl ... | bash -s -- --yes`.
+ASSUME_YES="${SMITH_INSTALL_YES:-0}"
+for _arg in "$@"; do
+    case "$_arg" in
+        -y|--yes) ASSUME_YES=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--yes]"
+            echo "  --yes, -y   non-interactive; accept all defaults"
+            exit 0 ;;
+    esac
+done
+
+# ── Colours & status helpers ──────────────────────────────────────────────────
+if [ -t 1 ]; then
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'; BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+else
+    RED=''; GREEN=''; YELLOW=''; BLUE=''; BOLD=''; DIM=''; NC=''
+fi
+ok()   { echo -e "  ${GREEN}✓${NC} $*"; }
+warn() { echo -e "  ${YELLOW}⚠${NC} $*"; }
+info() { echo -e "  ${DIM}$*${NC}"; }
+die()  { echo -e "  ${RED}✗ $*${NC}"; exit 1; }
+
+# ── Progress: a [k/N] step counter for the whole install ──────────────────────
+STEP=0
+TOTAL_STEPS=9
+step() {
+    STEP=$((STEP + 1))
+    echo ""
+    echo -e "${BOLD}${BLUE}[${STEP}/${TOTAL_STEPS}]${NC} ${BOLD}$*${NC}"
+}
+
+# ── Spinner: show a live spinner + elapsed time for a long, quiet command ──────
+# run_spin "message" LOGFILE cmd args...  → streams the command's output to
+# LOGFILE (keeping the terminal clean), shows "⠹ message (12s)" while it runs,
+# and returns the command's own exit status. Off a TTY it just runs the command.
+_SPIN=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+run_spin() {
+    local msg="$1" logf="$2"; shift 2
+    if [ ! -t 1 ]; then
+        echo "  → ${msg}…"
+        if "$@" >"$logf" 2>&1; then return 0; else return $?; fi
+    fi
+    "$@" >"$logf" 2>&1 &
+    local pid=$! start=$SECONDS i=0 rc
+    tput civis 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null; do
+        printf "\r\033[K  ${BLUE}%s${NC} %s  ${DIM}(%ds)${NC}" \
+            "${_SPIN[$i]}" "$msg" "$((SECONDS - start))"
+        i=$(( (i + 1) % ${#_SPIN[@]} ))
+        sleep 0.1
+    done
+    if wait "$pid"; then rc=0; else rc=$?; fi
+    tput cnorm 2>/dev/null || true
+    printf "\r\033[K"
+    return "$rc"
+}
+
+# ── Prompt: honour --yes, read from the real terminal, default on empty ───────
+ask() {
+    local prompt="$1" def="${2:-Y}" ans hint
+    if [ "$ASSUME_YES" = 1 ]; then
+        [ "$def" = "Y" ] && echo "y" || echo "n"
+        return
+    fi
+    [ "$def" = "Y" ] && hint="Y/n" || hint="y/N"
+    printf "  %s [%s]: " "$prompt" "$hint" > /dev/tty 2>/dev/null || printf "  %s [%s]: " "$prompt" "$hint"
+    IFS= read -r ans < /dev/tty 2>/dev/null || ans=""
+    ans="${ans:-$def}"
+    [[ "$ans" =~ ^[Yy]$ ]] && echo "y" || echo "n"
+}
+
+# ── mktemp helper (trailing X's work on both BSD and GNU) ─────────────────────
+_mktmp() {
+    local tag="$1" tdir="${TMPDIR:-/tmp}"; tdir="${tdir%/}"
+    mktemp "${tdir}/agent-smith-${tag}-XXXXXX" 2>/dev/null \
+        || echo "${tdir}/agent-smith-${tag}.$$"
+}
 
 echo ""
-echo "  pentest-agent installer (opencode)"
-echo "  ===================================="
-echo ""
+echo -e "  ${BOLD}pentest-agent installer (opencode)${NC}"
+echo -e "  ${DIM}==================================${NC}"
+[ "$ASSUME_YES" = 1 ] && info "non-interactive mode (--yes): accepting all defaults"
 
-# ── Prerequisites ─────────────────────────────────────────────────────────────
+# ── [1/9] Prerequisites ───────────────────────────────────────────────────────
+step "Checking prerequisites"
 if ! command -v docker >/dev/null 2>&1; then
     if [[ "$OS_KIND" == "linux" ]]; then
         die "docker not found — install Docker Engine: https://docs.docker.com/engine/install/ (then: sudo usermod -aG docker \"$USER\" && newgrp docker)"
@@ -53,28 +130,48 @@ fi
 command -v poetry   >/dev/null 2>&1 || die "poetry not found — install with: curl -sSL https://install.python-poetry.org | python3 -"
 command -v opencode >/dev/null 2>&1 || command -v opencode-cli >/dev/null 2>&1 || die "opencode not found — install from: https://opencode.ai"
 command -v node    >/dev/null 2>&1 || warn "node not found — Mermaid diagrams will render client-side (install Node.js v18+ for server-side pre-rendering)"
+docker info >/dev/null 2>&1 || warn "Docker daemon not reachable — start Docker Desktop, or image builds/pulls below will fail."
 
-ok "Prerequisites satisfied (docker, poetry, opencode)"
+ok "docker, poetry, opencode found"
 
-# ── Pull skills submodule ────────────────────────────────────────────────────
-echo ""
-echo "Updating skills submodule from upstream..."
-if git -C "$REPO_DIR" submodule update --init --recursive --remote skills; then
-    ok "Skills submodule updated to $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+# ── [2/9] Skills submodule ────────────────────────────────────────────────────
+# The upstream skills repo carries ~1,100 automation branches (fabro/*); a plain
+# `git submodule update --remote` prints a "* [new branch]" line for every one.
+# Route it through the spinner so that flood goes to a log, not the terminal.
+step "Updating skills from upstream"
+_SKILLS_LOG="$(_mktmp skills-update)"
+if run_spin "Fetching the latest skills" "$_SKILLS_LOG" \
+        git -C "$REPO_DIR" submodule update --init --recursive --remote skills; then
+    ok "Skills updated to $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+elif run_spin "Upstream unreachable — using the pinned commit" "$_SKILLS_LOG" \
+        git -C "$REPO_DIR" submodule update --init --recursive skills; then
+    warn "Could not reach upstream — checked out the pinned skills commit instead"
+    ok "Skills at pinned commit $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
 else
-    warn "Could not update skills from upstream — falling back to the pinned submodule commit"
-    git -C "$REPO_DIR" submodule update --init --recursive skills
-    ok "Skills submodule checked out at pinned commit $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+    warn "Skills submodule update failed. Log: $_SKILLS_LOG"
+    [ -s "$_SKILLS_LOG" ] && tail -8 "$_SKILLS_LOG" | sed 's/^/    /'
 fi
+rm -f "$_SKILLS_LOG"
 
-# ── Python dependencies ───────────────────────────────────────────────────────
-echo ""
-echo "Installing Python dependencies..."
-poetry -C "$REPO_DIR" install --no-interaction
+# ── [3/9] Python dependencies ─────────────────────────────────────────────────
+step "Installing Python dependencies"
+_POETRY_LOG="$(_mktmp poetry-install)"
+if run_spin "Resolving and installing with Poetry" "$_POETRY_LOG" \
+        poetry -C "$REPO_DIR" install --no-interaction; then
+    ok "Poetry dependencies installed"
+else
+    warn "Poetry install failed. Log: $_POETRY_LOG"
+    [ -s "$_POETRY_LOG" ] && tail -20 "$_POETRY_LOG" | sed 's/^/    /'
+    rm -f "$_POETRY_LOG"
+    die "Cannot continue without Python dependencies."
+fi
+rm -f "$_POETRY_LOG"
 
 # `smith` control-plane command (Poetry does not install it: package-mode=false).
 "$REPO_DIR/installers/install-smith-cli.sh"
-ok "Poetry dependencies installed"
+
+# ── [4/9] Start the MCP SSE server ────────────────────────────────────────────
+step "Starting the MCP server"
 
 # ── Disarm any existing launchd plist before restarting the MCP ──────────────
 # launchd's plist runs start-mcp-server.sh every 5 s under KeepAlive=true. If a
@@ -92,16 +189,20 @@ if [[ "$OS_KIND" == "macos" && -f "$PLIST_DST" ]]; then
     launchctl unload "$PLIST_DST" 2>/dev/null || true
 fi
 
-# ── Start MCP SSE daemon ──────────────────────────────────────────────────────
-echo ""
-echo "Starting MCP SSE server..."
+# Start MCP SSE daemon.
 chmod +x "$REPO_DIR/installers/start-mcp-server.sh"
-"$REPO_DIR/installers/start-mcp-server.sh" restart
-ok "MCP SSE server running on localhost:7778"
+_MCP_LOG="$(_mktmp mcp-start)"
+if run_spin "Bringing up the MCP SSE server on :7778" "$_MCP_LOG" \
+        "$REPO_DIR/installers/start-mcp-server.sh" restart; then
+    ok "MCP SSE server running on localhost:7778"
+else
+    warn "MCP server start reported a problem. Log: $_MCP_LOG"
+    [ -s "$_MCP_LOG" ] && tail -12 "$_MCP_LOG" | sed 's/^/    /'
+fi
+rm -f "$_MCP_LOG"
 
-# ── Register MCP server + instructions in opencode config ────────────────────
-echo ""
-echo "Registering pentest-agent MCP server (SSE) in opencode config..."
+# ── [5/9] Register the MCP server in opencode config ──────────────────────────
+step "Registering the MCP server in opencode config (SSE)"
 mkdir -p "$OPENCODE_CONFIG_DIR"
 
 # NOTE: the heredoc delimiter is QUOTED ('PYEOF') so bash does NOT expand the
@@ -293,12 +394,12 @@ ok "MCP server registered in $OPENCODE_CONFIG (transport: remote/SSE)"
 ok "CLAUDE.md added to global instructions"
 ok "Context-window safety set (compaction.reserved > model output; external dirs allowed)"
 
-# ── Install the auto-start supervisor (launchd on macOS, systemd on Linux) ───
+# ── [6/9] Auto-start supervisor (launchd on macOS, systemd on Linux) ──────────
 # PLIST_DST was set earlier (pre-disarm step); the unload is a no-op now but
 # keeps this section idempotent if someone runs it standalone.
-echo ""
+step "Setting up auto-start on login"
 if [[ "$OS_KIND" == "macos" ]]; then
-    echo "Installing launchd plist..."
+    info "Installing launchd plist…"
     PLIST_SRC="$REPO_DIR/installers/com.agent-smith.mcp-sse.plist"
     mkdir -p "$(dirname "$PLIST_DST")"
     sed "s|REPO_DIR|$REPO_DIR|g" "$PLIST_SRC" > "$PLIST_DST"
@@ -306,7 +407,7 @@ if [[ "$OS_KIND" == "macos" ]]; then
     launchctl load "$PLIST_DST"
     ok "launchd plist installed — MCP server auto-starts on login and restarts on crash"
 elif [[ "$OS_KIND" == "linux" ]]; then
-    echo "Installing systemd user unit..."
+    info "Installing systemd user unit…"
     # `systemctl --user` needs a live user D-Bus session. It is absent in some
     # containers, bare `ssh host cmd` invocations and minimal WSL distros — in
     # that case fall back to the self-managed nohup instance that
@@ -360,17 +461,13 @@ else
     warn "  $REPO_DIR/installers/start-mcp-server.sh restart"
 fi
 
-# ── Ask whether to overwrite existing skill files ────────────────────────────
-echo ""
+# ── [7/9] Skills, slash commands & recovery plugin ────────────────────────────
+step "Installing skills, commands & recovery plugin"
 _FORCE_SKILLS=false
 if ls "$OPENCODE_COMMANDS_DIR/"*.md >/dev/null 2>&1; then
-    printf "  Existing skill files found in %s.\n" "$OPENCODE_COMMANDS_DIR"
-    printf "  Overwrite with fresh copies from the repo? [Y/n]: "
-    IFS= read -r _overwrite_answer </dev/tty || true
-    echo ""
-    if [[ "${_overwrite_answer:-Y}" =~ ^[Yy]$ ]]; then
+    if [ "$(ask "Existing skill files found in $OPENCODE_COMMANDS_DIR — overwrite with fresh copies?" Y)" = "y" ]; then
         _FORCE_SKILLS=true
-        ok "Will overwrite existing skill files"
+        info "Overwriting existing skill files"
     else
         warn "Keeping existing skill files — skipping skill installation"
     fi
@@ -387,8 +484,7 @@ _cp() {
 }
 
 # ── Install compaction recovery plugin ──────────────────────────────────────
-echo ""
-echo "Installing compaction recovery plugin..."
+info "Installing the compaction recovery plugin…"
 mkdir -p "$OPENCODE_PLUGINS_DIR"
 rm -f "$OPENCODE_PLUGINS_DIR/opencode-pentest-recovery.mjs"
 cp "$REPO_DIR/installers/opencode-pentest-recovery.mjs" \
@@ -396,8 +492,7 @@ cp "$REPO_DIR/installers/opencode-pentest-recovery.mjs" \
 ok "Compaction recovery plugin installed (preserves scan state across context compaction)"
 
 # ── Install slash commands ────────────────────────────────────────────────────
-echo ""
-echo "Installing slash commands..."
+info "Installing slash commands…"
 mkdir -p "$OPENCODE_COMMANDS_DIR"
 
 # /pentester — top-level command
@@ -457,8 +552,7 @@ fi
 # We populate the canonical opencode location below. Smith can then call
 # `skill({name: "web-exploit"})` directly instead of bash + cat-ing the
 # file (the workaround pattern in older agent-smith versions).
-echo ""
-echo "Installing skills for opencode's agent-side skill() tool..."
+info "Installing agent-callable skills (opencode skill() tool)…"
 mkdir -p "$OPENCODE_SKILLS_DIR"
 _AGENT_SKILL_OK=0
 _install_agent_skill() {
@@ -500,8 +594,7 @@ done < <(find "$REPO_DIR/skills" -mindepth 2 -maxdepth 3 -name SKILL.md -not -pa
 ok "$_AGENT_SKILL_OK agent-callable skills installed in $OPENCODE_SKILLS_DIR"
 
 # ── Install skill reference files (lazy-loaded support material) ─────────────
-echo ""
-echo "Installing skill reference files..."
+info "Installing skill reference files…"
 _REF_OK=0
 while IFS= read -r _refs_src; do
     [ -d "$_refs_src" ] || continue
@@ -517,10 +610,11 @@ while IFS= read -r _refs_src; do
 done < <(find "$REPO_DIR/skills" -mindepth 2 -maxdepth 3 -type d -name refs 2>/dev/null)
 ok "$_REF_OK skill reference directories installed"
 
-# ── .env file setup (runtime config is done in the dashboard Settings tab) ────
+# ── [8/9] Configuration ───────────────────────────────────────────────────────
 # Alert channels, OOB backend, Garak scoring keys and the Smith agent's model
 # billing are all configured from the dashboard now — not prompted here. We only
 # make sure .env exists; sensible defaults apply until you set them in Settings.
+step "Applying configuration"
 ENV_FILE="$REPO_DIR/.env"
 if [ ! -f "$ENV_FILE" ] && [ -f "$REPO_DIR/.env.example" ]; then
     cp "$REPO_DIR/.env.example" "$ENV_FILE"
@@ -528,40 +622,55 @@ else
     touch "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
+ok ".env ready (chmod 600)"
+info "Alerts, OOB callbacks, AI-scoring keys and model billing are set in the"
+info "dashboard Settings tab (smith start → :7777 → gear, bottom-left), any time."
 
-echo ""
-echo "  Alert channels, out-of-band callbacks, AI red-team scoring keys and the"
-echo "  Smith agent's model billing are now configured in the dashboard, not here."
-echo "  Open it (smith start → :7777) → Settings (gear, bottom-left) to set them up."
-echo ""
+# ── [9/9] Docker images ───────────────────────────────────────────────────────
+step "Setting up Docker images (optional)"
 
-# ── Docker images ─────────────────────────────────────────────────────────────
-echo ""
-echo "  Docker images"
-echo "  ─────────────"
-echo ""
+# Scanner images to pre-pull. Derived from the PINNED @sha256 digests the runners
+# actually use (tools/<name>.py) — so the warm cache matches runtime exactly and
+# can't drift. The old list pulled floating ":latest" tags, which warmed a
+# DIFFERENT image than the pinned digest the runner loads (first use re-pulled
+# anyway) and is what flakily failed for httpx. Scoped to the lightweight scanners;
+# the built pentest-agent/* images and MobSF are excluded (they build / auto-pull).
+_SCANNER_RUNNERS=(nmap naabu httpx nuclei subfinder trufflehog)
+_SCANNER_IMAGES=()
+for _r in "${_SCANNER_RUNNERS[@]}"; do
+    _ref="$(grep -hoE '[a-z0-9]+([.-][a-z0-9]+)*(/[a-z0-9._-]+)*@sha256:[a-f0-9]{64}' \
+                "$REPO_DIR/tools/$_r.py" 2>/dev/null | head -1)"
+    [ -n "$_ref" ] && _SCANNER_IMAGES+=("$_ref")
+done
+if [ ${#_SCANNER_IMAGES[@]} -eq 0 ]; then
+    _SCANNER_IMAGES=(
+        "instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827"
+        "projectdiscovery/naabu@sha256:4b28540e4de8209ba5f499f704f43f6f780dfd5b19e97533d44053bfb309da5b"
+        "projectdiscovery/httpx@sha256:043677c2c4ec10d8ba5e01d82eb368a29f54348893a391b8e95b7119b41db292"
+        "projectdiscovery/nuclei@sha256:cd763beb886f99dbac2526847431059077d67cda77c51bfae73f45987cc5fd92"
+        "projectdiscovery/subfinder@sha256:5e62f2c278b6b32c957b8afd6bbefaed3e1ae0fd5b3c67a4d08eb15c65531399"
+        "trufflesecurity/trufflehog@sha256:d30c74906d19a1c7e3021d9d615e245bf159acece38bbc269c5dde9a8d775480"
+    )
+fi
 
-_SCANNER_IMAGES=(
-    "instrumentisto/nmap"
-    "projectdiscovery/naabu"
-    "projectdiscovery/httpx"
-    "projectdiscovery/nuclei"
-    "projectdiscovery/subfinder"
-    "semgrep/semgrep"
-    "trufflesecurity/trufflehog"
-)
-printf "  Pull lightweight scanner images? (~2 min) [Y/n]: "
-read -r _pull_answer || true
-if [[ "${_pull_answer:-Y}" =~ ^[Yy]$ ]]; then
-    for img in "${_SCANNER_IMAGES[@]}"; do
-        if docker pull "$img" >/dev/null 2>&1; then
-            ok "Pulled $img"
+if [ "$(ask "Pull the ${#_SCANNER_IMAGES[@]} pinned scanner images now? (~2 min)" Y)" = "y" ]; then
+    _pulled=0; _pull_failed=()
+    for _img in "${_SCANNER_IMAGES[@]}"; do
+        _name="${_img%@*}"; _name="${_name##*/}"
+        _plog="$(_mktmp pull-"$_name")"
+        if run_spin "Pulling $_name" "$_plog" docker pull "$_img"; then
+            ok "Pulled $_name"
+            _pulled=$((_pulled + 1))
         else
-            warn "Failed to pull $img (will auto-pull on first use)"
+            warn "Could not pull $_name (will auto-pull on first use)"
+            _pull_failed+=("$_name")
         fi
+        rm -f "$_plog"
     done
+    info "Pulled $_pulled/${#_SCANNER_IMAGES[@]} scanner images."
+    [ ${#_pull_failed[@]} -gt 0 ] && warn "Deferred to first use: ${_pull_failed[*]}"
 else
-    warn "Scanner image pull skipped — images will auto-pull on first use"
+    info "Scanner image pull skipped — images auto-pull on first use."
 fi
 
 echo ""
@@ -632,9 +741,7 @@ _build_image() {  # $1=label  $2=image tag  $3=context dir  $4..=extra docker bu
     return 1
 }
 
-printf "  Build Kali image? (required for most skills) [Y/n]: "
-read -r _kali_answer || true
-if [[ "${_kali_answer:-Y}" =~ ^[Yy]$ ]]; then
+if [ "$(ask "Build the Kali image? (required for most skills)" Y)" = "y" ]; then
     echo ""
     echo "  Choose Kali tool modules (core is always included). Build-time estimates"
     echo "  are approximate and depend on your network speed:"
@@ -648,17 +755,11 @@ if [[ "${_kali_answer:-Y}" =~ ^[Yy]$ ]]; then
     echo ""
     _kali_build_args=()
     _ask_kali_module() {  # $1=name  $2=build-arg  $3=default(Y|N)
-        local _def="$3" _ans _hint
-        [ "$_def" = "Y" ] && _hint="Y/n" || _hint="y/N"
-        printf "    Include %-7s module? [%s]: " "$1" "$_hint"
-        read -r _ans || true
-        _ans="${_ans:-$_def}"
-        if [[ "$_ans" =~ ^[Yy]$ ]]; then
+        if [ "$(ask "Include the $1 module?" "$3")" = "y" ]; then
             _kali_build_args+=(--build-arg "$2=1")
         else
             _kali_build_args+=(--build-arg "$2=0")
         fi
-        return 0
     }
     _ask_kali_module web    INSTALL_WEB    Y
     _ask_kali_module infra  INSTALL_INFRA  Y
@@ -673,9 +774,7 @@ fi
 
 echo ""
 
-printf "  Build Metasploit image? (~5 min — required for /metasploit skill) [Y/n]: "
-read -r _msf_answer || true
-if [[ "${_msf_answer:-Y}" =~ ^[Yy]$ ]]; then
+if [ "$(ask "Build the Metasploit image? (~5 min — for /metasploit)" Y)" = "y" ]; then
     echo "  Building pentest-agent/metasploit..."
     _build_image Metasploit pentest-agent/metasploit "$REPO_DIR/tools/metasploit/" || true
 else
@@ -687,9 +786,7 @@ echo ""
 # Garak image (build) — standalone LLM red-team scanner used by /ai-redteam.
 # Heavy (torch, ~6-7 GB). Optional here because it ALSO auto-builds on first
 # scan(tool="garak"); pre-build to avoid a ~5-min wait on first use.
-printf "  Build Garak image now? (~5 min — LLM red-team; else auto-builds on first use) [y/N]: "
-read -r _garak_answer || true
-if [[ "${_garak_answer:-N}" =~ ^[Yy]$ ]]; then
+if [ "$(ask "Build the Garak image now? (~5 min — LLM red-team; else auto-builds)" N)" = "y" ]; then
     echo "  Building pentest-agent/garak..."
     _build_image Garak pentest-agent/garak "$REPO_DIR/tools/garak/" || true
 else
@@ -726,4 +823,6 @@ echo ""
 echo "  To rebuild images after adding new skills:"
 echo "    docker build -t pentest-agent/kali-mcp $REPO_DIR/tools/kali/"
 echo "    docker build -t pentest-agent/metasploit $REPO_DIR/tools/metasploit/"
+echo ""
+info "Re-run non-interactively with:  $0 --yes"
 echo ""

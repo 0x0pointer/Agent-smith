@@ -1243,6 +1243,7 @@
       .sl-meta { grid-row: 1; justify-self: end; }
     }
 
+
     /* ══════════════════════════════════════════════════════════════════════════
        REDESIGN — left-rail shell + sticky status. Rules below intentionally
        override the legacy .tab-nav / .tab-btn / body layout via cascade order.
@@ -2558,6 +2559,10 @@
 .runs-summary { margin-bottom: var(--sp-2); }
 .runs-target { font-weight: 500; overflow-wrap: anywhere; }
 .runs-actions { text-align: right; white-space: nowrap; }
+/* The scans table can get wide (target + model + up to five action buttons incl.
+   Report / AI report); let it scroll inside its own box rather than be clipped by
+   the content area or push the page into a horizontal scroll. */
+#runs-output, #sessions-output { overflow-x: auto; }
 .runs-select-btn {
   background: none; border: 1px solid var(--border); color: var(--text-muted); border-radius: var(--r-sm);
   padding: 0.2rem 0.6rem; font-size: var(--fs-2xs); font-family: var(--font-mono); cursor: pointer;
@@ -2577,6 +2582,13 @@
 }
 .runs-resume-btn:hover:not(:disabled) { color: var(--green); border-color: var(--green); }
 .runs-resume-btn:disabled { opacity: 0.55; cursor: default; }
+.runs-report-btn {
+  background: none; border: 1px solid var(--border); color: var(--text-muted); border-radius: var(--r-sm);
+  padding: 0.2rem 0.6rem; margin-left: 0.4rem; font-size: var(--fs-2xs); font-family: var(--font-mono); cursor: pointer;
+  transition: color var(--dur), border-color var(--dur);
+}
+.runs-report-btn:hover:not(:disabled) { color: var(--purple); border-color: var(--purple); }
+.runs-report-btn:disabled { opacity: 0.55; cursor: default; }
 .sess-starting { color: var(--purple); }
 .sess-failed   { color: var(--sev-critical); }
 .sess-stopped  { color: var(--text-dim); }
@@ -2594,7 +2606,7 @@
 .scan-dialog-head h3 { font-family: var(--font-display); font-size: var(--fs-xl); font-weight: 600; color: var(--text); }
 .scan-dialog-close { background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: var(--fs-lg); padding: 0.2rem 0.4rem; }
 .scan-dialog-close:hover { color: var(--text); }
-.scan-field { display: flex; flex-direction: column; gap: 0.35rem; }
+.scan-field { display: flex; flex-direction: column; gap: 0.35rem; min-width: 0; }
 .scan-field > span { font-size: var(--fs-2xs); font-family: var(--font-mono); text-transform: uppercase;
   letter-spacing: 0.04em; color: var(--text-muted); }
 .scan-field > span em { text-transform: none; letter-spacing: 0; font-style: normal; color: var(--text-dim); margin-left: 0.4rem; }
@@ -2604,6 +2616,12 @@
   width: 100%; resize: vertical;
 }
 .scan-field input:focus, .scan-field select:focus, .scan-field textarea:focus { outline: 1px solid var(--green); border-color: var(--green); }
+/* A <select> takes its LONGEST option's width in Safari / iOS Safari / Firefox
+   (Chrome clamps it). A very long model-option label (e.g. a 100+ char opencode
+   name) then overflows the dialog and gives the whole popup a huge horizontal
+   scroller. min-width:0 lets the field shrink inside its grid/flex track; the
+   nowrap+ellipsis truncates the shown value instead of forcing width. */
+.scan-field select { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .scan-dialog-note { font-size: var(--fs-xs); color: var(--text-dim); margin: 0; }
 .scan-dialog-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-3); flex-wrap: wrap; }
 .scan-dialog-status { flex: 1 1 100%; font-size: var(--fs-sm); color: var(--text-muted); min-height: 1.1em; }
@@ -4003,6 +4021,10 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
     .sch-d.manual { background:var(--purple); } .sch-d.recurring { background:var(--green); }
     .sch-d.source { background:var(--teal); } .sch-d.running { background:var(--green); box-shadow:0 0 0 2px rgba(91,242,155,0.3); animation:sch-pulse 1.6s infinite; }
     .sch-d.skipped { background:var(--danger); box-shadow:0 0 0 2px rgba(255,77,79,0.28); }
+    .sch-cap-sw { width:12px; height:12px; border-radius:var(--r-sm); flex-shrink:0; }
+    .sch-cap-sw.ok { background:rgba(91,242,155,0.22); box-shadow:inset 2px 0 0 var(--green); }
+    .sch-cap-sw.warn { background:rgba(249,115,22,0.22); box-shadow:inset 2px 0 0 var(--warn); }
+    .sch-cap-sw.full { background:rgba(255,77,79,0.22); box-shadow:inset 2px 0 0 var(--danger); }
 
     /* year planner */
     .sch-year-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(214px, 1fr)); gap:0.7rem; }
@@ -4020,6 +4042,16 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
     .sch-cell .dots { display:flex; gap:1.5px; margin-top:1px; height:4px; align-items:center; }
     .sch-cell .dots i { width:4px; height:4px; border-radius:50%; display:inline-block; }
     .sch-cell .more { font-size:var(--fs-2xs); color:var(--text-dim); }
+    /* Capacity colouring: a day with scans is tinted by whether another still fits
+       (green = room under "Max parallel scans", red = full). Declared AFTER .has so it
+       wins on equal specificity. A continuation day (a multi-day scan running through,
+       no start here) is dimmed + marked so the scan's whole span is visible. */
+    .sch-cell.cap-ok   { background:rgba(91,242,155,0.14); box-shadow:inset 2px 0 0 var(--green); color:var(--text); cursor:pointer; }
+    .sch-cell.cap-warn { background:rgba(249,115,22,0.16); box-shadow:inset 2px 0 0 var(--warn); color:var(--text); cursor:pointer; }
+    .sch-cell.cap-full { background:rgba(255,77,79,0.18); box-shadow:inset 2px 0 0 var(--danger); color:var(--text); cursor:pointer; }
+    .sch-cell.cap-ok:hover, .sch-cell.cap-warn:hover, .sch-cell.cap-full:hover { outline:1px solid var(--purple); }
+    .sch-cell.cont { opacity:0.85; }
+    .sch-cell.cont .runbar { width:4px; height:4px; border-radius:50%; margin-top:1px; background:var(--text-dim); }
 
     /* month */
     .sch-month-head { display:flex; align-items:center; gap:0.6rem; margin-bottom:0.6rem; }
@@ -4029,6 +4061,11 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
     .sch-mcell { min-height:74px; background:var(--surface); border:1px solid var(--border-subtle); border-radius:var(--r-sm); padding:3px 4px; min-width:0; }
     .sch-mcell .n { font-family:var(--font-mono); font-size:var(--fs-2xs); color:var(--text-dim); }
     .sch-mcell.today .n { color:var(--green); }
+    /* Capacity colouring (month): green = room, amber = filling up, red = full. */
+    .sch-mcell.cap-ok   { background:rgba(91,242,155,0.10); box-shadow:inset 3px 0 0 var(--green); }
+    .sch-mcell.cap-warn { background:rgba(249,115,22,0.12); box-shadow:inset 3px 0 0 var(--warn); }
+    .sch-mcell.cap-full { background:rgba(255,77,79,0.14); box-shadow:inset 3px 0 0 var(--danger); }
+    .sch-evt.cont { background:transparent; border-color:var(--text-dim); color:var(--text-dim); font-style:italic; }
     .sch-evt { display:block; font-family:var(--font-mono); font-size:var(--fs-2xs); border-radius:var(--r-sm); padding:1px 3px; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border-left:2px solid; cursor:pointer; }
     .sch-evt.manual { background:var(--purple-dim); border-color:var(--purple); color:var(--text-muted); }
     .sch-evt.recurring { background:var(--green-dim); border-color:var(--green); color:var(--text-muted); }
@@ -4062,13 +4099,17 @@ body.cp-operator .rail-settings-btn { display: inline-flex; }
     @media (max-width:620px){ .sch-qrow { grid-template-columns:1fr; } }
 
     /* new-schedule form */
-    .sch-form { display:grid; grid-template-columns:1fr 1fr; gap:0.75rem 1rem; max-width:760px; }
+    .sch-form { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:0.75rem 1rem; max-width:760px; }
     .sch-form .full { grid-column:1 / -1; }
     .sch-field { display:flex; flex-direction:column; gap:0.25rem; min-width:0; }
     .sch-field[hidden] { display:none !important; }   /* an explicit display beats the `hidden` attr */
     .sch-field label { font-family:var(--font-mono); font-size:var(--fs-2xs); letter-spacing:0.04em; text-transform:uppercase; color:var(--text-dim); }
-    .sch-field input, .sch-field select { font-family:var(--font-mono); font-size:var(--fs-sm); color:var(--text); background:var(--bg-deep); border:1px solid var(--border-subtle); border-radius:var(--r-sm); padding:0.45rem 0.55rem; width:100%; }
-    .sch-field input:focus, .sch-field select:focus { outline:none; border-color:var(--purple); }
+    .sch-field input, .sch-field select, .sch-field textarea { font-family:var(--font-mono); font-size:var(--fs-sm); color:var(--text); background:var(--bg-deep); border:1px solid var(--border-subtle); border-radius:var(--r-sm); padding:0.45rem 0.55rem; width:100%; }
+    .sch-field textarea { resize:vertical; line-height:1.4; }
+    .sch-field input:focus, .sch-field select:focus, .sch-field textarea:focus { outline:none; border-color:var(--purple); }
+    /* Same guard as .scan-field select: a long model-option label must not blow
+       out the schedule form horizontally in Safari/Firefox. */
+    .sch-field select { min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .sch-hint { color:var(--text-dim); text-transform:none; letter-spacing:0; }
     .sch-seg { display:inline-flex; background:var(--bg-deep); border:1px solid var(--border-subtle); border-radius:var(--r-pill); padding:0.15rem; width:max-content; }
     .sch-seg button { font-family:var(--font-mono); font-size:var(--fs-xs); border:0; background:none; color:var(--text-dim); padding:0.3rem 0.8rem; border-radius:var(--r-pill); cursor:pointer; }

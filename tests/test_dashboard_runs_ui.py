@@ -357,3 +357,24 @@ def test_wizard_takes_a_source_code_folder_through_a_server_side_folder_picker()
     assert "if (!(await _wizCheckCode())) return;" in nxt
     assert "const codebase = _wizVal('start-run-codebase')" in platform
     assert "['Source code', codebase" in platform
+
+
+def test_knowledge_page_keeps_its_notes_current_without_a_reload():
+    knowledge = _read("js", "knowledge.js")
+    index = (REPO_ROOT / "dashboard" / "index.html").read_text(encoding="utf-8")
+
+    # An open vault is asked again: on returning to the tab, when the window comes
+    # back into view, and on a timer while the page is visible.
+    assert "else { _kbRenderChat(); await _kbSyncNotes(); }" in knowledge
+    assert "setInterval(() => { if (_kbVisible()) _kbSyncNotes(); }, _KB_SYNC_MS)" in knowledge
+    assert "addEventListener('visibilitychange', wake)" in knowledge
+    assert "_kbStartSync();" in knowledge
+    # A changed list redraws the tree, the overview and the map's data; an unchanged
+    # one, or a failed request, leaves the screen as it is.
+    sync = knowledge[knowledge.index("async function _kbSyncNotes"):knowledge.index("function _kbStartSync")]
+    assert "if (!res.ok) return;" in sync
+    assert "_kbNotesKey(notes) === _kbNotesKey(_kb.notes)" in sync
+    assert "_kbRenderTree();" in sync and "_kbShowWelcome();" in sync and "_kb.graph = null;" in sync
+    assert "_kb.open = ''" not in sync and "_kb.chat" not in sync     # reading is not interrupted
+    # The script URL changed, so a browser holding the old file fetches the new one.
+    assert "/static/js/knowledge.js?v=2" in index

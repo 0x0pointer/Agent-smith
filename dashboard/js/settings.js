@@ -26,7 +26,8 @@
     'oob.server_url': 'set-oob-url',
     'oob.poll_url': 'set-oob-poll',
     'oob.server_token': 'set-oob-token',
-    'agent.anthropic_api_key': 'set-agent-key'
+    'agent.anthropic_api_key': 'set-agent-key',
+    'platform.max_parallel_scans': 'set-max-parallel'
   };
 
   function $(id) { return document.getElementById(id); }
@@ -118,6 +119,10 @@
     $('set-agent-mode').value = ag.use_api_key ? 'api' : 'subscription';
     _applySecret('set-agent-key', ag.anthropic_api_key);
 
+    // Scanning capacity
+    var pf = data.platform || {};
+    if ($('set-max-parallel')) $('set-max-parallel').value = (pf.max_parallel_scans == null) ? '' : pf.max_parallel_scans;
+
     ['telegram', 'slack', 'discord'].forEach(settingsSyncChannel);
     settingsSyncAgent();
   }
@@ -192,6 +197,9 @@
       agent: {
         use_api_key: $('set-agent-mode').value === 'api',
         anthropic_api_key: _val('set-agent-key')
+      },
+      platform: {
+        max_parallel_scans: _val('set-max-parallel')
       }
     };
   }

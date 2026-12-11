@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 # install_pi.sh - set up pentest-agent for the Pi coding agent (https://pi.dev)
+#
+# Usage:
+#   ./installers/install_pi.sh          interactive (prompts, sensible defaults)
+#   ./installers/install_pi.sh --yes    non-interactive — accept every default
+#   SMITH_INSTALL_YES=1 ./installers/install_pi.sh   same, via env
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,10 +18,87 @@ PI_PROMPTS_DIR="$PI_AGENT_DIR/prompts"
 # prerequisite checks aligned with the MCP launcher runtime.
 export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/snap/bin:/Applications/Docker.app/Contents/Resources/bin"
 
-GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
-ok()   { echo -e "${GREEN}[ok]${NC} $*"; }
-warn() { echo -e "${YELLOW}[warn]${NC} $*"; }
-die()  { echo -e "${RED}[err]${NC} $*"; exit 1; }
+# ── Non-interactive mode ──────────────────────────────────────────────────────
+# `--yes` / `-y` (or SMITH_INSTALL_YES=1) takes every prompt's default, so the
+# whole install can run unattended — e.g. in CI or `curl ... | bash -s -- --yes`.
+ASSUME_YES="${SMITH_INSTALL_YES:-0}"
+for _arg in "$@"; do
+    case "$_arg" in
+        -y|--yes) ASSUME_YES=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--yes]"
+            echo "  --yes, -y   non-interactive; accept all defaults"
+            exit 0 ;;
+    esac
+done
+
+# ── Colours & status helpers ──────────────────────────────────────────────────
+if [ -t 1 ]; then
+    RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+    BLUE='\033[0;34m'; BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
+else
+    RED=''; GREEN=''; YELLOW=''; BLUE=''; BOLD=''; DIM=''; NC=''
+fi
+ok()   { echo -e "  ${GREEN}✓${NC} $*"; }
+warn() { echo -e "  ${YELLOW}⚠${NC} $*"; }
+info() { echo -e "  ${DIM}$*${NC}"; }
+die()  { echo -e "  ${RED}✗ $*${NC}"; exit 1; }
+
+# ── Progress: a [k/N] step counter for the whole install ──────────────────────
+STEP=0
+TOTAL_STEPS=7
+step() {
+    STEP=$((STEP + 1))
+    echo ""
+    echo -e "${BOLD}${BLUE}[${STEP}/${TOTAL_STEPS}]${NC} ${BOLD}$*${NC}"
+}
+
+# ── Spinner: show a live spinner + elapsed time for a long, quiet command ──────
+# run_spin "message" LOGFILE cmd args...  → streams the command's output to
+# LOGFILE (keeping the terminal clean), shows "⠹ message (12s)" while it runs,
+# and returns the command's own exit status. Off a TTY it just runs the command.
+_SPIN=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+run_spin() {
+    local msg="$1" logf="$2"; shift 2
+    if [ ! -t 1 ]; then
+        echo "  → ${msg}…"
+        if "$@" >"$logf" 2>&1; then return 0; else return $?; fi
+    fi
+    "$@" >"$logf" 2>&1 &
+    local pid=$! start=$SECONDS i=0 rc
+    tput civis 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null; do
+        printf "\r\033[K  ${BLUE}%s${NC} %s  ${DIM}(%ds)${NC}" \
+            "${_SPIN[$i]}" "$msg" "$((SECONDS - start))"
+        i=$(( (i + 1) % ${#_SPIN[@]} ))
+        sleep 0.1
+    done
+    if wait "$pid"; then rc=0; else rc=$?; fi
+    tput cnorm 2>/dev/null || true
+    printf "\r\033[K"
+    return "$rc"
+}
+
+# ── Prompt: honour --yes, read from the real terminal, default on empty ───────
+ask() {
+    local prompt="$1" def="${2:-Y}" ans hint
+    if [ "$ASSUME_YES" = 1 ]; then
+        [ "$def" = "Y" ] && echo "y" || echo "n"
+        return
+    fi
+    [ "$def" = "Y" ] && hint="Y/n" || hint="y/N"
+    printf "  %s [%s]: " "$prompt" "$hint" > /dev/tty 2>/dev/null || printf "  %s [%s]: " "$prompt" "$hint"
+    IFS= read -r ans < /dev/tty 2>/dev/null || ans=""
+    ans="${ans:-$def}"
+    [[ "$ans" =~ ^[Yy]$ ]] && echo "y" || echo "n"
+}
+
+# ── mktemp helper (trailing X's work on both BSD and GNU) ─────────────────────
+_mktmp() {
+    local tag="$1" tdir="${TMPDIR:-/tmp}"; tdir="${tdir%/}"
+    mktemp "${tdir}/agent-smith-${tag}-XXXXXX" 2>/dev/null \
+        || echo "${tdir}/agent-smith-${tag}.$$"
+}
 
 _find_poetry() {
     if command -v poetry >/dev/null 2>&1; then
@@ -65,44 +147,65 @@ _find_pi() {
 }
 
 echo ""
-echo "  pentest-agent installer (Pi)"
-echo "  ============================"
-echo ""
+echo -e "  ${BOLD}pentest-agent installer (Pi)${NC}"
+echo -e "  ${DIM}============================${NC}"
+[ "$ASSUME_YES" = 1 ] && info "non-interactive mode (--yes): accepting all defaults"
 
-# Prerequisites
+# ── [1/7] Prerequisites ───────────────────────────────────────────────────────
+step "Checking prerequisites"
 command -v docker >/dev/null 2>&1 || die "docker not found - install Docker Desktop first."
 POETRY_BIN="$(_find_poetry)" || die "poetry not found - install with: curl -sSL https://install.python-poetry.org | python3 -"
 PI_BIN="$(_find_pi)" || die "pi not found - install the Pi coding agent (https://pi.dev) or set PI_BIN=/path/to/pi"
 command -v node   >/dev/null 2>&1 || warn "node not found - Mermaid diagrams will render client-side (install Node.js v18+ for server-side pre-rendering)"
+docker info >/dev/null 2>&1 || warn "Docker daemon not reachable — start Docker Desktop, or image builds/pulls below will fail."
 
-ok "Prerequisites satisfied (docker, poetry, pi)"
-ok "Using Poetry at $POETRY_BIN"
-ok "Using Pi at $PI_BIN"
+ok "docker, poetry, pi found"
+info "Poetry: $POETRY_BIN"
+info "Pi:     $PI_BIN"
 
 mkdir -p "$PI_AGENT_DIR"
 
-echo ""
-echo "Updating skills submodule from upstream..."
-if git -C "$REPO_DIR" submodule update --init --recursive --remote skills; then
-    ok "Skills submodule updated to $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+# ── [2/7] Skills submodule ────────────────────────────────────────────────────
+# The upstream skills repo carries ~1,100 automation branches (fabro/*); a plain
+# `git submodule update --remote` prints a "* [new branch]" line for every one.
+# Route it through the spinner so that flood goes to a log, not the terminal.
+step "Updating skills from upstream"
+_SKILLS_LOG="$(_mktmp skills-update)"
+if run_spin "Fetching the latest skills" "$_SKILLS_LOG" \
+        git -C "$REPO_DIR" submodule update --init --recursive --remote skills; then
+    ok "Skills updated to $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+elif run_spin "Upstream unreachable — using the pinned commit" "$_SKILLS_LOG" \
+        git -C "$REPO_DIR" submodule update --init --recursive skills; then
+    warn "Could not reach upstream — checked out the pinned skills commit instead"
+    ok "Skills at pinned commit $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
 else
-    warn "Could not update skills from upstream - falling back to the pinned submodule commit"
-    git -C "$REPO_DIR" submodule update --init --recursive skills
-    ok "Skills submodule checked out at pinned commit $(git -C "$REPO_DIR/skills" rev-parse --short HEAD)"
+    warn "Skills submodule update failed. Log: $_SKILLS_LOG"
+    [ -s "$_SKILLS_LOG" ] && tail -8 "$_SKILLS_LOG" | sed 's/^/    /'
 fi
+rm -f "$_SKILLS_LOG"
 
-echo ""
-echo "Installing Python dependencies..."
-"$POETRY_BIN" -C "$REPO_DIR" install --no-interaction
+# ── [3/7] Python dependencies ─────────────────────────────────────────────────
+step "Installing Python dependencies"
+_POETRY_LOG="$(_mktmp poetry-install)"
+if run_spin "Resolving and installing with Poetry" "$_POETRY_LOG" \
+        "$POETRY_BIN" -C "$REPO_DIR" install --no-interaction; then
+    ok "Poetry dependencies installed"
+else
+    warn "Poetry install failed. Log: $_POETRY_LOG"
+    [ -s "$_POETRY_LOG" ] && tail -20 "$_POETRY_LOG" | sed 's/^/    /'
+    rm -f "$_POETRY_LOG"
+    die "Cannot continue without Python dependencies."
+fi
+rm -f "$_POETRY_LOG"
 
 # `smith` control-plane command (Poetry does not install it: package-mode=false).
 "$REPO_DIR/installers/install-smith-cli.sh"
-ok "Poetry dependencies installed"
 
 chmod +x "$REPO_DIR/installers/run-mcp-server.sh"
 "$REPO_DIR/installers/run-mcp-server.sh" --self-test >/dev/null
 ok "MCP launcher self-test passed"
 
+# ── [4/7] Register the MCP server with Pi ─────────────────────────────────────
 # Pi launches this server over stdio. The absolute repo path is intentional: the
 # MCP server needs this checkout's .env, logs, tools, and session files.
 #
@@ -116,8 +219,7 @@ ok "MCP launcher self-test passed"
 # `--exposure direct` surfaces the 7 consolidated tools as individual tool calls
 # named mcp__pentest-agent__<tool> (the same convention as Claude Code), rather
 # than behind Pi's CodeMode namespace API. The low tool count makes direct ideal.
-echo ""
-echo "Registering pentest-agent MCP server with Pi (stdio, direct exposure)..."
+step "Registering the MCP server with Pi (stdio, direct exposure)"
 "$PI_BIN" mcp remove pentest-agent >/dev/null 2>&1 || true
 "$PI_BIN" mcp add pentest-agent \
     --exposure direct \
@@ -130,16 +232,14 @@ ok "MCP server registered with Pi (~/.pi/agent/mcp.json)"
 # running Pi inside this repo picks up the tool reference and workflow rules.
 ok "Pi reads this repo's AGENTS.md automatically when run here"
 
-echo ""
+# ── [5/7] Pi skills & prompt template ─────────────────────────────────────────
+step "Installing Pi skills (discoverable as /skill:<name>)"
+
 _FORCE_SKILLS=false
 if find "$PI_SKILLS_DIR" -mindepth 2 -maxdepth 2 -name SKILL.md 2>/dev/null | grep -q .; then
-    printf "  Existing personal Pi skills found in %s.\n" "$PI_SKILLS_DIR"
-    printf "  Overwrite pentest-agent skill copies with fresh copies from the repo? [Y/n]: "
-    IFS= read -r _overwrite_answer </dev/tty || true
-    echo ""
-    if [[ "${_overwrite_answer:-Y}" =~ ^[Yy]$ ]]; then
+    if [ "$(ask "Existing personal Pi skills found — overwrite pentest-agent copies with fresh ones?" Y)" = "y" ]; then
         _FORCE_SKILLS=true
-        ok "Will overwrite pentest-agent skill copies"
+        info "Overwriting pentest-agent skill copies"
     else
         warn "Keeping existing Pi skill files - skipping skill installation"
     fi
@@ -188,8 +288,6 @@ _install_markdown_skill() {
     _SKILL_OK=$((_SKILL_OK + 1))
 }
 
-echo ""
-echo "Installing Pi skills (discoverable as /skill:<name>)..."
 mkdir -p "$PI_SKILLS_DIR"
 
 _install_markdown_skill "pentester" "$REPO_DIR/skills/pentester.md"
@@ -217,8 +315,6 @@ fi
 # other clients. Pi exposes `~/.pi/agent/prompts/<name>.md` as `/<name>`; the body
 # is expanded into a user message, so it just has to state the request and point
 # the model at the installed pentester skill.
-echo ""
-echo "Installing the /pentester prompt template..."
 mkdir -p "$PI_PROMPTS_DIR"
 cat > "$PI_PROMPTS_DIR/pentester.md" <<'PROMPT'
 ---
@@ -237,6 +333,8 @@ target, scope, and hard limits.
 PROMPT
 ok "/pentester prompt template installed ($PI_PROMPTS_DIR/pentester.md)"
 
+# ── [6/7] Configuration ───────────────────────────────────────────────────────
+step "Applying configuration"
 ENV_FILE="$REPO_DIR/.env"
 if [ ! -f "$ENV_FILE" ] && [ -f "$REPO_DIR/.env.example" ]; then
     cp "$REPO_DIR/.env.example" "$ENV_FILE"
@@ -244,72 +342,71 @@ else
     touch "$ENV_FILE"
 fi
 chmod 600 "$ENV_FILE"
+ok ".env ready (chmod 600)"
 
 # Runtime config (alert channels, OOB backend, Garak scoring keys, agent model
 # billing) is configured in the dashboard Settings tab now, not prompted here.
-echo ""
-echo "  Alert channels, out-of-band callbacks, AI red-team scoring keys and the"
-echo "  Smith agent's model billing are now configured in the dashboard, not here."
-echo "  Open it (smith start -> :7777) -> Settings (gear, bottom-left) to set them up."
-echo ""
+info "Alerts, OOB callbacks, AI-scoring keys and model billing are set in the"
+info "dashboard Settings tab (smith start → :7777 → gear, bottom-left), any time."
 
-echo ""
-echo "  Docker images"
-echo "  -------------"
-echo ""
+# ── [7/7] Docker images ───────────────────────────────────────────────────────
+step "Setting up Docker images (optional)"
 
-_SCANNER_IMAGES=(
-    "instrumentisto/nmap"
-    "projectdiscovery/naabu"
-    "projectdiscovery/httpx"
-    "projectdiscovery/nuclei"
-    "projectdiscovery/subfinder"
-    "semgrep/semgrep"
-    "trufflesecurity/trufflehog"
-)
+# Scanner images to pre-pull. Derived from the PINNED @sha256 digests the runners
+# actually use (tools/<name>.py) — so the warm cache matches runtime exactly and
+# can't drift. The old list pulled floating ":latest" tags, which warmed a
+# DIFFERENT image than the pinned digest the runner loads (first use re-pulled
+# anyway) and is what flakily failed for httpx. Scoped to the lightweight scanners;
+# the built pentest-agent/* images and MobSF are excluded (they build / auto-pull).
+_SCANNER_RUNNERS=(nmap naabu httpx nuclei subfinder trufflehog)
+_SCANNER_IMAGES=()
+for _r in "${_SCANNER_RUNNERS[@]}"; do
+    _ref="$(grep -hoE '[a-z0-9]+([.-][a-z0-9]+)*(/[a-z0-9._-]+)*@sha256:[a-f0-9]{64}' \
+                "$REPO_DIR/tools/$_r.py" 2>/dev/null | head -1)"
+    [ -n "$_ref" ] && _SCANNER_IMAGES+=("$_ref")
+done
+if [ ${#_SCANNER_IMAGES[@]} -eq 0 ]; then
+    _SCANNER_IMAGES=(
+        "instrumentisto/nmap@sha256:96f6ed194519b62421a1a1c57809e65a7f94d2aa1c8c25676f247e5e148c0827"
+        "projectdiscovery/naabu@sha256:4b28540e4de8209ba5f499f704f43f6f780dfd5b19e97533d44053bfb309da5b"
+        "projectdiscovery/httpx@sha256:043677c2c4ec10d8ba5e01d82eb368a29f54348893a391b8e95b7119b41db292"
+        "projectdiscovery/nuclei@sha256:cd763beb886f99dbac2526847431059077d67cda77c51bfae73f45987cc5fd92"
+        "projectdiscovery/subfinder@sha256:5e62f2c278b6b32c957b8afd6bbefaed3e1ae0fd5b3c67a4d08eb15c65531399"
+        "trufflesecurity/trufflehog@sha256:d30c74906d19a1c7e3021d9d615e245bf159acece38bbc269c5dde9a8d775480"
+    )
+fi
 
-printf "  Pull lightweight scanner images? (~2 min) [Y/n]: "
-read -r _pull_answer || true
-if [[ "${_pull_answer:-Y}" =~ ^[Yy]$ ]]; then
-    for img in "${_SCANNER_IMAGES[@]}"; do
-        if docker pull "$img" >/dev/null 2>&1; then
-            ok "Pulled $img"
+if [ "$(ask "Pull the ${#_SCANNER_IMAGES[@]} pinned scanner images now? (~2 min)" Y)" = "y" ]; then
+    _pulled=0; _pull_failed=()
+    for _img in "${_SCANNER_IMAGES[@]}"; do
+        _name="${_img%@*}"; _name="${_name##*/}"
+        _plog="$(_mktmp pull-"$_name")"
+        if run_spin "Pulling $_name" "$_plog" docker pull "$_img"; then
+            ok "Pulled $_name"
+            _pulled=$((_pulled + 1))
         else
-            warn "Failed to pull $img (will auto-pull on first use)"
+            warn "Could not pull $_name (will auto-pull on first use)"
+            _pull_failed+=("$_name")
         fi
+        rm -f "$_plog"
     done
+    info "Pulled $_pulled/${#_SCANNER_IMAGES[@]} scanner images."
+    [ ${#_pull_failed[@]} -gt 0 ] && warn "Deferred to first use: ${_pull_failed[*]}"
 else
-    warn "Scanner image pull skipped - images will auto-pull on first use"
+    info "Scanner image pull skipped - images auto-pull on first use."
 fi
 
 echo ""
 
-# Kali image (build) - modular: choose which tool domains to bake in.
-# core is always installed; each other domain is a --build-arg toggle.
-# Build a docker image, keeping the FULL build log on disk.
-#
+# ── Docker image builder (keeps the FULL build log on disk) ───────────────────
 # This used to be `docker build ... 2>&1 | tail -5`, which threw the actual error
-# away: when the then-pinned `pyrit==0.11.0` became uninstallable (Kali moved to
-# Python 3.14, and PyRIT <= 0.13.0 caps Requires-Python at <3.14), pip's
-# "No matching distribution found" scrolled past and the operator was left with 5
-# lines of Dockerfile context and no cause. Failure detection was never the
-# problem — `set -o pipefail` propagated it correctly — visibility was.
-#
-# Design notes:
-#   * FOREGROUND pipeline, not `docker build &`: no detached child to reason about
-#     for signal delivery or cleanup, and the exit status comes straight back
-#     through the pipeline.
-#   * `tee` keeps every line; on a terminal `awk` collapses that to a live
-#     one-line step counter, and off a terminal (CI, piped to a file) the full
-#     stream is passed through instead.
-#   * The awk/cat filter always exits 0, so with `set -o pipefail` the pipeline
-#     status is docker's own.
-#   * `mktemp` per build: a fixed shared path in /tmp could already be owned by
-#     another user, and the redirect failing would print THEIR stale log as this
-#     build's error.
+# away. Now `tee` keeps every line; on a terminal `awk` collapses that to a live
+# one-line BuildKit step counter (the build's real progress bar), and off a
+# terminal the full stream is passed through. The awk/cat filter always exits 0,
+# so with `set -o pipefail` the pipeline status is docker's own.
 _build_progress() {
     if [ -t 1 ]; then
-        awk '/^#[0-9]+ \[[ 0-9]*[0-9]+\/[0-9]+\]/ { printf "\r\033[K  %.100s", $0; fflush() }
+        awk '/^#[0-9]+ \[[ 0-9]*[0-9]+\/[0-9]+\]/ { printf "\r\033[K  \033[0;34m▸\033[0m %.100s", $0; fflush() }
              END { printf "\r\033[K" }'
     else
         cat
@@ -319,29 +416,18 @@ _build_progress() {
 _build_image() {  # $1=label  $2=image tag  $3=context dir  $4..=extra docker build args
     local _label="$1" _tag="$2" _ctx="$3"; shift 3
     local _safe="${_tag//[^a-zA-Z0-9]/-}"
-    local _tmp="${TMPDIR:-/tmp}"; _tmp="${_tmp%/}"
-    local _log
-    # X's must be TRAILING for both BSD and GNU mktemp — a "-XXXXXX.log" template
-    # is not expanded and would hand every run the same path.
-    _log="$(mktemp "${_tmp}/agent-smith-build-${_safe}-XXXXXX" 2>/dev/null)" \
-        || _log="${_tmp}/agent-smith-build-${_safe}.$$.log"
-    echo "  Build log: $_log"
+    local _log; _log="$(_mktmp build-"$_safe")"
+    info "Build log: $_log"
     if docker build "$@" -t "$_tag" "$_ctx" 2>&1 | tee "$_log" | _build_progress; then
         ok "$_label image built: $_tag"
         return 0
     fi
     warn "$_label build FAILED. Full log: $_log"
-    # Off a terminal the full stream was already echoed above, so don't repeat it.
-    # 60 lines, not 30: BuildKit's failure epilogue (the ">>> RUN" frame, the
-    # Dockerfile frame, the "failed to solve" line) is ~15 lines on its own, so a
-    # short tail can crowd out the failing step's actual output. Guarded on -s so
-    # a missing/empty log can't turn this into a second failure.
     if [ -t 1 ] && [ -s "$_log" ]; then
         echo "  ---------------- last 60 log lines ----------------"
         tail -60 "$_log" | sed "s/^/  /"
         echo "  ---------------------------------------------------"
     fi
-    # Quoted so the hint stays copy-pasteable when the repo path contains spaces.
     if [ "$#" -gt 0 ]; then
         warn "Retry: docker build $* -t \"$_tag\" \"$_ctx\""
     else
@@ -350,55 +436,44 @@ _build_image() {  # $1=label  $2=image tag  $3=context dir  $4..=extra docker bu
     return 1
 }
 
-printf "  Build Kali image? (required for most skills) [Y/n]: "
-read -r _kali_answer || true
-if [[ "${_kali_answer:-Y}" =~ ^[Yy]$ ]]; then
+# Kali image (build) - modular: choose which tool domains to bake in. core is
+# always installed; each other domain is a --build-arg toggle.
+if [ "$(ask "Build the Kali image? (required for most skills)" Y)" = "y" ]; then
     echo ""
-    echo "  Choose Kali tool modules (core is always included). Build-time estimates"
-    echo "  are approximate and depend on your network speed:"
-    echo ""
-    echo "    core   (always)  MCP server, recon: nmap/nuclei/httpx/subfinder, wordlists  ~6 min"
-    echo "    web              web/API exploit, fuzzing, injection, JWT/OAuth, SSL, crawl  ~8 min"
-    echo "    infra            internal net, AD, credentials, service enum, pivoting       ~5 min"
-    echo "    mobile           Android/iOS reversing + Frida/objection dynamic analysis    ~4 min"
-    echo "    cloud            AWS/GCP CLIs, Prowler, ScoutSuite, trivy, kube-bench        ~7 min"
-    echo "  (LLM red-team 'ai' is no longer a Kali module — Garak is its own image, built below.)"
+    info "Choose Kali tool modules (core is always included). Times are approximate:"
+    echo -e "    ${DIM}core   (always)  MCP server, recon: nmap/nuclei/httpx/subfinder, wordlists  ~6 min${NC}"
+    echo -e "    ${DIM}web              web/API exploit, fuzzing, injection, JWT/OAuth, SSL, crawl  ~8 min${NC}"
+    echo -e "    ${DIM}infra            internal net, AD, credentials, service enum, pivoting       ~5 min${NC}"
+    echo -e "    ${DIM}mobile           Android/iOS reversing + Frida/objection dynamic analysis    ~4 min${NC}"
+    echo -e "    ${DIM}cloud            AWS/GCP CLIs, Prowler, ScoutSuite, trivy, kube-bench        ~7 min${NC}"
+    echo -e "    ${DIM}(LLM red-team 'ai' is Garak's own image, built below — not a Kali module.)${NC}"
     echo ""
     _kali_build_args=()
-    _ask_kali_module() {  # args: name  build-arg  default(Y|N)
-        local _def="$3" _ans _hint
-        [ "$_def" = "Y" ] && _hint="Y/n" || _hint="y/N"
-        printf "    Include %-7s module? [%s]: " "$1" "$_hint"
-        read -r _ans || true
-        _ans="${_ans:-$_def}"
-        if [[ "$_ans" =~ ^[Yy]$ ]]; then
+    _ask_kali_module() {  # $1=name  $2=build-arg  $3=default(Y|N)
+        if [ "$(ask "Include the $1 module?" "$3")" = "y" ]; then
             _kali_build_args+=(--build-arg "$2=1")
         else
             _kali_build_args+=(--build-arg "$2=0")
         fi
-        # Explicit success so a non-zero from the branch test can't trip `set -e`.
-        return 0
     }
     _ask_kali_module web    INSTALL_WEB    Y
     _ask_kali_module infra  INSTALL_INFRA  Y
     _ask_kali_module mobile INSTALL_MOBILE N
     _ask_kali_module cloud  INSTALL_CLOUD  N
     echo ""
-    echo "  Building pentest-agent/kali-mcp (this may take a while)..."
+    info "Building pentest-agent/kali-mcp (this may take a while)…"
     _build_image Kali pentest-agent/kali-mcp "$REPO_DIR/tools/kali/" "${_kali_build_args[@]}" || true
 else
-    warn "Kali build skipped - run later: docker build -t pentest-agent/kali-mcp $REPO_DIR/tools/kali/"
+    info "Kali build skipped - run later: docker build -t pentest-agent/kali-mcp $REPO_DIR/tools/kali/"
 fi
 
 echo ""
 
-printf "  Build Metasploit image? (~5 min - required for /metasploit skill) [Y/n]: "
-read -r _msf_answer || true
-if [[ "${_msf_answer:-Y}" =~ ^[Yy]$ ]]; then
-    echo "  Building pentest-agent/metasploit..."
+if [ "$(ask "Build the Metasploit image? (~5 min — for /metasploit)" Y)" = "y" ]; then
+    info "Building pentest-agent/metasploit…"
     _build_image Metasploit pentest-agent/metasploit "$REPO_DIR/tools/metasploit/" || true
 else
-    warn "Metasploit build skipped - run later: docker build -t pentest-agent/metasploit $REPO_DIR/tools/metasploit/"
+    info "Metasploit build skipped - run later: docker build -t pentest-agent/metasploit $REPO_DIR/tools/metasploit/"
 fi
 
 echo ""
@@ -406,19 +481,18 @@ echo ""
 # Garak image (build) — standalone LLM red-team scanner used by /ai-redteam.
 # Heavy (torch, ~6-7 GB). Optional here because it ALSO auto-builds on first
 # scan(tool="garak"); pre-build to avoid a ~5-min wait on first use.
-printf "  Build Garak image now? (~5 min - LLM red-team; else auto-builds on first use) [y/N]: "
-read -r _garak_answer || true
-if [[ "${_garak_answer:-N}" =~ ^[Yy]$ ]]; then
-    echo "  Building pentest-agent/garak..."
+if [ "$(ask "Build the Garak image now? (~5 min — LLM red-team; else auto-builds)" N)" = "y" ]; then
+    info "Building pentest-agent/garak…"
     _build_image Garak pentest-agent/garak "$REPO_DIR/tools/garak/" || true
 else
-    warn "Garak build skipped - auto-builds on first scan(tool='garak'), or run: docker build -t pentest-agent/garak $REPO_DIR/tools/garak/"
+    info "Garak build skipped - auto-builds on first scan(tool='garak')."
 fi
 
+# ── Done ──────────────────────────────────────────────────────────────────────
 echo ""
-echo "  Install complete!"
+echo -e "  ${GREEN}${BOLD}✓ Install complete!${NC}"
 echo ""
-echo "  Start Pi in this repo and run a skill, for example:"
+echo -e "  ${BOLD}Start Pi in this repo and run a skill, for example:${NC}"
 echo "    /pentester scan https://target.com        # prompt-template command"
 echo "    /skill:pentester scan https://target.com  # the skill directly"
 echo "    /skill:codebase path=./src"
@@ -427,4 +501,6 @@ echo "  Verify the MCP connection any time with:  pi mcp list"
 echo "  (expected: 'pentest-agent: connected, 7 tools')"
 echo ""
 warn "Pi reads mcp.json and skills at startup - if Pi was already running, run /reload or restart it."
+echo ""
+info "Re-run non-interactively with:  $0 --yes"
 echo ""

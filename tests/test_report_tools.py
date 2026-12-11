@@ -367,16 +367,21 @@ async def test_report_consult_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_finding_schedules_source_writeback_after_persist_and_not_on_duplicate(findings_file, monkeypatch):
+async def test_finding_checkpoints_the_digest_not_a_note_per_finding(findings_file, coverage_file, monkeypatch):
+    # Source gets no note per finding (findings are authoritative in Smith). Filing one
+    # checkpoints the engagement digest instead, so a scan that dies still leaves it behind,
+    # and writes are spaced: a second finding inside the interval starts no second ingest.
     import core.session as scan_session
+    import core.source_client as source_client
+    from core import source_checkpoint
     scan_session.start("http://target.test", source_instance={"name": "prod-web", "url": "http://127.0.0.1:7801"})
-    seen = []
+    writes = []
 
-    async def _fake_ingest(notes):
-        seen.extend(notes)
+    async def _fake_ingest(notes, source=None):
+        writes.append(notes)
         return {"ok": True}
 
-    monkeypatch.setattr("mcp_server.report_tools.findings.source_client.ingest_best_effort", _fake_ingest)
+    monkeypatch.setattr(source_client, "ingest_best_effort", _fake_ingest)
     monkeypatch.setattr("core.quick_log.quick_log.append", AsyncMock(return_value=None))
 
     first = await _do_finding({
@@ -386,21 +391,24 @@ async def test_finding_schedules_source_writeback_after_persist_and_not_on_dupli
         "description": "desc",
         "evidence": "proof",
     })
-    await asyncio.sleep(0)
+    await asyncio.gather(*list(source_checkpoint._tasks))
     assert "Finding logged" in first
-    assert [note["id"] for note in seen]
-    assert seen[0]["id"].startswith("smith-")
+    assert len(writes) == 1 and len(writes[0]) == 1
+    note = writes[0][0]
+    assert note["id"].endswith("-digest") and "finding" not in note["tags"]
+    assert "[HIGH] SQLi in login" in note["text"]
+    assert "proof" not in note["text"]          # the digest lists findings, it does not copy them
 
-    dup = await _do_finding({
-        "title": "SQLi in login",
-        "severity": "high",
-        "target": "http://target.test/login",
+    second = await _do_finding({
+        "title": "Stored XSS in profile",
+        "severity": "medium",
+        "target": "http://target.test/profile",
         "description": "desc",
         "evidence": "proof",
     })
-    await asyncio.sleep(0)
-    assert "DUPLICATE" in dup
-    assert len(seen) == 1
+    await asyncio.gather(*list(source_checkpoint._tasks))
+    assert "Finding logged" in second
+    assert len(writes) == 1                     # inside the interval: held for the timer
 
 
 def test_loads_lenient_total_garbage_reports_error():

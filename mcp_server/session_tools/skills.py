@@ -247,16 +247,37 @@ def _do_set_skill(opts):
     return msg + setup_note + dash_note
 
 
+# How many methodology sections a skill change may push, by context budget. A small
+# profile still gets the push, only a smaller one.
+_METHODOLOGY_K = {"full": 5, "medium": 4}
+_METHODOLOGY_K_SMALL = 2
+_METHODOLOGY_MAX_TECHS = 5
+
+
+def _methodology_query(skill: str, current: dict) -> str:
+    """The skill, the kind of target, and the stack detected so far."""
+    kind = ((current.get("classifier") or {}).get("kind") or current.get("target") or "target").strip()
+    techs = ((current.get("known_assets") or {}).get("technologies") or [])[:_METHODOLOGY_MAX_TECHS]
+    stack = " ".join(str(t).strip() for t in techs if str(t).strip())
+    return " ".join(f"{skill} methodology for {kind} {stack}".split())
+
+
 async def _do_set_skill_async(opts):
+    """set_skill, plus the methodology push: the sections of the curated ``tradecraft``
+    vault that fit this skill and stack. Without a registered tradecraft vault it reads the
+    Source bound to the scan, as before. A miss adds nothing to the response."""
     msg = _do_set_skill(opts)
     current = _st.scan_session.get() or {}
-    if current.get("model_profile") not in ("full", "medium"):
+    curated = source_client.tradecraft_source()
+    if not curated and not current.get("source_instance"):
         return msg
-    if not current.get("source_instance"):
-        return msg
-    kind = ((current.get("classifier") or {}).get("kind") or current.get("target") or "target").strip()
-    result = await source_client.search(f"{opts.get('skill', '').strip()} methodology for {kind}", k=2)
-    if not result.get("source"):
+    k = _METHODOLOGY_K.get(current.get("model_profile"), _METHODOLOGY_K_SMALL)
+    query = _methodology_query(opts.get("skill", "").strip(), current)
+    if curated:
+        result = await source_client.search(query, k=k, tags=["methodology"], source=curated)
+    else:
+        result = await source_client.search(query, k=k)
+    if not result.get("source") or not result.get("items"):
         return msg
     block = source_client.render_search(result, heading=f"Methodology from {result['source']['name']}")
     return f"{msg}\n\n{block}"

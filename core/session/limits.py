@@ -166,6 +166,12 @@ def _stop(status: str, message: str) -> str:
         _sess._current["stop_reason"] = message
         _sess._current["finished"]    = datetime.now(timezone.utc).isoformat()
         _sess._flush()
+        # The scan is over without a complete(): leave its digest in Source.
+        try:
+            from core import source_checkpoint
+            source_checkpoint.checkpoint(force=True)
+        except Exception:
+            pass
         # A budget/time/call limit ended the scan: snapshot the final findings into the
         # durable training bundle, then tear down the RCE containers too.
         try:

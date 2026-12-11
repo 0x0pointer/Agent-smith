@@ -382,3 +382,70 @@ def test_test_send_delivers_to_configured_channel(env, monkeypatch):
     )
     assert r.status_code == 200, r.text
     assert r.json()["results"]["telegram"]["ok"] is True
+
+
+# ── platform group: max parallel scans ────────────────────────────────────────
+
+def test_get_settings_reports_default_max_parallel_scans(env):
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings", headers=_headers(op))
+    assert r.status_code == 200
+    assert r.json()["platform"]["max_parallel_scans"] == 3
+
+
+def test_get_settings_reflects_configured_max_parallel_scans(env, monkeypatch):
+    env.write_text("SMITH_MAX_PARALLEL_SCANS=7\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings", headers=_headers(op))
+    assert r.status_code == 200
+    assert r.json()["platform"]["max_parallel_scans"] == 7
+
+
+def test_get_settings_falls_back_to_default_on_garbled_value(env):
+    env.write_text("SMITH_MAX_PARALLEL_SCANS=not-a-number\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings", headers=_headers(op))
+    assert r.json()["platform"]["max_parallel_scans"] == 3
+
+
+def test_post_settings_persists_max_parallel_scans(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", json={"platform": {"max_parallel_scans": 5}},
+                    headers=_headers(op))
+    assert r.status_code == 200, r.text
+    assert r.json()["platform"]["max_parallel_scans"] == 5
+    assert "SMITH_MAX_PARALLEL_SCANS=5" in env.read_text(encoding="utf-8")
+
+
+def test_post_settings_empty_max_parallel_scans_clears_to_default(env):
+    env.write_text("SMITH_MAX_PARALLEL_SCANS=9\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", json={"platform": {"max_parallel_scans": ""}},
+                    headers=_headers(op))
+    assert r.status_code == 200, r.text
+    assert r.json()["platform"]["max_parallel_scans"] == 3
+    assert "SMITH_MAX_PARALLEL_SCANS" not in env.read_text(encoding="utf-8")
+
+
+def test_post_settings_rejects_non_integer_max_parallel_scans(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", json={"platform": {"max_parallel_scans": "lots"}},
+                    headers=_headers(op))
+    assert r.status_code == 400
+    assert r.json()["field"] == "platform.max_parallel_scans"
+
+
+def test_post_settings_rejects_below_minimum_max_parallel_scans(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", json={"platform": {"max_parallel_scans": 0}},
+                    headers=_headers(op))
+    assert r.status_code == 400
+    assert r.json()["field"] == "platform.max_parallel_scans"
+
+
+def test_post_settings_rejects_above_maximum_max_parallel_scans(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", json={"platform": {"max_parallel_scans": 99}},
+                    headers=_headers(op))
+    assert r.status_code == 400
+    assert r.json()["field"] == "platform.max_parallel_scans"

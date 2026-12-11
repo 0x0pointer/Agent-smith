@@ -99,6 +99,48 @@ def _lines_from_known_assets(known_assets: dict) -> list[str]:
     return lines
 
 
+_DIGEST_MAX_FINDINGS = 200
+_DIGEST_MAX_ENDPOINTS = 300
+_DIGEST_MAX_TESTED = 300
+_TESTED_STATUSES = ("vulnerable", "tested_clean", "not_applicable")
+
+
+def _finding_line(item: dict) -> str:
+    """One finding: severity, title, and where it is when the finding says so."""
+    line = f"- [{str(item.get('severity') or '?').upper()}] {item.get('title') or '(untitled)'}"
+    where = str(item.get("endpoint") or item.get("url") or "").strip()
+    if where:
+        line += f" — {where}"
+    if item.get("cve"):
+        line += f" ({item['cve']})"
+    return line
+
+
+def _tested_lines(coverage: dict) -> list[str]:
+    """What the scan has already checked: per endpoint, each test with its outcome.
+    This is what a later engagement reads to know what need not be redone."""
+    cells = [c for c in (coverage.get("matrix") or [])
+             if isinstance(c, dict) and c.get("status") in _TESTED_STATUSES]
+    if not cells:
+        return []
+    names = {e.get("id"): f"{e.get('method', 'GET')} {e.get('path', '')}".strip()
+             for e in (coverage.get("endpoints") or []) if isinstance(e, dict)}
+    counts = {s: sum(1 for c in cells if c["status"] == s) for s in _TESTED_STATUSES}
+    lines = ["- Totals: " + ", ".join(f"{n} {s}" for s, n in counts.items() if n)]
+    by_endpoint: dict[str, list[str]] = {}
+    for cell in cells:
+        test = str(cell.get("injection_type") or "?")
+        if cell.get("param"):
+            test += f"[{cell['param']}]"
+        name = names.get(cell.get("endpoint_id")) or str(cell.get("endpoint_id") or "(unknown endpoint)")
+        by_endpoint.setdefault(name, []).append(f"{test}={cell['status']}")
+    for name in list(by_endpoint)[:_DIGEST_MAX_TESTED]:
+        lines.append(f"- {name}: {', '.join(by_endpoint[name])}")
+    if len(by_endpoint) > _DIGEST_MAX_TESTED:
+        lines.append(f"- (+{len(by_endpoint) - _DIGEST_MAX_TESTED} more endpoints)")
+    return lines
+
+
 def project_notes(session, findings, known_assets=None, coverage=None,
                   kind: str = "digest", finding=None) -> list[dict]:
     """Project the structured engagement state into stable Source note payloads."""
@@ -163,16 +205,22 @@ def project_notes(session, findings, known_assets=None, coverage=None,
         "## Findings",
     ]
     if findings:
-        for item in findings[:20]:
-            lines.append(f"- [{str(item.get('severity') or '?').upper()}] {item.get('title') or '(untitled)'}")
+        for item in findings[:_DIGEST_MAX_FINDINGS]:
+            lines.append(_finding_line(item))
+        if len(findings) > _DIGEST_MAX_FINDINGS:
+            lines.append(f"- (+{len(findings) - _DIGEST_MAX_FINDINGS} more in findings.json)")
     else:
         lines.append("- (none recorded)")
     lines += ["", "## Endpoints"]
     if endpoints:
-        for endpoint in endpoints[:25]:
+        for endpoint in endpoints[:_DIGEST_MAX_ENDPOINTS]:
             lines.append(f"- {endpoint.get('method', 'GET')} {endpoint.get('path', '')}".strip())
+        if len(endpoints) > _DIGEST_MAX_ENDPOINTS:
+            lines.append(f"- (+{len(endpoints) - _DIGEST_MAX_ENDPOINTS} more)")
     else:
         lines.append("- (none recorded)")
+    lines += ["", "## Tested so far"]
+    lines.extend(_tested_lines(coverage) or ["- (nothing tested yet)"])
     lines += ["", "## Auth assets", "```", json.dumps(auth_assets, indent=2), "```", "", "## Known assets"]
     asset_lines = _lines_from_known_assets(known_assets)
     lines.extend(asset_lines or ["- (none recorded)"])

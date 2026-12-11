@@ -905,3 +905,75 @@ def test_run_intervention_forbidden_for_a_different_runs_token(monkeypatch, tmp_
     client = TestClient(app)
     r = client.get("/api/runs/run-hir6/intervention", headers=_headers(other_token))
     assert r.status_code == 403
+
+
+# ── Instant HTML report (GET /api/runs/<id>/report) ───────────────────────────
+
+def _run_with_findings(monkeypatch, tmp_path, run_id: str) -> Path:
+    workdir = _setup_run_with_session(
+        monkeypatch, tmp_path, run_id,
+        {"id": "s", "status": "complete", "target": "https://rep.example", "depth": "thorough"},
+    )
+    (workdir / "findings.json").write_text(json.dumps({"findings": [
+        {"title": "SQL injection", "severity": "critical", "target": "https://rep.example/x"},
+    ]}), encoding="utf-8")
+    return workdir
+
+
+def test_run_report_renders_html_for_operator(monkeypatch, tmp_path):
+    _run_with_findings(monkeypatch, tmp_path, "run-rep1")
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-rep1/report", headers=_headers(token))
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert "Penetration Test Report" in r.text
+    assert "SQL injection" in r.text
+    assert "content-disposition" not in {k.lower() for k in r.headers}
+
+
+def test_run_report_download_sets_attachment_header(monkeypatch, tmp_path):
+    _run_with_findings(monkeypatch, tmp_path, "run-rep2")
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    r = client.get("/api/runs/run-rep2/report?download=1", headers=_headers(token))
+    assert r.status_code == 200
+    assert r.headers["content-disposition"].startswith("attachment; filename=")
+    assert ".html" in r.headers["content-disposition"]
+
+
+def test_run_report_forbidden_for_a_different_runs_token(monkeypatch, tmp_path):
+    _run_with_findings(monkeypatch, tmp_path, "run-rep3")
+    from control_plane import orchestrator
+    other_wd = tmp_path / "runs" / "run-rep-other"
+    other_wd.mkdir(parents=True, exist_ok=True)
+    db_store.get_repository().upsert_run(
+        "run-rep-other", {"run_id": "run-rep-other", "target": "x", "status": "running"}, str(other_wd))
+    other_token = orchestrator.mint_existing_run_token("run-rep-other")["token"]
+    r = TestClient(app).get("/api/runs/run-rep3/report", headers=_headers(other_token))
+    assert r.status_code == 403
+
+
+def test_run_report_404_on_unsafe_run_path(monkeypatch, tmp_path):
+    _run_with_findings(monkeypatch, tmp_path, "run-rep4")
+    from control_plane import orchestrator
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator._contained_workdir",
+               side_effect=orchestrator.UnsafeRunPath("crafted")):
+        r = client.get("/api/runs/run-rep4/report", headers=_headers(token))
+    assert r.status_code == 404
+    assert r.json() == {"error": "run not found"}
+
+
+def test_run_report_masks_generation_failure(monkeypatch, tmp_path):
+    # A broken report must 500 cleanly (and the log path sanitises the run id) —
+    # never leak a traceback to the browser.
+    _run_with_findings(monkeypatch, tmp_path, "run-rep5")
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("core.reporting.build_report_html", side_effect=RuntimeError("boom /etc/passwd")):
+        r = client.get("/api/runs/run-rep5/report", headers=_headers(token))
+    assert r.status_code == 500
+    assert r.json() == {"error": "report generation failed"}
+    assert "boom" not in r.text

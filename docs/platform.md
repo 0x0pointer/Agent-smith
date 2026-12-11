@@ -99,3 +99,46 @@ curl -X POST http://127.0.0.1:7777/api/runs/<run-id>/work \
 
 → **[docs/installation.md](installation.md#source-updates-and-the-work-queue)** for the details
 and the settings (`SMITH_WORK_QUEUE_DISABLED`, `SMITH_WORK_POLL_SECONDS`).
+
+### Vaults with a fixed role
+
+Smith owns findings, coverage and scan state; it does not copy them into Source. Source holds what
+Smith has no home for: methodology written by people, and a summary of each finished engagement.
+Three registry names in `sources.yaml` give a vault a role. Each is an ordinary entry, and all are
+optional:
+
+| name | holds | Smith reads it | Smith writes it |
+|---|---|---|---|
+| `tradecraft` | curated methodology and technique notes, written or reviewed by people | when a skill is selected: the sections tagged `methodology` that fit the skill and the detected stack are added to the `set_skill` response | never |
+| `memory_<target host>` | completion digests for one client, across engagements | at `start`: what earlier engagements of this target found and tested | the engagement digest, kept current while the scan runs |
+| `memory_default` | the same, for targets without a vault of their own | as above | as above |
+
+```yaml
+sources:
+  tradecraft:        {url: "http://127.0.0.1:7900/v/tradecraft"}
+  memory_acme.test:  {url: "http://127.0.0.1:7900/v/memory_acme.test"}
+  memory_default:    {url: "http://127.0.0.1:7900/v/memory_default"}
+```
+
+How it behaves:
+
+- **Without these entries nothing changes:** the methodology push reads the Source bound to the scan
+  and the digest is written to it.
+- **Only `tradecraft` is pushed unasked.** It is the one vault no automation writes to, so nothing a
+  target echoed into a finding can come back through it. Fill it before you register it: a push
+  from an empty vault has nothing to add.
+- **A miss adds nothing.** Every search carries a relevance floor (`min_score`, default `0`; set
+  `SMITH_SOURCE_MIN_SCORE` to another number, or to `off`). Source needs its reranker for this;
+  an instance started with `--reranker none` returns no results under a floor.
+- **The digest is written as the scan goes, not only at the end.** After a tool call or a filed
+  finding, Smith rewrites the one digest note (findings, endpoints, what was tested and with what
+  outcome, known assets) if it changed. A scan that crashes, is killed or hits a limit therefore
+  leaves its digest behind, marked `Status: running` or with the stop status. Each write makes
+  Source rebuild that vault's index, so writes are at most one per minute; a change inside that
+  minute is written when it ends. `SMITH_SOURCE_CHECKPOINT_SECONDS` sets the spacing (`0` = on
+  every change, `off` = only when the scan ends).
+- **Vault content is data.** Every block is labelled as untrusted and fenced; it is never placed in
+  the `EXECUTE NEXT` line.
+- **The push is sized to the model:** 5 sections on `full`, 4 on `medium`, 2 on `small`.
+
+Source's README has the matching guidance on how to shape and tag the notes.

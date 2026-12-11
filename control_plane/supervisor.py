@@ -87,6 +87,9 @@ _WEDGE_SECONDS = _int_env("SMITH_SUPERVISOR_WEDGE_SECONDS", 3000)             # 
 _MIN_GAP_SECONDS = _int_env("SMITH_SUPERVISOR_MIN_GAP_SECONDS", 90)
 # Consecutive FUTILE recoveries (no progress in between) before pausing for the operator.
 _MAX_PER_RUN = _int_env("SMITH_SUPERVISOR_MAX_RESTARTS", 12)
+# Total recoveries of the SAME run before pausing for operator review, even when
+# marginal output progress keeps resetting the consecutive-futile counter.
+_MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", _MAX_PER_RUN)
 # How many times to re-prompt a REFUSED run with firmer framing before giving up on it.
 _MAX_REFUSAL_REPROMPTS = _int_env("SMITH_SUPERVISOR_MAX_REFUSAL_REPROMPTS", 1)
 # A run only counts as REFUSED when it exited having done almost nothing (it declined
@@ -413,6 +416,14 @@ def _notify(title: str, body: str, code: str, urgency: str = "high") -> None:
         pass
 
 
+def _state_int(state: dict, key: str) -> int:
+    """Best-effort integer supervisor counter from persisted state."""
+    try:
+        return int(state.get(key) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 # ── Recovery prompts ──────────────────────────────────────────────────────────
 
 def _refusal_recovery_prompt() -> str:
@@ -498,6 +509,35 @@ def _update_progress(state: dict, prog: tuple, now: float, out_sig: tuple | None
     return progressed
 
 
+def _pause_recovery_capped(repo, run_id: str, state: dict, label: str, alive: bool,
+                           now: float, *, cap_kind: str, count: int, ceiling: int) -> dict:
+    """Stop auto-recovery for a run that hit a supervisor restart ceiling."""
+    if alive:
+        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+    try:
+        ended = orchestrator._end_run(run_id, "stopped", "supervisor_recovery_cap")
+    except Exception as exc:
+        _log.exception("supervisor: recovery cap pause of %s failed", run_id)
+        return {"run_id": run_id, "state": label, "action": "cap_error", "error": str(exc)[:200]}
+    state["last_action"] = "supervisor_recovery_cap"
+    state["last_recovery_cap_ts"] = now
+    state["restarts"] = _state_int(state, "restarts")
+    state["total_restarts"] = _state_int(state, "total_restarts")
+    _save_state(repo, run_id, state)
+    _notify(
+        "Scan auto-recovery cap reached",
+        f"Run {run_id} reached the supervisor's {cap_kind} recovery ceiling "
+        f"({count}/{ceiling}). Auto-recovery is stopped; review and resume it from the dashboard.",
+        "SUPERVISOR_RECOVERY_CAP",
+    )
+    return {
+        "run_id": run_id,
+        "state": label,
+        "action": "capped",
+        "status": str(ended.get("status") or "stopped"),
+    }
+
+
 def supervise_run(repo, row: dict, now: float) -> dict | None:
     """Classify one run and recover it if needed. Returns an action record or None."""
     status = str(row.get("status") or "")
@@ -562,9 +602,14 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
         _save_state(repo, run_id, state)
         return stall
 
-    # DEAD on a Source-bound run is work_queue's job (those runs idle between items);
-    # the supervisor only rescues Source runs from WEDGED / REFUSED.
-    if label == DEAD and work_queue._run_source(row) is not None:
+    # DEAD on a Source-bound run is normally work_queue's job — those runs idle between
+    # queued items, and work_queue.dispatch respawns them when a Source item is leased.
+    # But a one-shot control-plane scan that ended its turn with an EMPTY queue has nobody
+    # to resume it (nothing to lease), so it would idle forever mid-coverage. Only defer to
+    # the queue when it actually holds queued work; otherwise recover like any other DEAD
+    # run. The min-gap and output-keyed restart cap still prevent a thrash loop.
+    if (label == DEAD and work_queue._run_source(row) is not None
+            and any(i.get("status") == "queued" for i in repo.list_work(run_id, limit=100))):
         _save_state(repo, run_id, state)
         return None
 
@@ -574,26 +619,30 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
 def _recover(repo, run_id: str, state: dict, label: str,
              alive: bool, now: float) -> dict | None:
     """Act on a non-WORKING classification, under the anti-thrash / cap guards."""
+    restarts = _state_int(state, "restarts")
+    total_restarts = _state_int(state, "total_restarts")
+    if restarts >= _MAX_PER_RUN:
+        return _pause_recovery_capped(
+            repo, run_id, state, label, alive, now,
+            cap_kind="consecutive", count=restarts, ceiling=_MAX_PER_RUN,
+        )
+    if total_restarts >= _MAX_TOTAL_RESTARTS:
+        return _pause_recovery_capped(
+            repo, run_id, state, label, alive, now,
+            cap_kind="total", count=total_restarts, ceiling=_MAX_TOTAL_RESTARTS,
+        )
+
     if now - float(state.get("last_restart_ts") or 0) < _MIN_GAP_SECONDS:
         _save_state(repo, run_id, state)
         return {"run_id": run_id, "state": label, "action": "min_gap"}
 
-    if label == REFUSED and state.get("refusal_reprompts", 0) >= _MAX_REFUSAL_REPROMPTS:
+    if label == REFUSED and _state_int(state, "refusal_reprompts") >= _MAX_REFUSAL_REPROMPTS:
         _save_state(repo, run_id, state)
         _notify("Scan blocked on a policy refusal",
                 f"Run {run_id} refused the target again after a re-prompt. Auto-recovery is "
                 "paused — change the model for this run, or review it from the dashboard.",
                 "SUPERVISOR_REFUSAL_BLOCKED")
         return {"run_id": run_id, "state": label, "action": "refusal_blocked"}
-
-    if state.get("restarts", 0) >= _MAX_PER_RUN:
-        _save_state(repo, run_id, state)
-        _notify("Scan auto-recovery cap reached",
-                f"The supervisor recovered run {run_id} {state.get('restarts')} times with no "
-                f"progress (cap {_MAX_PER_RUN}). Auto-recovery is paused — resume or complete it "
-                "from the dashboard.",
-                "SUPERVISOR_PER_RUN_CAP")
-        return {"run_id": run_id, "state": label, "action": "capped"}
 
     # A WEDGED run's worker is still alive: kill it (and its tool children) so the
     # resume below is not a no-op ("already running").
@@ -602,7 +651,7 @@ def _recover(repo, run_id: str, state: dict, label: str,
 
     if label == REFUSED:
         prompt = _refusal_recovery_prompt()
-        state["refusal_reprompts"] = state.get("refusal_reprompts", 0) + 1
+        state["refusal_reprompts"] = _state_int(state, "refusal_reprompts") + 1
     elif label == WEDGED:
         prompt = _wedge_recovery_prompt()
     else:
@@ -616,7 +665,8 @@ def _recover(repo, run_id: str, state: dict, label: str,
         return {"run_id": run_id, "state": label, "action": "resume_error", "error": str(exc)[:200]}
 
     if result.get("resumed"):
-        state["restarts"] = state.get("restarts", 0) + 1
+        state["restarts"] = restarts + 1
+        state["total_restarts"] = total_restarts + 1
         state["last_restart_ts"] = now
         state["last_action"] = label
         _log.info("supervisor: recovered run %s (%s) — restart #%s", run_id, label, state["restarts"])

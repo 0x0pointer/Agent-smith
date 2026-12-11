@@ -51,6 +51,33 @@ _MEMORY = os.environ.get("SMITH_ZAP_MEMORY", "4g")      # ZAP JVM + a real Firef
 _SHM = os.environ.get("SMITH_ZAP_SHM", "2g")            # Firefox crashes on a tiny /dev/shm
 _PULL_TIMEOUT = int(os.environ.get("SMITH_ZAP_PULL_TIMEOUT", "600"))
 
+
+def _memory_mb(spec: str) -> int | None:
+    """Parse a docker --memory value ("4g", "4096m", "512000k", plain bytes) to MiB."""
+    spec = spec.strip().lower().removesuffix("b")
+    mult = {"k": 1 / 1024, "m": 1, "g": 1024}.get(spec[-1:], 1 / (1024 * 1024))
+    num = spec[:-1] if spec[-1:] in ("k", "m", "g") else spec
+    try:
+        return int(float(num) * mult)
+    except ValueError:
+        return None
+
+
+def _heap_flag() -> str | None:
+    """JVM heap cap for ZAP, sized to fit the container.
+
+    zap.sh sizes the heap as 1/4 of "available" memory, but only reads the cgroup-v1
+    limit; on a cgroup-v2 host (Docker Desktop, modern Linux) it falls back to the HOST
+    total, e.g. -Xmx8009m inside a 4g container, which then sits pinned at its limit.
+    zap.sh honours an explicit -Xmx argument, so pass one: half the container, leaving
+    the rest for JVM non-heap memory and the real Firefox. SMITH_ZAP_HEAP overrides
+    (e.g. "3g"); set it to "auto" to restore ZAP's own sizing."""
+    override = os.environ.get("SMITH_ZAP_HEAP", "").strip()
+    if override.lower() == "auto":
+        return None
+    mb = _memory_mb(override) if override else (_memory_mb(_MEMORY) or 0) // 2
+    return f"-Xmx{mb}m" if mb and mb >= 256 else None
+
 # Must match tools/zap/client_spider_hook.py — the markers framing the URL list on stdout.
 _URLS_BEGIN = "=== SMITH_ZAP_URLS_BEGIN ==="
 _URLS_END = "=== SMITH_ZAP_URLS_END ==="
@@ -168,6 +195,7 @@ async def run_client_spider(target: str, minutes: int = 5, auth: dict | None = N
         "zap-baseline.py", "-t", _host_rewrite(target),
         "-j", "--client-spider", "-m", str(max(1, minutes)),
         "--hook=/zap/hook.py",
+        *(["-z", _heap_flag()] if _heap_flag() else []),   # fit the JVM heap to --memory
         "-I",   # don't fail the run on WARN-level alerts; we read the exit code only for RUN/FAIL
     ]
     try:

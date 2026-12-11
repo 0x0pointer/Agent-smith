@@ -158,3 +158,29 @@ def test_build_cli_unchanged(digest_env, capsys):
 
 def test_main_missing_session(digest_env):
     assert bed.main(["--session", "does-not-exist.json"]) == 2
+
+
+def test_project_notes_digest_lists_what_was_tested_and_every_finding():
+    findings = [{"id": f"f{i}", "title": f"Issue {i}", "severity": "low"} for i in range(30)]
+    findings[0].update({"endpoint": "POST /login", "cve": "CVE-2024-0001"})
+    coverage = {
+        "endpoints": [{"id": "ep1", "method": "POST", "path": "/login"},
+                      {"id": "ep2", "method": "GET", "path": "/search"}],
+        "matrix": [
+            {"endpoint_id": "ep1", "param": "user", "injection_type": "sqli", "status": "vulnerable"},
+            {"endpoint_id": "ep1", "param": "user", "injection_type": "xss", "status": "tested_clean"},
+            {"endpoint_id": "ep2", "param": "q", "injection_type": "ssti", "status": "pending"},
+            {"endpoint_id": "gone", "param": "", "injection_type": "cors", "status": "not_applicable"},
+        ],
+    }
+    text = bed.project_notes({"id": "s", "target": "http://demo"}, findings, coverage=coverage)[0]["text"]
+    assert "- [LOW] Issue 0 — POST /login (CVE-2024-0001)" in text
+    assert "- [LOW] Issue 29" in text                       # no longer cut at 20
+    assert "## Tested so far" in text
+    assert "- Totals: 1 vulnerable, 1 tested_clean, 1 not_applicable" in text
+    assert "- POST /login: sqli[user]=vulnerable, xss[user]=tested_clean" in text
+    assert "- gone: cors=not_applicable" in text
+    assert "ssti" not in text                               # pending is not "tested"
+
+    empty = bed.project_notes({"id": "s", "target": "http://demo"}, [])[0]["text"]
+    assert "- (nothing tested yet)" in empty
