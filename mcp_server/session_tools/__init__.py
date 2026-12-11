@@ -67,7 +67,7 @@ from .start_helpers import (
     _prior_findings_brief,
     _start_first_move,
 )
-from .start import _start_response, _do_start
+from .start import _start_response, _do_start, _do_start_async
 from .integrity_gates import (
     _skipped_no_evidence_blocker,
     _integrity_blockers,
@@ -303,6 +303,8 @@ async def _dispatch_async_action(action: str, opts: dict) -> str | None:
         return _do_complete()
     if action == "set_skill":
         return await _do_set_skill_async(opts)
+    if action == "start":
+        return await _do_start_async(opts)
     return None
 
 
