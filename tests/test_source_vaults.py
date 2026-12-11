@@ -200,12 +200,16 @@ def test_register_is_idempotent_and_preserves_existing_entries(monkeypatch, tmp_
     source_vaults._register("alpha", "http://127.0.0.1:7803", v, db)
     source_vaults._register("beta", "http://127.0.0.1:7804", v, db)
     text = registry.read_text(encoding="utf-8")
-    assert "team-notes:" in text and "alpha:" in text and "beta:" in text
+    assert "team-notes:" in text
+    assert "alpha:" in text
+    assert "beta:" in text
     # re-register alpha with a new url → single, updated entry (idempotent)
     source_vaults._register("alpha", "http://127.0.0.1:7899", v, db)
     text = registry.read_text(encoding="utf-8")
     assert text.count("alpha:") == 1
-    assert "7899" in text and "team-notes:" in text and "beta:" in text
+    assert "7899" in text
+    assert "team-notes:" in text
+    assert "beta:" in text
 
 
 def test_concurrent_registration_never_clobbers(monkeypatch, tmp_path):

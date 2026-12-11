@@ -176,6 +176,23 @@ def _atomic_write_text(p: Path, content: str) -> None:
         raise
 
 
+def _splice_entry(lines: list[str], head: int, name: str, entry: str) -> None:
+    """Within the ``sources:`` block opening at ``head``, replace the entry named ``name`` in
+    place when it already exists, else insert ``entry`` after the block's last line. Split out
+    of ``_register`` so neither function's control flow grows past what is easy to follow."""
+    end = head + 1
+    for i in range(head + 1, len(lines)):
+        stripped = lines[i].strip()
+        if stripped and not stripped.startswith("#") and not lines[i].startswith(" "):
+            break                                       # the next top-level key
+        if stripped.startswith(f"{name}:"):
+            lines[i] = entry                            # idempotent update in place
+            return
+        if stripped:
+            end = i + 1
+    lines.insert(end, entry)
+
+
 def _register(name: str, url: str, vault: Path, db: Path) -> None:
     """Add the vault to the registry file, inside its ``sources:`` block.
 
@@ -194,20 +211,7 @@ def _register(name: str, url: str, vault: Path, db: Path) -> None:
         if head is None:
             lines += ["sources:", entry]
         else:
-            end = head + 1
-            replaced = False
-            for i in range(head + 1, len(lines)):
-                stripped = lines[i].strip()
-                if stripped and not stripped.startswith("#") and not lines[i].startswith(" "):
-                    break                               # the next top-level key
-                if stripped.startswith(f"{name}:"):
-                    lines[i] = entry                    # idempotent update in place
-                    replaced = True
-                    break
-                if stripped:
-                    end = i + 1
-            if not replaced:
-                lines.insert(end, entry)
+            _splice_entry(lines, head, name, entry)
         _atomic_write_text(registry, "\n".join(lines) + "\n")
 
 
