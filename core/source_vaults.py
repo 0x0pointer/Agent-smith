@@ -11,12 +11,14 @@ folder is always inside the vaults folder, and nothing goes through a shell.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -134,27 +136,79 @@ def _as_registry_path(path: Path) -> str:
     return text
 
 
+@contextlib.contextmanager
+def _registry_lock(registry: Path):
+    """Exclusive cross-process lock guarding the registry read-modify-write, so two
+    overlapping vault registrations (two New-Scan 'add vault' clicks, or a scan that
+    registers its vault while another is being added) serialize instead of clobbering
+    each other's entry. Degrades to a no-op where ``fcntl`` is unavailable (non-POSIX);
+    the atomic swap below still prevents a half-written file — only the lost-update
+    window reopens there."""
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = registry.with_name(registry.name + ".lock")
+    try:
+        import fcntl
+    except Exception:
+        yield
+        return
+    with open(lock_path, "w") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _atomic_write_text(p: Path, content: str) -> None:
+    """Write ``content`` to ``p`` via a temp file + ``os.replace`` (same-dir atomic rename),
+    so a reader — or a concurrent registrant holding the lock next — never sees a half-written
+    registry."""
+    fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _register(name: str, url: str, vault: Path, db: Path) -> None:
-    """Add the vault to the registry file, inside its ``sources:`` block."""
+    """Add the vault to the registry file, inside its ``sources:`` block.
+
+    The read-modify-write runs under an exclusive lock and is committed atomically, so
+    concurrent registrations can never silently drop a just-added vault (the bug that lost
+    a vault added while another scan was being set up). Idempotent: an existing entry for
+    ``name`` is replaced in place rather than duplicated."""
     registry = _sources._registry_path()
     entry = f'  {name}: {{url: "{url}", vault: "{_as_registry_path(vault)}", db: "{_as_registry_path(db)}"}}'
-    try:
-        lines = registry.read_text(encoding="utf-8").splitlines()
-    except FileNotFoundError:
-        lines = []
-    head = next((i for i, line in enumerate(lines) if line.strip() == "sources:" and not line.startswith(" ")), None)
-    if head is None:
-        lines += ["sources:", entry]
-    else:
-        end = head + 1
-        for i in range(head + 1, len(lines)):
-            stripped = lines[i].strip()
-            if stripped and not stripped.startswith("#") and not lines[i].startswith(" "):
-                break                               # the next top-level key
-            if stripped:
-                end = i + 1
-        lines.insert(end, entry)
-    registry.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with _registry_lock(registry):
+        try:
+            lines = registry.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            lines = []
+        head = next((i for i, line in enumerate(lines) if line.strip() == "sources:" and not line.startswith(" ")), None)
+        if head is None:
+            lines += ["sources:", entry]
+        else:
+            end = head + 1
+            replaced = False
+            for i in range(head + 1, len(lines)):
+                stripped = lines[i].strip()
+                if stripped and not stripped.startswith("#") and not lines[i].startswith(" "):
+                    break                               # the next top-level key
+                if stripped.startswith(f"{name}:"):
+                    lines[i] = entry                    # idempotent update in place
+                    replaced = True
+                    break
+                if stripped:
+                    end = i + 1
+            if not replaced:
+                lines.insert(end, entry)
+        _atomic_write_text(registry, "\n".join(lines) + "\n")
 
 
 # ── Running Source ───────────────────────────────────────────────────────────

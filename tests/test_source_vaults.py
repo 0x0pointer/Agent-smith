@@ -187,3 +187,49 @@ def test_the_vault_list_says_what_can_be_created_and_started(env, monkeypatch):
     assert listing["can_create"] is True
     assert {s["name"]: s["startable"] for s in listing["sources"]} == {"acme": True, "team-notes": False}
     assert "vault" not in str(listing) and "folder" not in str(listing)     # no local paths in the list
+
+
+def test_register_is_idempotent_and_preserves_existing_entries(monkeypatch, tmp_path):
+    """_register keeps every prior entry and updates an existing name in place rather than
+    duplicating it (so a retry or re-add never corrupts the registry)."""
+    registry = tmp_path / "sources.yaml"
+    registry.write_text("# registry\nsources:\n  team-notes: {url: \"http://127.0.0.1:7801\"}\n",
+                        encoding="utf-8")
+    monkeypatch.setenv("SOURCE_REGISTRY", str(registry))
+    v, db = tmp_path / "v", tmp_path / "d.sqlite"
+    source_vaults._register("alpha", "http://127.0.0.1:7803", v, db)
+    source_vaults._register("beta", "http://127.0.0.1:7804", v, db)
+    text = registry.read_text(encoding="utf-8")
+    assert "team-notes:" in text and "alpha:" in text and "beta:" in text
+    # re-register alpha with a new url → single, updated entry (idempotent)
+    source_vaults._register("alpha", "http://127.0.0.1:7899", v, db)
+    text = registry.read_text(encoding="utf-8")
+    assert text.count("alpha:") == 1
+    assert "7899" in text and "team-notes:" in text and "beta:" in text
+
+
+def test_concurrent_registration_never_clobbers(monkeypatch, tmp_path):
+    """Many overlapping _register calls (the race that silently dropped a vault added while
+    another scan was being set up) must all survive — the lock serializes the read-modify-write."""
+    import threading
+    registry = tmp_path / "sources.yaml"
+    registry.write_text("# registry\nsources:\n  team-notes: {url: \"http://127.0.0.1:7801\"}\n",
+                        encoding="utf-8")
+    monkeypatch.setenv("SOURCE_REGISTRY", str(registry))
+    v, db = tmp_path / "v", tmp_path / "d.sqlite"
+    names = [f"vault{i}" for i in range(12)]
+    barrier = threading.Barrier(len(names))
+
+    def reg(n):
+        barrier.wait()                       # release all threads together for max contention
+        source_vaults._register(n, "http://127.0.0.1:7900", v, db)
+
+    threads = [threading.Thread(target=reg, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    text = registry.read_text(encoding="utf-8")
+    assert "team-notes:" in text
+    for n in names:
+        assert f"{n}:" in text, f"{n} was clobbered by a concurrent registration"
