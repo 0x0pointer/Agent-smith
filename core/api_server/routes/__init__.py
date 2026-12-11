@@ -76,6 +76,7 @@ from .triage_routes import (  # noqa: E402,F401
     api_triage,
     api_triage_cancel,
     api_force_stop,
+    api_pause,
 )
 from .smith_routes import (  # noqa: E402,F401
     api_smith_status,

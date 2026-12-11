@@ -1495,6 +1495,18 @@ def stop_run(run_id: str) -> dict:
     return _end_run(run_id, "stopped", "operator_stop")
 
 
+def pause_run(run_id: str) -> dict:
+    """Pause the run: stop its agent and tooling but leave it RESUMABLE.
+
+    Mechanically a stop — the run lands in the ``stopped`` state, which
+    ``resume_run`` picks straight back up (revives the worker, flips it back to
+    running). The ONLY difference from ``stop_run`` is the stop_reason: an
+    operator pause is a reversible hold ("I'll continue this later"), not an end,
+    so the UI and telemetry can tell the two apart. Resume is the existing
+    Resume button / POST /api/runs/{id}/resume."""
+    return _end_run(run_id, "stopped", "operator_pause")
+
+
 def complete_run(run_id: str, notes: str = "") -> dict:
     """The operator completes the run: its agent stops and it is marked complete.
 

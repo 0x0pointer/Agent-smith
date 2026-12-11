@@ -306,6 +306,45 @@ def test_resume_run_revives_a_stopped_run(monkeypatch, tmp_path):
     assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "running"
 
 
+def test_pause_run_stops_the_run_but_leaves_it_resumable(monkeypatch, tmp_path):
+    """Pause lands the run in the resumable 'stopped' state with the operator_pause
+    reason (so it's distinguishable from a hard stop), and resume_run revives it."""
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
+    run_id = created["run_id"]
+
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+    ):
+        paused = orchestrator.pause_run(run_id)
+
+    # Reversible: 'stopped' is a resumable terminal, NOT 'complete'.
+    assert paused["status"] == "stopped"
+    # The agent and its tooling were actually torn down.
+    stop_worker.assert_called_once()
+    stop_tools.assert_called_once()
+
+    from core import db as _db
+
+    snap = _db.load_snapshot("session", run_id=run_id) or {}
+    assert snap.get("status") == "stopped"
+    assert snap.get("stop_reason") == "operator_pause"   # distinct from stop_run's operator_stop
+
+    # Resume picks it straight back up.
+    with (
+        patch("control_plane.orchestrator._worker_alive", return_value=False),
+        patch("control_plane.orchestrator._spawn_worker", return_value=9999) as spawn,
+    ):
+        res = orchestrator.resume_run(run_id)
+    assert res["resumed"] is True and res["pid"] == 9999
+    spawn.assert_called_once()
+    assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "running"
+
+
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
     monkeypatch.setattr("control_plane.orchestrator._start_database", lambda: {"database": "healthy"})
     monkeypatch.setattr("control_plane.orchestrator._wait_for_database", lambda timeout_s=15.0: True)

@@ -34,6 +34,7 @@ REASONS = {
     "stalled": "Smith stopped making progress and was shut down.",
     "hung":    "Smith stopped responding and was shut down.",
     "stopped": "Smith is not running.",
+    "paused":  "Scan paused by the operator — press Resume to continue.",
 }
 
 
