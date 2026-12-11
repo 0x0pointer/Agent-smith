@@ -25,7 +25,7 @@ let _kb = {
   notes: [], filter: '', open: '', openTitle: '',
   view: 'read', graph: null, graphFor: '', cy: null,
   chat: [], asking: false,
-  canCreate: false, creating: false, starting: false,
+  canCreate: false, creating: false, starting: false, syncing: false,
 };
 
 function _kbApi(suffix) {
@@ -83,7 +83,52 @@ async function kbRefresh() {
   _kb.current = wanted;
   _kbRenderSources();
   if (_kb.loadedFor !== _kb.current) await _kbLoadNotes();
-  else _kbRenderChat();
+  else { _kbRenderChat(); await _kbSyncNotes(); }      // already open: pick up what changed
+}
+
+// ── Staying current ──────────────────────────────────────────────────────────
+// A vault changes while the page is open: a running scan writes its digest, notes are
+// added on disk, another operator saves an answer. The page used to load a vault's notes
+// once and keep that list until a hard refresh. Now it asks again whenever the tab is
+// opened or comes back into view, and every _KB_SYNC_MS while it stays visible, and
+// redraws only what changed: the open note, the search and the chat are left alone.
+const _KB_SYNC_MS = 15000;
+
+function _kbNotesKey(notes) {
+  return (notes || []).map(n => n.path + '\u0000' + (n.chunks == null ? '' : n.chunks)).join('\u0001');
+}
+
+function _kbVisible() {
+  const page = document.getElementById('tab-knowledge');
+  return !!page && !document.hidden && page.offsetParent !== null;
+}
+
+async function _kbSyncNotes() {
+  if (!_kb.current || _kb.loadedFor !== _kb.current || _kb.syncing) return;
+  _kb.syncing = true;
+  try {
+    const forSource = _kb.current;
+    const res = await _pfGet(_kbApi('/notes'));
+    if (forSource !== _kb.current || _kb.loadedFor !== forSource) return;
+    if (!res.ok) return;                       // a blip: keep what is on screen
+    const notes = res.data.notes || [];
+    if (_kbNotesKey(notes) === _kbNotesKey(_kb.notes)) return;
+    _kb.notes = notes;
+    _kb.graph = null;                          // the map is drawn from the notes
+    _kbRenderTree();
+    const view = document.getElementById('kb-view');
+    if (view && view.querySelector('.kb-welcome')) _kbShowWelcome();   // the overview's counts
+    if (_kb.view === 'map') _kbLoadGraph();
+  } finally {
+    _kb.syncing = false;
+  }
+}
+
+function _kbStartSync() {
+  setInterval(() => { if (_kbVisible()) _kbSyncNotes(); }, _KB_SYNC_MS);
+  const wake = () => { if (_kbVisible()) _kbSyncNotes(); };
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('focus', wake);
 }
 
 function _kbRenderSources() {
@@ -718,6 +763,7 @@ function _initKnowledge() {
   const page = document.getElementById('tab-knowledge');
   if (!page) return;
   page.addEventListener('click', _kbOnClick);
+  _kbStartSync();
 
   const search = document.getElementById('kb-search-form');
   if (search) search.addEventListener('submit', ev => { ev.preventDefault(); _kbSearch(); });

@@ -110,7 +110,7 @@ optional:
 | name | holds | Smith reads it | Smith writes it |
 |---|---|---|---|
 | `tradecraft` | curated methodology and technique notes, written or reviewed by people | when a skill is selected: the sections tagged `methodology` that fit the skill and the detected stack are added to the `set_skill` response | never |
-| `memory_<target host>` | completion digests for one client, across engagements | at `start`: what earlier engagements of this target found and tested | one digest per `complete()` |
+| `memory_<target host>` | completion digests for one client, across engagements | at `start`: what earlier engagements of this target found and tested | the engagement digest, kept current while the scan runs |
 | `memory_default` | the same, for targets without a vault of their own | as above | as above |
 
 ```yaml
@@ -130,6 +130,13 @@ How it behaves:
 - **A miss adds nothing.** Every search carries a relevance floor (`min_score`, default `0`; set
   `SMITH_SOURCE_MIN_SCORE` to another number, or to `off`). Source needs its reranker for this;
   an instance started with `--reranker none` returns no results under a floor.
+- **The digest is written as the scan goes, not only at the end.** After a tool call or a filed
+  finding, Smith rewrites the one digest note (findings, endpoints, what was tested and with what
+  outcome, known assets) if it changed. A scan that crashes, is killed or hits a limit therefore
+  leaves its digest behind, marked `Status: running` or with the stop status. Each write makes
+  Source rebuild that vault's index, so writes are at most one per minute; a change inside that
+  minute is written when it ends. `SMITH_SOURCE_CHECKPOINT_SECONDS` sets the spacing (`0` = on
+  every change, `off` = only when the scan ends).
 - **Vault content is data.** Every block is labelled as untrusted and fenced; it is never placed in
   the `EXECUTE NEXT` line.
 - **The push is sized to the model:** 5 sections on `full`, 4 on `medium`, 2 on `small`.
