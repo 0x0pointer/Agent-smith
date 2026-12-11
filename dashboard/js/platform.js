@@ -151,6 +151,16 @@ function _pfLiveRuns() {
   return runs.filter(r => r.active || r.status === 'idle');
 }
 
+// Genuinely-running scans only (worker alive → active=true). An 'idle' run (worker
+// died, not yet resumed) is live-but-paused: it belongs in the Scans list, but must
+// NOT appear under the Home "Running now" heading, which otherwise mislabels a paused
+// scan as running — the card's own status pill even reads "Idle". Idle runs still
+// surface on the Scans tab and, when flagged, in the "Need you" panel.
+function _pfRunningRuns() {
+  const runs = (_pfOverview && _pfOverview.runs) || [];
+  return runs.filter(r => r.active);
+}
+
 function _pfProgress(run) {
   const cov = run.coverage || {};
   if (!cov.total) return '';
@@ -251,7 +261,7 @@ function _pfRenderHome() {
 
   const running = document.getElementById('pf-home-running');
   if (running) {
-    const live = _pfLiveRuns().slice(0, 4);
+    const live = _pfRunningRuns().slice(0, 4);
     running.innerHTML = live.length
       ? live.map(r => _pfRunCard(r, true)).join('')
       : '<div class="pf-empty"><p>No scan is running. Enter a target above to start one.</p></div>';
