@@ -172,18 +172,31 @@ def open_bridges(findings_data: dict) -> int:
         chain_fids = _chain_fids(findings_data)
         findings = {f.get("id"): f for f in findings_data.get("findings", [])}
 
-        def _dismissed(fid: str) -> bool:
-            return any(isinstance(lead, dict) and lead.get("status") in ("done", "dismissed")
-                       for lead in (findings.get(fid, {}) or {}).get("escalation_leads", []) or [])
+        def _real(fid: str) -> bool:
+            """A candidate endpoint is a genuine bridge only when it resolves to a REAL confirmed
+            finding — not a false positive, and not a phantom id the graph synthesised. Phantom
+            candidates are what kept this count above zero forever (the Phase-A wedge): the graph
+            regenerates speculative bridges whose endpoints are not real findings, so they can
+            never be 'covered' or 'dismissed' and depth never saturates."""
+            f = findings.get(fid)
+            return bool(f) and f.get("status", "confirmed") != "false_positive"
 
         n = 0
         for b in candidate_chains(build_graph()):
             if b.get("kind") != "primitive_unblock":
                 continue
             pid, bid = b.get("provider_id", ""), b.get("blocked_id", "")
+            if not _real(pid) or not _real(bid):
+                continue  # phantom candidate — not a real unblock obligation, never counts
+            # Discharged when a filed chain covers both ends OR the blocked finding is already
+            # PURSUED (driven to a terminal, or a documented dead-end). Using _pursued (not merely
+            # 'dismissed') makes predicate (iv) a subset of (iii): once every high/critical finding
+            # is pursued, every real bridge's blocked end is too, so open_bridges reaches 0 exactly
+            # when depth is genuinely mined out — the cure for the never-saturating wedge.
             covered = pid in chain_fids and bid in chain_fids
-            if not covered and not _dismissed(bid):
-                n += 1
+            if covered or _pursued(findings.get(bid, {}) or {}, chain_fids):
+                continue
+            n += 1
         return n
     except Exception:
         return 0
