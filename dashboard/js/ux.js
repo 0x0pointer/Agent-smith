@@ -252,7 +252,12 @@ function _runNeedsYou(run) {
   } else if (run === 'restart') {
     _uxGet(() => restartSmith(), null);
   } else if (run.indexOf('tab:') === 0) {
-    _uxGet(() => switchTab(run.slice(4)), null);
+    const tab = run.slice(4);
+    _uxGet(() => switchTab(tab), null);
+    // The Timeline is a read-only feed, so routing a "needs you" row there (a QA alert)
+    // left the operator on a dead-end view with no way to respond. Open the steering
+    // composer too, so they can instruct Smith directly from where they were sent.
+    if (tab === 'timeline') _uxGet(() => toggleCmdComposer(true), null);
   }
 }
 

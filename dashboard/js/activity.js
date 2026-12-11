@@ -60,18 +60,26 @@
       });
     });
 
-    // Instructions (operator steering and automatic nudges).
+    // Instructions: operator steering AND automatic machine nudges share this list, so
+    // tag each with its origin — otherwise a stream of system-generated nudges
+    // (COVERAGE_STALL, RESUME_REQUIRED) reads as "someone is already steering Smith".
+    // The backend marks operator actions: POST /api/steer → trigger HUMAN_STEER +
+    // "HUMAN INSTRUCTION:"; HIR resolve → trigger HIR_RESOLVED + "HUMAN RESPONSE:".
     const directives = ((_steeringData || {}).directives || []).filter(d => d && typeof d === 'object');
     const statusWord = { pending: 'waiting for Smith', injected: 'delivered, not yet acknowledged', acknowledged: 'acknowledged', auto_satisfied: 'no longer needed' };
+    const _fromOperator = (d) => d.trigger === 'HUMAN_STEER' || d.trigger === 'HIR_RESOLVED'
+      || /^HUMAN (INSTRUCTION|RESPONSE)\b/.test(String(d.message || ''));
     directives.forEach((d, i) => {
       const open = d.status === 'pending' || d.status === 'injected';
       const origin = [d.code, d.trigger].filter(Boolean).join(' · ');
-      add('instruction', d.ts, (d.id || d.ts || i), `${esc(_actFirstLine(d.message, 160))} <span class="act-state">${esc(statusWord[d.status] || d.status || '')}</span>`, {
+      const human = _fromOperator(d);
+      const originTag = `<span class="act-origin act-origin-${human ? 'you' : 'auto'}" title="${human ? 'You sent this instruction' : 'Automatic nudge from Smith'}">${human ? 'You' : 'Auto'}</span>`;
+      add('instruction', d.ts, (d.id || d.ts || i), `${originTag} ${esc(_actFirstLine(d.message, 160))} <span class="act-state">${esc(statusWord[d.status] || d.status || '')}</span>`, {
         open, tone: open ? 'warn' : '',
-        text: [d.message, d.code, d.trigger, d.skill, d.ack_message].filter(Boolean).join(' '),
+        text: [d.message, d.code, d.trigger, d.skill, d.ack_message, human ? 'operator you instruction' : 'automatic nudge'].filter(Boolean).join(' '),
         detailHtml: `<div class="act-pre">${esc(d.message || '')}</div>` +
           (d.ack_message ? `<div class="act-reply"><strong>Smith:</strong> ${esc(d.ack_message)}</div>` : '') +
-          (origin ? `<div class="act-meta">${esc(origin)}${d.skill ? ' → ' + esc(d.skill) : ''}</div>` : ''),
+          `<div class="act-meta">${human ? 'operator instruction' : 'automatic nudge'}${origin ? ' · ' + esc(origin) : ''}${d.skill ? ' → ' + esc(d.skill) : ''}</div>`,
       });
     });
 
