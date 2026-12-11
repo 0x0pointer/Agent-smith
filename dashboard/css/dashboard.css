@@ -3083,6 +3083,10 @@ div.act-row:hover, .act-row > summary:hover { background: rgba(123,120,255,0.05)
 .act-summary { min-width: 0; overflow-wrap: anywhere; line-height: 1.5; }
 .act-summary code, .act-summary .ql-cmd { font-family: var(--font-mono); font-size: var(--fs-xs); }
 .act-state { margin-left: var(--sp-2); font-family: var(--font-mono); font-size: var(--fs-2xs); color: var(--text-dim); white-space: nowrap; }
+/* Timeline instruction origin: distinguishes an operator's own steer from an automatic machine nudge. */
+.act-origin { display: inline-block; margin-right: var(--sp-2); padding: 0 var(--sp-1); border-radius: var(--r-md); font-family: var(--font-mono); font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: 0.04em; vertical-align: baseline; }
+.act-origin-you { background: var(--green-dim); color: var(--green); }
+.act-origin-auto { background: transparent; color: var(--text-dim); border: 1px solid var(--border); }
 .act-detail { padding: 0 var(--sp-2) var(--sp-3) calc(4.2rem + 7.6rem + 2 * var(--sp-3) + var(--sp-2)); display: grid; gap: var(--sp-2); color: var(--text-muted); }
 .act-pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); line-height: 1.55; max-height: 18rem; overflow-y: auto; }
 .act-reply { padding: var(--sp-2) var(--sp-3); background: var(--green-dim); border-radius: var(--r-md); color: var(--text); }
