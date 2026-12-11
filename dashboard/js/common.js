@@ -577,12 +577,20 @@
     const btn = document.getElementById('cmd-phase-advance-btn');
     const fb  = document.getElementById('cmd-smith-feedback');
     const tgt = target || (btn && btn.dataset.target) || undefined;
-    // Two-step inline confirm (matches completeScan): first click arms, second fires.
+    // Two-step inline confirm (matches completeScan): first click arms, second fires. The button
+    // label itself flips to 'Advance again to confirm' so a single click never looks ignored.
     if (btn && btn.dataset.armed !== '1') {
       btn.dataset.armed = '1';
+      const lbl = document.getElementById('cmd-phase-advance-label');
+      const prevLbl = lbl ? lbl.textContent : '';
+      if (lbl) lbl.textContent = 'Advance again to confirm';
       if (fb) fb.textContent = 'Click Advance again to move' + (tgt ? ' to ' + tgt : '') +
                                ' — Phase A stays exactly as deep as you left it.';
-      setTimeout(() => { if (btn) btn.dataset.armed = '0'; if (fb) fb.textContent = ''; }, 5000);
+      setTimeout(() => {
+        if (btn) btn.dataset.armed = '0';
+        if (lbl) lbl.textContent = prevLbl;
+        if (fb) fb.textContent = '';
+      }, 5000);
       return;
     }
     if (btn) { btn.dataset.armed = '0'; btn.disabled = true; }
@@ -591,8 +599,13 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(tgt ? { target: tgt } : {}),
       }).then(r => r.json());
-      if (fb) fb.textContent = res.ok ? ('✓ Advanced ' + res.from + ' → ' + res.to)
-                                      : ('✗ ' + (res.error || 'could not advance'));
+      // Tolerate both payload shapes ({ok,from,to} and legacy {ok,phase,label}); never print undefined.
+      if (fb) {
+        const to = res.to || res.phase || res.label;
+        fb.textContent = res.ok
+          ? ('✓ Advanced' + (res.from ? ' ' + res.from + ' → ' + to : ' to ' + (to || 'next phase')))
+          : ('✗ ' + (res.error || 'could not advance'));
+      }
       _pollPhase();
       setTimeout(() => { if (fb) fb.textContent = ''; }, 4000);
     } catch (e) { if (fb) fb.textContent = '✗ Request failed'; }
