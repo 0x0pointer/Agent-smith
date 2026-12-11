@@ -367,8 +367,13 @@ async def test_report_consult_dispatch(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_finding_schedules_source_writeback_after_persist_and_not_on_duplicate(findings_file, monkeypatch):
+async def test_finding_does_not_write_back_to_source(findings_file, monkeypatch):
+    # Per-finding Source writeback was removed: findings are authoritative in Smith and
+    # are summarised into Source only by the batched engagement digest at complete().
+    # Filing a finding must NOT trigger a Source /ingest (no per-finding reindex churn,
+    # no duplication, no attacker-reflected text re-entering a Brain-fed vault).
     import core.session as scan_session
+    import core.source_client as source_client
     scan_session.start("http://target.test", source_instance={"name": "prod-web", "url": "http://127.0.0.1:7801"})
     seen = []
 
@@ -376,7 +381,7 @@ async def test_finding_schedules_source_writeback_after_persist_and_not_on_dupli
         seen.extend(notes)
         return {"ok": True}
 
-    monkeypatch.setattr("mcp_server.report_tools.findings.source_client.ingest_best_effort", _fake_ingest)
+    monkeypatch.setattr(source_client, "ingest_best_effort", _fake_ingest)
     monkeypatch.setattr("core.quick_log.quick_log.append", AsyncMock(return_value=None))
 
     first = await _do_finding({
@@ -388,8 +393,7 @@ async def test_finding_schedules_source_writeback_after_persist_and_not_on_dupli
     })
     await asyncio.sleep(0)
     assert "Finding logged" in first
-    assert [note["id"] for note in seen]
-    assert seen[0]["id"].startswith("smith-")
+    assert seen == []   # no Source ingest on a filed finding
 
     dup = await _do_finding({
         "title": "SQLi in login",
@@ -400,7 +404,7 @@ async def test_finding_schedules_source_writeback_after_persist_and_not_on_dupli
     })
     await asyncio.sleep(0)
     assert "DUPLICATE" in dup
-    assert len(seen) == 1
+    assert seen == []
 
 
 def test_loads_lenient_total_garbage_reports_error():
