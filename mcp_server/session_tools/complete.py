@@ -336,12 +336,14 @@ def _do_complete():
 
 def _schedule_digest_writeback_best_effort() -> None:
     current = scan_session.get() or {}
-    if not current.get("source_instance"):
-        return
     try:
         from core.coverage import get_matrix
         from core import source_client
         from scripts.build_engagement_digest import project_notes
+
+        destination = source_client.digest_destination(current)
+        if not destination:
+            return
 
         notes = project_notes(
             current,
@@ -352,7 +354,7 @@ def _schedule_digest_writeback_best_effort() -> None:
         )
         if not notes:
             return
-        task = asyncio.create_task(source_client.ingest_best_effort(notes))
+        task = asyncio.create_task(source_client.ingest_best_effort(notes, destination))
         _st._background_tasks.add(task)
         task.add_done_callback(_st._background_tasks.discard)
     except Exception:

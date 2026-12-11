@@ -520,6 +520,36 @@ def _do_start(opts):
     return _start_response(cfg, classification, target, scan_mode, depth, is_resume, source_note)
 
 
+_PRIOR_MEMORY_K = 5
+
+
+async def _do_start_async(opts) -> str:
+    """start, plus what the client's memory vault holds on this target: digests of earlier
+    engagements, so a re-scan opens knowing what was found and tested before. Reads only a
+    registered ``memory_<client>`` / ``memory_default`` vault; a miss adds nothing."""
+    msg = _do_start(opts)
+    try:
+        current = scan_session.get() or {}
+        target = str(current.get("target") or "").strip()
+        if current.get("status") != "running" or not target:
+            return msg
+        from core import source_client
+        memory = source_client.memory_source(target)
+        if not memory:
+            return msg
+        kind = ((current.get("classifier") or {}).get("kind") or "").strip()
+        query = " ".join(f"prior engagement {target} {kind} findings tested endpoints".split())
+        result = await source_client.search(query, k=_PRIOR_MEMORY_K, tags=["digest"], source=memory)
+        if not result.get("items"):
+            return msg
+        block = source_client.render_search(
+            result, heading=f"Prior engagements — Source: {memory['name']}")
+        return (f"{msg}\n\n{block}\n"
+                "(Digests of earlier runs. They may be out of date: verify before relying on them.)")
+    except Exception:
+        return msg
+
+
 def _source_note(source_resolution: dict, explicit: bool) -> str:
     source = source_resolution.get("source")
     if source:
