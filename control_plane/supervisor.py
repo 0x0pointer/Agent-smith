@@ -562,9 +562,14 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
         _save_state(repo, run_id, state)
         return stall
 
-    # DEAD on a Source-bound run is work_queue's job (those runs idle between items);
-    # the supervisor only rescues Source runs from WEDGED / REFUSED.
-    if label == DEAD and work_queue._run_source(row) is not None:
+    # DEAD on a Source-bound run is normally work_queue's job — those runs idle between
+    # queued items, and work_queue.dispatch respawns them when a Source item is leased.
+    # But a one-shot control-plane scan that ended its turn with an EMPTY queue has nobody
+    # to resume it (nothing to lease), so it would idle forever mid-coverage. Only defer to
+    # the queue when it actually holds queued work; otherwise recover like any other DEAD
+    # run. The min-gap and output-keyed restart cap still prevent a thrash loop.
+    if (label == DEAD and work_queue._run_source(row) is not None
+            and any(i.get("status") == "queued" for i in repo.list_work(run_id, limit=100))):
         _save_state(repo, run_id, state)
         return None
 

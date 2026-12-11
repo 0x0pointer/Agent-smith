@@ -186,13 +186,28 @@ def test_dead_non_source_run_is_resumed(repo, tmp_path):
     assert rr.called
 
 
-def test_dead_source_bound_run_is_left_to_work_queue(repo, tmp_path):
+def test_dead_source_bound_run_with_queued_work_is_left_to_work_queue(repo, tmp_path):
+    # Deferred to work_queue ONLY when the queue actually holds a leasable item for it.
     row = _make_run(repo, "run-src", tmp_root=tmp_path)
+    work_queue.enqueue_manual("run-src", "pending item", "do the thing")
     with patch.object(orchestrator, "_worker_alive", return_value=False), \
          patch("control_plane.work_queue._run_source", return_value={"name": "s", "url": "http://x"}), \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action is None and not rr.called
+
+
+def test_dead_source_bound_run_with_empty_queue_is_resumed(repo, tmp_path):
+    # A one-shot Source-bound scan that ended its turn with NO queued work has nobody to
+    # resume it (work_queue only respawns on a leasable item), so the supervisor must
+    # recover it like any other DEAD run instead of abandoning it idle forever.
+    row = _make_run(repo, "run-src2", tmp_root=tmp_path)
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch("control_plane.work_queue._run_source", return_value={"name": "s", "url": "http://x"}), \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 9}) as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+    assert action["state"] == supervisor.DEAD and action["action"] == "resumed"
+    assert rr.called
 
 
 def test_refused_run_reprompts_once_then_pauses(repo, tmp_path):
