@@ -35,7 +35,7 @@ def _reset() -> None:
     if timer is not None:
         timer.cancel()
     _state.clear()
-    _state.update({"session": None, "written": None, "last": 0.0, "busy": False, "timer": None})
+    _state.update({"session": None, "written": None, "last": None, "busy": False, "timer": None})
 
 
 _reset()
@@ -132,7 +132,10 @@ def _checkpoint(force: bool) -> bool:
     if not force:
         if loop is None or _state["busy"]:
             return False
-        wait = _state["last"] + (every or 0.0) - time.monotonic()
+        # No write yet this session: nothing to space it from. (The clock's zero is
+        # arbitrary, often boot time, so "never" must not be stored as 0.)
+        last = _state["last"]
+        wait = 0.0 if last is None else last + (every or 0.0) - time.monotonic()
         if wait > 0:
             _arm_timer(loop, wait)
             return False

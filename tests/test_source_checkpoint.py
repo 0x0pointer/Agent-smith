@@ -162,3 +162,17 @@ async def test_a_failing_checkpoint_never_raises(writes, monkeypatch):
     monkeypatch.setattr(cp, "_digest", lambda current: 1 / 0)
     assert cp.checkpoint() is False
     assert cp.checkpoint(force=True) is False
+
+
+@pytest.mark.asyncio
+async def test_the_first_write_is_not_held_back_on_a_freshly_booted_machine(writes, monkeypatch):
+    # time.monotonic() counts from an arbitrary zero, often boot: on a machine up for
+    # less than the interval, "never written" must not look like "written at 0".
+    seen, _ = writes
+    monkeypatch.setenv(cp.INTERVAL_ENV, "600")
+    monkeypatch.setattr(cp.time, "monotonic", lambda: 12.0)
+    assert cp.checkpoint() is True
+    await _settle()
+    assert len(seen) == 1
+    _learn("Django")
+    assert cp.checkpoint() is False          # the second one is spaced as usual
