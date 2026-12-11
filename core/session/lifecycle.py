@@ -306,28 +306,8 @@ def complete(
 def _schedule_source_digest_writeback(current: dict) -> None:
     """Best-effort Source digest write-back for terminal session transitions."""
     try:
-        from core import coverage as _coverage
-        from core import findings as _findings
-        from core import source_client as _source_client
-        from scripts.build_engagement_digest import project_notes
-
-        destination = _source_client.digest_destination(current)
-        if not destination:
-            return
-
-        notes = project_notes(
-            current,
-            _findings._load().get("findings", []),
-            known_assets=current.get("known_assets"),
-            coverage=_coverage.get_matrix(),
-            kind="digest",
-        )
-        if not notes:
-            return
-        try:
-            asyncio.get_running_loop().create_task(_source_client.ingest_best_effort(notes, destination))
-        except RuntimeError:
-            asyncio.run(_source_client.ingest_best_effort(notes, destination))
+        from core import source_checkpoint
+        source_checkpoint.checkpoint(force=True)
     except Exception:
         pass
 

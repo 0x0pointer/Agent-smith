@@ -192,3 +192,12 @@ def coverage_file(tmp_path, monkeypatch):
     monkeypatch.setattr(core.coverage, "COVERAGE_FILE", path)
     monkeypatch.setattr(core.coverage, "_ARTIFACTS_DIR", artifacts_dir)
     return path
+
+
+@pytest.fixture(autouse=True)
+def _fresh_source_checkpoint():
+    """The Source checkpoint keeps what it last wrote in module state; start each test clean."""
+    from core import source_checkpoint
+    source_checkpoint._reset()
+    yield
+    source_checkpoint._reset()

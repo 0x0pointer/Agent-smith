@@ -265,6 +265,14 @@ def wrap(tool: str, raw_output: str, context: dict | None = None,
     # credit reached-host scans to the host-unit skills regardless of active skill.
     _deep_pivot_host_tracking(tool, result, ctx, raw_output)
 
+    # 2e. Checkpoint the engagement digest to Source, so a scan that dies before
+    # complete() does not take what it learned with it. Spaced out, non-blocking, fail-soft.
+    try:
+        from core import source_checkpoint
+        source_checkpoint.checkpoint()
+    except Exception:
+        pass
+
     # 3. Compute server-determined state and planner next-actions
     state = get_state()
     plan = compute_next(tool, state)

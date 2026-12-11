@@ -181,9 +181,11 @@ async def test_completion_digest_goes_to_the_memory_vault(tmp_path, monkeypatch)
 
     monkeypatch.setattr("core.source_client.ingest_best_effort", _fake_ingest)
 
+    from core import source_checkpoint
+
     async def _drain():
         complete_mod._schedule_digest_writeback_best_effort()
-        await asyncio.gather(*list(st._background_tasks))
+        await asyncio.gather(*list(source_checkpoint._tasks))
 
     # only a bound Source: the digest goes there, as before
     await session("start", {"target": "http://acme.test", "source": "prod-web", "force_restart": True}, None)

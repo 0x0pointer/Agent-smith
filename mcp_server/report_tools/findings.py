@@ -291,12 +291,15 @@ async def _do_finding(data):
     except Exception:
         pass
 
-    # Findings are authoritative in Smith (findings.json + dashboard) and are summarised
-    # once into Source by the batched engagement digest at complete(). A per-finding
-    # writeback here only duplicated that, paid a full Source reindex per finding under a
-    # global lock (competing with the agent's own mid-scan searches), and opened a
-    # prompt-injection path (attacker-reflected finding text re-entering a vault that feeds
-    # the Brain). It was removed; the completion digest is the single Source write.
+    # Findings are authoritative in Smith (findings.json + dashboard). Source does not get a
+    # note per finding (that duplicated them, and cost one Source reindex per finding); it
+    # gets the engagement digest, which lists them. The digest is checkpointed while the scan
+    # runs, at most once per interval, so a scan that dies still leaves it behind.
+    try:
+        from core import source_checkpoint
+        source_checkpoint.checkpoint()
+    except Exception:
+        pass
 
     # ── Auto-trigger gates based on finding content ──────────────────────────
     gates_triggered = _auto_trigger_finding_gates(title, severity, data.get("description", ""), data.get("cve", ""))

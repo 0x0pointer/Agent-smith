@@ -335,29 +335,9 @@ def _do_complete():
 
 
 def _schedule_digest_writeback_best_effort() -> None:
-    current = scan_session.get() or {}
+    """Progress digest to Source on a clean complete(): written now, whatever the interval."""
     try:
-        from core.coverage import get_matrix
-        from core import source_client
-        from scripts.build_engagement_digest import project_notes
-
-        destination = source_client.digest_destination(current)
-        if not destination:
-            return
-
-        notes = project_notes(
-            current,
-            findings_store._load().get("findings", []),
-            known_assets=current.get("known_assets"),
-            coverage=get_matrix(),
-            kind="digest",
-        )
-        if not notes:
-            return
-        task = asyncio.create_task(source_client.ingest_best_effort(notes, destination))
-        _st._background_tasks.add(task)
-        task.add_done_callback(_st._background_tasks.discard)
+        from core import source_checkpoint
+        source_checkpoint.checkpoint(force=True)
     except Exception:
         pass
-
-
