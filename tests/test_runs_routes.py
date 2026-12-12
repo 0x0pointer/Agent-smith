@@ -712,6 +712,55 @@ def test_force_stop_on_a_platform_scan_stops_that_scans_agent(monkeypatch, tmp_p
     assert json.loads((workdir / "session.json").read_text(encoding="utf-8"))["status"] == "stopped"
 
 
+def test_pause_on_a_platform_scan_stops_its_agent_but_keeps_it_resumable(monkeypatch, tmp_path):
+    """Pause is the reversible counterpart to Force stop: it stops this scan's
+    agent and lands it in the resumable 'stopped' state (reason operator_pause),
+    NOT a terminal 'complete'. The repo-root single scan is left untouched."""
+    client, operator_token, created, workdir, stop_worker = _platform_with_one_scan(monkeypatch, tmp_path)
+    run_id = created["run_id"]
+
+    with patch("core.session.complete") as root_complete, \
+            patch.object(api_server, "_live_pid_from_process_scan") as process_scan, \
+            patch.object(api_server, "_kill_hung_smith") as kill:
+        response = client.post("/api/pause", headers=_headers(created["token"]))
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "paused": True, "status": "stopped", "run_id": run_id}
+    root_complete.assert_not_called()          # the repo-root single scan is left alone
+    process_scan.assert_not_called()           # a run-scoped pause never scans for other agents
+    kill.assert_not_called()
+    assert stop_worker.call_count == 1         # this run's agent is stopped
+    # 'stopped' (resumable), with the pause reason distinguishing it from a hard stop.
+    assert _run_statuses(client, operator_token) == [(run_id, "stopped")]
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["status"] == "stopped"
+    assert on_disk["stop_reason"] == "operator_pause"
+
+
+def test_pause_platform_scan_reports_incomplete_cleanup_and_db_errors(monkeypatch, tmp_path):
+    """The two defensive branches of the platform-run pause: a teardown that
+    left stragglers surfaces cleanup_incomplete, and a DB-unavailable orchestrator
+    returns 503."""
+    import control_plane.orchestrator as orch
+
+    client, operator_token, created, workdir, stop_worker = _platform_with_one_scan(monkeypatch, tmp_path)
+    run_id = created["run_id"]
+
+    # Teardown left stragglers → cleanup_incomplete flag, still a 200 pause.
+    with patch.object(orch, "pause_run",
+                      return_value={"run_id": run_id, "status": "stopped", "cleanup_errors": ["docker rm failed"]}):
+        r = client.post("/api/pause", headers=_headers(created["token"]))
+    assert r.status_code == 200
+    body = r.json()
+    assert body["paused"] is True and body["status"] == "stopped" and body["cleanup_incomplete"] is True
+
+    # Orchestrator DB down → 503, not a 500.
+    with patch.object(orch, "pause_run", side_effect=RuntimeError("database unavailable")):
+        r2 = client.post("/api/pause", headers=_headers(created["token"]))
+    assert r2.status_code == 503
+    assert r2.json()["ok"] is False
+
+
 def test_complete_without_a_run_still_completes_the_single_scan(monkeypatch, tmp_path):
     """No run token (classic single-scan dashboard): the old behaviour is unchanged."""
     monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "0")

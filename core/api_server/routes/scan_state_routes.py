@@ -338,7 +338,11 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
         message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "
                 f"phase and begin {label} now.",
         priority="high", skill=None, trigger="PHASE_ADVANCE", force=True, run_id=run_id)
-    return JSONResponse({"ok": True, "phase": tgt, "label": label})
+    # Return the {ok, from, to} contract the dashboard renders (same shape as the single-run
+    # gates.advance_phase), plus phase/label for any other consumer. Without from/to the UI
+    # printed "Advanced undefined → undefined" on a successful control-plane advance, so the
+    # operator believed the gate was wedged when it had actually moved.
+    return JSONResponse({"ok": True, "from": cur, "to": tgt, "phase": tgt, "label": label})
 
 
 @router.post("/api/phase/advance")

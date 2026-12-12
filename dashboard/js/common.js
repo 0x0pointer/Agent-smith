@@ -530,6 +530,16 @@
         // guidance) — don't clobber it here on the 10s poll.
         if (hint && scanActive) hint.textContent = 'Only you can end the scan — Smith will keep testing until you do.';
       }
+
+      // Pause button — a reversible hold, shown ONLY while a scan is actively
+      // running (Smith alive). Hidden when idle/stopped/complete or no scan:
+      // there is nothing to pause then, and Resume takes over from there.
+      const pauseBtn = document.getElementById('cmd-pause-btn');
+      if (pauseBtn) {
+        const pauseable = scanActive && !window._scanIdle && smithRes.running === true;
+        pauseBtn.style.display = pauseable ? 'inline-block' : 'none';
+        if (pauseable && pauseBtn.textContent.indexOf('Paused') === -1) pauseBtn.disabled = false;
+      }
     } catch(e) {}
   }
 
@@ -577,12 +587,20 @@
     const btn = document.getElementById('cmd-phase-advance-btn');
     const fb  = document.getElementById('cmd-smith-feedback');
     const tgt = target || (btn && btn.dataset.target) || undefined;
-    // Two-step inline confirm (matches completeScan): first click arms, second fires.
+    // Two-step inline confirm (matches completeScan): first click arms, second fires. The button
+    // label itself flips to 'Advance again to confirm' so a single click never looks ignored.
     if (btn && btn.dataset.armed !== '1') {
       btn.dataset.armed = '1';
+      const lbl = document.getElementById('cmd-phase-advance-label');
+      const prevLbl = lbl ? lbl.textContent : '';
+      if (lbl) lbl.textContent = 'Advance again to confirm';
       if (fb) fb.textContent = 'Click Advance again to move' + (tgt ? ' to ' + tgt : '') +
                                ' — Phase A stays exactly as deep as you left it.';
-      setTimeout(() => { if (btn) btn.dataset.armed = '0'; if (fb) fb.textContent = ''; }, 5000);
+      setTimeout(() => {
+        if (btn) btn.dataset.armed = '0';
+        if (lbl) lbl.textContent = prevLbl;
+        if (fb) fb.textContent = '';
+      }, 5000);
       return;
     }
     if (btn) { btn.dataset.armed = '0'; btn.disabled = true; }
@@ -591,8 +609,13 @@
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(tgt ? { target: tgt } : {}),
       }).then(r => r.json());
-      if (fb) fb.textContent = res.ok ? ('✓ Advanced ' + res.from + ' → ' + res.to)
-                                      : ('✗ ' + (res.error || 'could not advance'));
+      // Tolerate both payload shapes ({ok,from,to} and legacy {ok,phase,label}); never print undefined.
+      if (fb) {
+        const to = res.to || res.phase || res.label;
+        fb.textContent = res.ok
+          ? ('✓ Advanced' + (res.from ? ' ' + res.from + ' → ' + to : ' to ' + (to || 'next phase')))
+          : ('✗ ' + (res.error || 'could not advance'));
+      }
       _pollPhase();
       setTimeout(() => { if (fb) fb.textContent = ''; }, 4000);
     } catch (e) { if (fb) fb.textContent = '✗ Request failed'; }
@@ -669,6 +692,35 @@
       _fsSet(btn, fb, '✕ Force stop', '✗ Failed: ' + (res.error || 'unknown'));
     } catch (e) {
       _fsSet(btn, fb, '✕ Force stop', '✗ Request failed');
+    }
+    if (btn) btn.disabled = false;
+  }
+
+  // Pause — the reversible counterpart to Force stop. Stops Smith now but keeps
+  // the scan resumable (POST /api/pause); the Resume button picks it back up.
+  // Not destructive, but one clear confirm so an overnight hold is deliberate.
+  async function pauseScan() {
+    const btn = document.getElementById('cmd-pause-btn');
+    const fb  = document.getElementById('cmd-smith-feedback');
+    const ok = await confirmAction({
+      title: 'Pause this scan?',
+      body: 'This stops Smith and its tooling now but keeps ' + scanDisplayName() +
+            ' resumable — press Resume to continue later. Findings are kept.',
+      confirmLabel: 'Pause scan', danger: false,
+    });
+    if (!ok) return;
+    if (btn) btn.disabled = true;
+    _fsSet(btn, fb, null, 'Pausing scan…');
+    try {
+      const res = await (await fetch('/api/pause', { method: 'POST' })).json();
+      if (res.ok) {
+        _fsSet(btn, fb, '✓ Paused', '✓ Scan paused — press Resume to continue');
+        pollSession(); pollFindings(); pollIntervention(); _pollSmithStatus();
+        return;
+      }
+      _fsSet(btn, fb, '❙❙ Pause', '✗ Failed: ' + (res.error || 'unknown'));
+    } catch (e) {
+      _fsSet(btn, fb, '❙❙ Pause', '✗ Request failed');
     }
     if (btn) btn.disabled = false;
   }

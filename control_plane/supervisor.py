@@ -408,6 +408,33 @@ def _save_state(repo, run_id: str, state: dict) -> None:
         _log.debug("supervisor: could not save state for %s", run_id, exc_info=True)
 
 
+# The recovery-cap counters + markers an operator Resume clears (below). The
+# restart/total ceilings persist across a run's whole life and never reset on
+# their own, so a long run that needed several recoveries can exhaust the
+# lifetime budget — after which the supervisor re-caps it on the next tick even
+# though an operator just resumed it. Clearing these grants the fresh budget a
+# manual Resume implies. The min-gap marker (last_restart_ts) goes too, so the
+# resume isn't throttled; progress-tracking keys are left so stall detection
+# keeps its baseline.
+_RECOVERY_RESET_KEYS = (
+    "restarts", "total_restarts", "refusal_reprompts",
+    "last_action", "last_recovery_cap_ts", "last_restart_ts", "cap_out_sig",
+)
+
+
+def reset_recovery_state(repo, run_id: str) -> bool:
+    """Give a run a fresh auto-recovery budget (operator Resume). Returns True if
+    any recovery counter/marker was actually cleared."""
+    state = _load_state(repo, run_id)
+    if not state or not any(k in state for k in _RECOVERY_RESET_KEYS):
+        return False
+    for key in _RECOVERY_RESET_KEYS:
+        state.pop(key, None)
+    _save_state(repo, run_id, state)
+    _log.info("supervisor: recovery budget reset for %s (operator resume)", run_id)
+    return True
+
+
 def _notify(title: str, body: str, code: str, urgency: str = "high") -> None:
     try:
         from core import notifiers as _nfr

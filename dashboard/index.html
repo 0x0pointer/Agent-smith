@@ -206,6 +206,9 @@
         <button class="btn btn-primary btn-sm cmd-smith-complete-btn" id="cmd-complete-btn" onclick="completeScan()">
           &#10003; Complete Scan
         </button>
+        <button class="btn btn-warn btn-sm cmd-smith-complete-btn" id="cmd-pause-btn" onclick="pauseScan()" style="display:none" title="Pause the scan — stops Smith now but keeps it resumable. Press Resume to continue later (findings are kept)">
+          &#10074;&#10074; Pause
+        </button>
         <button class="btn btn-danger btn-sm cmd-smith-complete-btn" id="cmd-force-stop-btn" onclick="forceStop()" title="Kill Smith now and end the scan — skips the adjudication relaunch (findings are kept)">
           &#10005; Force stop
         </button>
@@ -298,7 +301,7 @@
 </div>
 
 <script src="/static/js/shared.js"></script>
-<script src="/static/js/common.js?v=16"></script>
+<script src="/static/js/common.js?v=17"></script>
 <script src="/static/js/overview.js"></script>
 <script src="/static/js/findings.js?v=12"></script>
 <script src="/static/js/coverage.js?v=3"></script>

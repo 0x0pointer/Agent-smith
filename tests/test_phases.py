@@ -207,3 +207,60 @@ class TestPhaseCompletionBlocker:
         assert _phase_completion_blocker() is None
         monkeypatch.setattr(sess, "get", lambda: None)
         assert _phase_completion_blocker() is None    # no session → no block
+
+
+class TestOpenBridgesWedgeCure:
+    """open_bridges() must only count GENUINE, un-pursued unblock obligations — phantom candidate
+    bridges (endpoints that are not real confirmed findings) are what wedged Phase A forever."""
+
+    def _patch(self, monkeypatch, bridges):
+        import core.graph as g
+        monkeypatch.setattr(g, "build_graph", lambda *a, **k: object())
+        monkeypatch.setattr(g, "candidate_chains", lambda graph: bridges)
+
+    def test_phantom_candidate_not_counted(self, monkeypatch):
+        # Neither endpoint resolves to a real finding → not a real obligation → 0.
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "ghost1", "blocked_id": "ghost2"}])
+        fd = {"findings": [], "chains": []}
+        assert ph.open_bridges(fd) == 0
+
+    def test_real_unpursued_bridge_counts(self, monkeypatch):
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "p", "blocked_id": "b"}])
+        fd = {"findings": [{"id": "p", "severity": "high", "title": "SSRF", "description": ""},
+                           {"id": "b", "severity": "high", "title": "internal panel", "description": ""}],
+              "chains": []}
+        assert ph.open_bridges(fd) == 1
+
+    def test_pursued_blocked_end_discharges_bridge(self, monkeypatch):
+        # blocked end reads as a terminal (RCE) → _pursued → discharged even without a filed chain.
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "p", "blocked_id": "b"}])
+        fd = {"findings": [{"id": "p", "severity": "high", "title": "SSRF", "description": ""},
+                           {"id": "b", "severity": "critical", "title": "Remote code execution via upload", "description": ""}],
+              "chains": []}
+        assert ph.open_bridges(fd) == 0
+
+    def test_false_positive_endpoint_not_counted(self, monkeypatch):
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "p", "blocked_id": "b"}])
+        fd = {"findings": [{"id": "p", "severity": "high", "title": "SSRF", "description": ""},
+                           {"id": "b", "severity": "high", "title": "panel", "description": "", "status": "false_positive"}],
+              "chains": []}
+        assert ph.open_bridges(fd) == 0
+
+    def test_dismissed_lead_discharges_bridge(self, monkeypatch):
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "p", "blocked_id": "b"}])
+        fd = {"findings": [{"id": "p", "severity": "high", "title": "SSRF", "description": ""},
+                           {"id": "b", "severity": "high", "title": "panel", "description": "",
+                            "escalation_leads": [{"status": "dismissed"}]}],
+              "chains": []}
+        assert ph.open_bridges(fd) == 0
+
+    def test_depth_saturates_once_wedge_cured(self, monkeypatch):
+        # Full finished-scan fixture: recon+hunt ran, skills not enforced, lone high is pursued,
+        # the only candidate bridge is phantom → open_bridges 0 → depth_saturated True.
+        self._patch(monkeypatch, [{"kind": "primitive_unblock", "provider_id": "ghost", "blocked_id": "ghost2"}])
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
+        sess = _sess()
+        fd = {"findings": [{"id": "f1", "severity": "critical",
+                            "title": "SQLi to OS command execution", "description": ""}],
+              "chains": []}
+        assert ph.depth_saturated(sess, fd) is True

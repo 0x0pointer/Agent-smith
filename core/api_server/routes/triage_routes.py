@@ -340,3 +340,77 @@ async def api_force_stop(request: Request) -> JSONResponse:
     except Exception:
         _log.exception("api_force_stop failed")
         return JSONResponse({"ok": False, "error": _api._ERR_REQUEST_FAILED}, status_code=500)
+
+
+async def _pause_platform_run(run_id: str) -> JSONResponse:
+    """Pause a platform-started run: stop its agent + tooling but keep it RESUMABLE.
+
+    The orchestrator lands the run in the ``stopped`` state (reason
+    ``operator_pause``); the operator's Resume button (POST
+    /api/runs/{run_id}/resume) revives it. Runs off the event loop like
+    _end_platform_run — it waits for the agent to exit and stops the containers."""
+    import asyncio
+
+    from control_plane import orchestrator
+
+    try:
+        result = await asyncio.to_thread(orchestrator.pause_run, run_id)
+    except RuntimeError:
+        _log.exception("pausing run failed")
+        return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
+    # Paused mid-engagement → tear down stale chisel tunnels; the worker
+    # re-establishes whatever it needs on resume.
+    try:
+        await _api._cleanup_tunnels()
+    except Exception:
+        _log.exception("auto tunnel cleanup failed")
+    body = {"ok": True, "paused": True, "status": str(result.get("status") or "stopped"), "run_id": run_id}
+    if result.get("cleanup_errors"):
+        body["cleanup_incomplete"] = True
+    return JSONResponse(body)
+
+
+@router.post("/api/pause")
+async def api_pause(request: Request) -> JSONResponse:
+    """Pause the scan — a REVERSIBLE hold, the counterpart to Force stop.
+
+    Stops Smith (and, for a platform run, its tooling/containers) right now but
+    keeps the scan resumable and does NOT finalize it: the operator presses
+    Resume to pick it straight back up later. Contrast:
+      - /api/complete    — ends the scan (terminal).
+      - /api/force-stop  — kills Smith AND flips the session terminal (ends it).
+      - /api/pause       — kills Smith but leaves the scan open + resumable.
+
+    Platform run (has a run token): the orchestrator stops the run's agent and
+    marks it ``stopped`` (reason ``operator_pause``); Resume →
+    /api/runs/{id}/resume revives it. Single scan: Smith is killed and the scan
+    is marked idle (reason ``paused``) so the watchdog HOLDS instead of
+    respawning; the session stays non-terminal, so Resume → /api/restart-smith
+    continues it. Deliverables (findings, coverage, PoCs) are untouched."""
+    try:
+        run_id = getattr(request.state, "run_id", None) or None
+        if run_id:
+            # A platform scan: pause ITS agent. The process scan below would find
+            # any Smith on the machine, not this run's.
+            return await _pause_platform_run(run_id)
+        from core import session as scan_session
+        from core.api_server.smith import idle as smith_idle
+
+        scan_session.load_from_disk(force=True)
+        # Capture a live Smith PID before tearing down the pointers.
+        pid = _api._live_pid_from_pid_file() or _api._live_pid_from_process_scan()
+        killed = bool(pid) and _api._kill_hung_smith(pid)
+        # Drop the live-process pointers so the dashboard reads "idle" at once;
+        # the SESSION is left non-terminal on purpose, so the scan is resumable.
+        for path in (_api._SMITH_PID_FILE, _api._SMITH_CLIENT_FILE):
+            _api._safe_unlink(path)
+        # Mark idle so the watchdog waits for the operator instead of respawning.
+        smith_idle.mark_idle("paused")
+        try:
+            await _api._cleanup_tunnels()
+        except Exception:
+            _log.exception("auto tunnel cleanup failed")
+        return JSONResponse({"ok": True, "paused": True, "status": "paused", "killed": killed, "pid": pid})
+    except Exception:
+        _log.exception("api_pause failed")
+        return JSONResponse({"ok": False, "error": _api._ERR_REQUEST_FAILED}, status_code=500)
