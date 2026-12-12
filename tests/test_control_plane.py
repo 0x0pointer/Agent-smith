@@ -306,6 +306,101 @@ def test_resume_run_revives_a_stopped_run(monkeypatch, tmp_path):
     assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "running"
 
 
+def test_pause_run_stops_the_run_but_leaves_it_resumable(monkeypatch, tmp_path):
+    """Pause lands the run in the resumable 'stopped' state with the operator_pause
+    reason (so it's distinguishable from a hard stop), and resume_run revives it."""
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
+    run_id = created["run_id"]
+
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+    ):
+        paused = orchestrator.pause_run(run_id)
+
+    # Reversible: 'stopped' is a resumable terminal, NOT 'complete'.
+    assert paused["status"] == "stopped"
+    # The agent and its tooling were actually torn down.
+    stop_worker.assert_called_once()
+    stop_tools.assert_called_once()
+
+    from core import db as _db
+
+    snap = _db.load_snapshot("session", run_id=run_id) or {}
+    assert snap.get("status") == "stopped"
+    assert snap.get("stop_reason") == "operator_pause"   # distinct from stop_run's operator_stop
+
+    # Resume picks it straight back up.
+    with (
+        patch("control_plane.orchestrator._worker_alive", return_value=False),
+        patch("control_plane.orchestrator._spawn_worker", return_value=9999) as spawn,
+    ):
+        res = orchestrator.resume_run(run_id)
+    assert res["resumed"] is True and res["pid"] == 9999
+    spawn.assert_called_once()
+    assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "running"
+
+
+def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
+    """An operator resume grants a FRESH auto-recovery budget. A run whose
+    supervisor restart counters hit the lifetime ceiling would otherwise be
+    re-capped on the next tick (Resume spawns a worker, the supervisor instantly
+    re-stops it with supervisor_recovery_cap), so it could never be picked up."""
+    import control_plane.supervisor as supervisor
+    from core import db as _db
+
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
+
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
+        created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
+    run_id = created["run_id"]
+    with (
+        patch("control_plane.orchestrator._stop_worker", return_value=[]),
+        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]),
+    ):
+        orchestrator.stop_run(run_id)
+
+    repo = _db.get_repository()
+    # Simulate a run that exhausted its recovery budget before the operator paused it.
+    repo.save_snapshot(run_id, supervisor._SUP_SNAPSHOT, {
+        "restarts": 12, "total_restarts": 12,
+        "last_action": "supervisor_recovery_cap", "last_restart_ts": 123.0,
+        "last_progress_ts": 123.0,   # a non-reset key — must survive
+    })
+
+    with (
+        patch("control_plane.orchestrator._worker_alive", return_value=False),
+        patch("control_plane.orchestrator._spawn_worker", return_value=9999),
+    ):
+        res = orchestrator.resume_run(run_id)
+    assert res["resumed"] is True
+
+    st = repo.load_snapshot(run_id, supervisor._SUP_SNAPSHOT) or {}
+    # Cap counters + markers cleared → fresh budget.
+    for gone in ("restarts", "total_restarts", "last_action", "last_restart_ts"):
+        assert gone not in st, f"{gone} should have been cleared on resume"
+    # Progress baseline is left intact (not a recovery counter).
+    assert st.get("last_progress_ts") == 123.0
+
+
+def test_reset_recovery_state_is_a_noop_when_there_is_nothing_to_clear(monkeypatch, tmp_path):
+    import control_plane.supervisor as supervisor
+    from core import db as _db
+
+    _configure_db(monkeypatch, tmp_path)
+    repo = _db.get_repository()
+    # No supervisor snapshot at all, and one with only non-recovery keys.
+    assert supervisor.reset_recovery_state(repo, "run-absent") is False
+    repo.save_snapshot("run-x", supervisor._SUP_SNAPSHOT, {"last_progress_ts": 1.0})
+    assert supervisor.reset_recovery_state(repo, "run-x") is False
+    assert (repo.load_snapshot("run-x", supervisor._SUP_SNAPSHOT) or {}).get("last_progress_ts") == 1.0
+
+
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
     monkeypatch.setattr("control_plane.orchestrator._start_database", lambda: {"database": "healthy"})
     monkeypatch.setattr("control_plane.orchestrator._wait_for_database", lambda timeout_s=15.0: True)

@@ -2381,6 +2381,72 @@ class TestForceStop:
 
 
 # ---------------------------------------------------------------------------
+# POST /api/pause  — reversible hold: KILL Smith but keep the scan resumable
+# ---------------------------------------------------------------------------
+
+class TestPause:
+
+    def test_pause_kills_smith_but_leaves_the_scan_resumable(self, sandbox_session, sandbox_smith_files,
+                                                             tmp_path, monkeypatch):
+        """Unlike force-stop, a single-scan pause does NOT finalize the session:
+        it kills Smith and marks the scan idle(paused) so the watchdog holds,
+        while the session stays non-terminal so Resume can continue it."""
+        from core.api_server.smith import idle as smith_idle
+        monkeypatch.setattr(api, "_SMITH_IDLE_FILE", tmp_path / "smith.idle")
+        smith_idle.clear_idle()
+        _write_session(sandbox_session, status="running")
+        with patch.object(api, "_live_pid_from_pid_file", return_value=4242), \
+             patch.object(api, "_live_pid_from_process_scan", return_value=None), \
+             patch.object(api, "_kill_hung_smith", return_value=True) as kill:
+            r = client.post("/api/pause")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True and body["paused"] is True
+        assert body["killed"] is True and body["pid"] == 4242
+        kill.assert_called_once_with(4242)
+        # The session is NOT terminal — the scan stays open and resumable.
+        assert json.loads(sandbox_session.read_text())["status"] == "running"
+        # And it is marked idle(paused) so the watchdog waits instead of respawning.
+        marker = smith_idle.read_idle()
+        assert marker is not None and marker["reason"] == "paused"
+
+    def test_pause_with_no_live_smith_still_marks_idle(self, sandbox_session, sandbox_smith_files,
+                                                       tmp_path, monkeypatch):
+        from core.api_server.smith import idle as smith_idle
+        monkeypatch.setattr(api, "_SMITH_IDLE_FILE", tmp_path / "smith.idle")
+        smith_idle.clear_idle()
+        _write_session(sandbox_session, status="running")
+        with patch.object(api, "_live_pid_from_pid_file", return_value=None), \
+             patch.object(api, "_live_pid_from_process_scan", return_value=None), \
+             patch.object(api, "_kill_hung_smith") as kill:
+            r = client.post("/api/pause")
+        assert r.status_code == 200
+        assert r.json()["killed"] is False
+        kill.assert_not_called()
+        assert json.loads(sandbox_session.read_text())["status"] == "running"
+        assert (smith_idle.read_idle() or {}).get("reason") == "paused"
+
+    def test_pause_survives_tunnel_cleanup_failure(self, sandbox_session, sandbox_smith_files,
+                                                   tmp_path, monkeypatch):
+        """Pause auto-cleans tunnels too; a cleanup failure is swallowed so the
+        scan is still paused (idle-marked, session non-terminal)."""
+        from core.api_server.smith import idle as smith_idle
+        monkeypatch.setattr(api, "_SMITH_IDLE_FILE", tmp_path / "smith.idle")
+        smith_idle.clear_idle()
+        _write_session(sandbox_session, status="running")
+        with patch.object(api, "_live_pid_from_pid_file", return_value=None), \
+             patch.object(api, "_live_pid_from_process_scan", return_value=None), \
+             patch.object(api, "_kill_hung_smith"), \
+             patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock,
+                   side_effect=RuntimeError("tunnel boom")):
+            r = client.post("/api/pause")
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+        assert json.loads(sandbox_session.read_text())["status"] == "running"
+        assert (smith_idle.read_idle() or {}).get("reason") == "paused"
+
+
+# ---------------------------------------------------------------------------
 # GET /api/smith-status  — `adjudicating` flag
 # ---------------------------------------------------------------------------
 

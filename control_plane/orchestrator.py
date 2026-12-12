@@ -982,6 +982,16 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
     _mirror_session_worker_pid(repo, run_id, workdir, pid)
     if resumable_terminal:
         _revive_run_status(repo, run_id, workdir, row)
+    # An operator resume is a clean slate: clear the supervisor's recovery-cap
+    # counters so a run that exhausted its auto-recovery budget (restarts /
+    # total_restarts) isn't re-capped on the very next supervisor tick. Without
+    # this, Resume spawns a worker that the supervisor immediately stops again
+    # with 'supervisor_recovery_cap', and the run can never be picked back up.
+    try:
+        from control_plane import supervisor as _supervisor
+        _supervisor.reset_recovery_state(repo, run_id)
+    except Exception:
+        _LOG.debug("resume: could not reset supervisor recovery state for %s", run_id, exc_info=True)
     return {"run_id": run_id, "resumed": True, "pid": pid}
 
 
@@ -1493,6 +1503,18 @@ def _stop_run_tooling(run_id: str) -> list[str]:
 def stop_run(run_id: str) -> dict:
     """End the run now: stop its agent and tooling and mark it stopped."""
     return _end_run(run_id, "stopped", "operator_stop")
+
+
+def pause_run(run_id: str) -> dict:
+    """Pause the run: stop its agent and tooling but leave it RESUMABLE.
+
+    Mechanically a stop — the run lands in the ``stopped`` state, which
+    ``resume_run`` picks straight back up (revives the worker, flips it back to
+    running). The ONLY difference from ``stop_run`` is the stop_reason: an
+    operator pause is a reversible hold ("I'll continue this later"), not an end,
+    so the UI and telemetry can tell the two apart. Resume is the existing
+    Resume button / POST /api/runs/{id}/resume."""
+    return _end_run(run_id, "stopped", "operator_pause")
 
 
 def complete_run(run_id: str, notes: str = "") -> dict:
