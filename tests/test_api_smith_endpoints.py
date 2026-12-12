@@ -2426,6 +2426,25 @@ class TestPause:
         assert json.loads(sandbox_session.read_text())["status"] == "running"
         assert (smith_idle.read_idle() or {}).get("reason") == "paused"
 
+    def test_pause_survives_tunnel_cleanup_failure(self, sandbox_session, sandbox_smith_files,
+                                                   tmp_path, monkeypatch):
+        """Pause auto-cleans tunnels too; a cleanup failure is swallowed so the
+        scan is still paused (idle-marked, session non-terminal)."""
+        from core.api_server.smith import idle as smith_idle
+        monkeypatch.setattr(api, "_SMITH_IDLE_FILE", tmp_path / "smith.idle")
+        smith_idle.clear_idle()
+        _write_session(sandbox_session, status="running")
+        with patch.object(api, "_live_pid_from_pid_file", return_value=None), \
+             patch.object(api, "_live_pid_from_process_scan", return_value=None), \
+             patch.object(api, "_kill_hung_smith"), \
+             patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock,
+                   side_effect=RuntimeError("tunnel boom")):
+            r = client.post("/api/pause")
+        assert r.status_code == 200
+        assert r.json()["ok"] is True
+        assert json.loads(sandbox_session.read_text())["status"] == "running"
+        assert (smith_idle.read_idle() or {}).get("reason") == "paused"
+
 
 # ---------------------------------------------------------------------------
 # GET /api/smith-status  — `adjudicating` flag

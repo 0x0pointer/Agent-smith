@@ -982,6 +982,16 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
     _mirror_session_worker_pid(repo, run_id, workdir, pid)
     if resumable_terminal:
         _revive_run_status(repo, run_id, workdir, row)
+    # An operator resume is a clean slate: clear the supervisor's recovery-cap
+    # counters so a run that exhausted its auto-recovery budget (restarts /
+    # total_restarts) isn't re-capped on the very next supervisor tick. Without
+    # this, Resume spawns a worker that the supervisor immediately stops again
+    # with 'supervisor_recovery_cap', and the run can never be picked back up.
+    try:
+        from control_plane import supervisor as _supervisor
+        _supervisor.reset_recovery_state(repo, run_id)
+    except Exception:
+        _LOG.debug("resume: could not reset supervisor recovery state for %s", run_id, exc_info=True)
     return {"run_id": run_id, "resumed": True, "pid": pid}
 
 
