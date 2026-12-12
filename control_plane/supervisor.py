@@ -87,9 +87,14 @@ _WEDGE_SECONDS = _int_env("SMITH_SUPERVISOR_WEDGE_SECONDS", 3000)             # 
 _MIN_GAP_SECONDS = _int_env("SMITH_SUPERVISOR_MIN_GAP_SECONDS", 90)
 # Consecutive FUTILE recoveries (no progress in between) before pausing for the operator.
 _MAX_PER_RUN = _int_env("SMITH_SUPERVISOR_MAX_RESTARTS", 12)
-# Total recoveries of the SAME run before pausing for operator review, even when
-# marginal output progress keeps resetting the consecutive-futile counter.
-_MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", _MAX_PER_RUN)
+# Total recoveries of the SAME run over its WHOLE life before pausing for operator
+# review, even when marginal output progress keeps resetting the consecutive-futile
+# counter. This is a lifetime ceiling, so it must be generous: a legitimate long or
+# multi-day scan (paused and resumed across sessions) can accumulate many recoveries
+# without being stuck. The consecutive cap above (_MAX_PER_RUN, reset on progress) is
+# the real anti-thrash guard; this is only a coarse backstop. An operator Resume also
+# resets both counters (orchestrator.resume_run), so hitting this is never terminal.
+_MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", 50)
 # How many times to re-prompt a REFUSED run with firmer framing before giving up on it.
 _MAX_REFUSAL_REPROMPTS = _int_env("SMITH_SUPERVISOR_MAX_REFUSAL_REPROMPTS", 1)
 # A run only counts as REFUSED when it exited having done almost nothing (it declined

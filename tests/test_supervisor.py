@@ -386,7 +386,7 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
         supervisor._SUP_SNAPSHOT,
         {
             "restarts": max(0, supervisor._MAX_PER_RUN - 1),
-            "total_restarts": supervisor._MAX_PER_RUN,
+            "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
             "last_restart_ts": 0,
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
@@ -416,7 +416,7 @@ def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
         supervisor._SUP_SNAPSHOT,
         {
             "restarts": 0,
-            "total_restarts": supervisor._MAX_PER_RUN,
+            "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
             "last_restart_ts": time.time(),
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
