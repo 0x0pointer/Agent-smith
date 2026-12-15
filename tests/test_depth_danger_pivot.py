@@ -73,10 +73,51 @@ def test_loopback_and_linklocal_not_promoted():
     assert "169.254.169.254" in hosts        # IMDS kept via metadata-host branch
 
 
-def test_promote_excludes_loopback_under_danger(danger_session):
+def test_mechanism_and_reached_via_pivot():
+    # A genuine reach INTO the target (SSRF/XXE/LFI/proxy/lateral/cred-reuse) is pivot provenance;
+    # a bare 'discovery'/'recon' mention is not.
+    assert netextract.mechanism_of("SSRF via /fetch reached 127.0.0.1") == "ssrf"
+    assert netextract.mechanism_of("XML external entity read /etc/passwd") == "xxe"
+    assert netextract.mechanism_of("subdomain api.internal resolves to 10.0.0.9") == "recon"
+    assert netextract.mechanism_of("the app is served on 127.0.0.1:5000") == "discovery"
+    assert netextract.reached_via_pivot("SSRF proxied a request to http://127.0.0.1:6379")
+    assert netextract.reached_via_pivot("path traversal exposed arbitrary file read on localhost")
+    assert not netextract.reached_via_pivot("the app is served on 127.0.0.1:5000")
+    assert not netextract.reached_via_pivot("subdomain enum found api.internal")
+
+
+def test_extract_loopback_only_with_pivot_provenance():
+    t = "SSRF hit 127.0.0.1:5000/internal and a pod 10.150.0.158:5000; IMDS 169.254.169.254"
+    # default (no provenance): the target's loopback stays excluded, as before.
+    assert "127.0.0.1" not in netextract.extract_internal_hosts(t)
+    # reached_via_pivot: the target's localhost IS a real internal surface and is admitted.
+    pv = netextract.extract_internal_hosts(t, reached_via_pivot=True)
+    assert {"127.0.0.1", "10.150.0.158", "169.254.169.254"} <= pv
+
+
+def test_extract_pivot_still_excludes_scanner_docker_fabric():
+    # Provenance admits the target's loopback but NEVER the scanner's own Docker bridge.
+    t = "SSRF reached http://172.17.0.2:80 (docker bridge) and http://127.0.0.1:8080 target-local"
+    pv = netextract.extract_internal_hosts(t, reached_via_pivot=True)
+    assert "127.0.0.1" in pv and "172.17.0.2" not in pv
+
+
+def test_promote_loopback_gated_on_pivot_provenance(danger_session):
+    # No pivot marker in the text -> loopback is NOT promoted (a bare 127.0.0.1 is scanner noise).
     promoted = pivot.promote_internal_hosts("reached 127.0.0.1:5000 and pod 10.9.9.9", source="t")
-    assert promoted == ["10.9.9.9"]           # 127.0.0.1 not promoted
+    assert promoted == ["10.9.9.9"]
     assert "127.0.0.1" not in scan_session.get()["known_assets"]["ips"]
+
+
+def test_promote_loopback_under_ssrf_provenance(danger_session):
+    # SSRF reaching the target's localhost IS a genuine internal service surface -> promote it,
+    # open the internal_network gate, and record it as a per-host scan obligation.
+    promoted = pivot.promote_internal_hosts(
+        "SSRF via /fetch proxied to http://127.0.0.1:6379 and reached pod 10.9.9.9", source="ssrf")
+    assert set(promoted) == {"127.0.0.1", "10.9.9.9"}
+    assert "127.0.0.1" in scan_session.get()["known_assets"]["ips"]
+    assert "127.0.0.1" in set(ledger.pending("network-assess"))
+    assert any(g.get("id") == "internal_network" for g in scan_session.pending_gates())
 
 
 # ── promotion (deep-pivot) ────────────────────────────────────────────────────

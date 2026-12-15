@@ -113,6 +113,47 @@ def _scanner_infra_host(host: str) -> bool:
     return _scanner_infra_ip(h)
 
 
+# How an internal host was REACHED, inferred best-effort from finding/output text. Shared by the
+# knowledge-graph builder (cosmetic label on the REACHES edge) and the deep-pivot promoter (the
+# PIVOT_REACH set below gates loopback promotion). Order matters — first marker-set hit wins.
+PIVOT_MECHANISM_MARKERS = (
+    (("ssrf", "server-side request forgery", "server side request"), "ssrf"),
+    (("xxe", "xml external entity"), "xxe"),
+    (("pass-the-hash", "pass the hash", "kerberoast", "ntlm relay", "lateral", "pivot"), "lateral"),
+    (("path traversal", "local file inclusion", "lfi", "file read", "file disclosure",
+      "/etc/", "arbitrary file"), "file-disclosure"),
+    (("connection string", "reused credential", "credential reuse", "hardcoded",
+      "leaked credential", "harvested"), "cred-reuse"),
+    (("open redirect", "gopher://", "dict://", "proxied", "proxy"), "proxy"),
+    (("subdomain", "certificate transparency", "dns record", "resolves to"), "recon"),
+)
+
+# Mechanisms that constitute a genuine reach INTO the target's own trust zone — where a loopback
+# (127/8) address is the TARGET's localhost (a real internal service surface), not the scanner's.
+# 'recon' and the default 'discovery' are NOT reaches (a subdomain / DNS mention of 127.0.0.1 is
+# noise), so loopback stays excluded for them. Also gates the graph's lateral-pivot chain rule
+# (core.graph.chains) — only a reach-INTO-target REACHES edge seeds a pivot chain, not a recon one.
+PIVOT_REACH_MECHANISMS = frozenset({
+    "ssrf", "xxe", "lateral", "file-disclosure", "cred-reuse", "proxy"})
+
+
+def mechanism_of(text: str) -> str:
+    """Best-effort classification of HOW an internal host was reached (ssrf / xxe / lateral /
+    file-disclosure / cred-reuse / proxy / recon), else 'discovery'. Pure, fail-soft."""
+    low = (text or "").lower()
+    for markers, label in PIVOT_MECHANISM_MARKERS:
+        if any(mk in low for mk in markers):
+            return label
+    return "discovery"
+
+
+def reached_via_pivot(text: str) -> bool:
+    """True when `text` evidences a genuine reach INTO the target (SSRF / XXE / LFI / proxy /
+    lateral / cred-reuse) — the provenance that makes a reflected loopback address a real
+    target-localhost pivot surface rather than scanner noise."""
+    return mechanism_of(text) in PIVOT_REACH_MECHANISMS
+
+
 def internal_ip(ip: str) -> bool:
     """True for an RFC1918 / loopback / link-local / CGNAT address with valid octets —
     the only IPs trusted from prose WITHOUT an asset record."""
@@ -148,19 +189,40 @@ def scannable_internal_ip(ip: str) -> bool:
     return not (a == 127 or (a == 169 and b == 254))
 
 
-def extract_internal_hosts(text: str) -> set[str]:
+def _pivot_scannable_ip(ip: str) -> bool:
+    """``scannable_internal_ip`` PLUS the target's loopback (127/8). Valid only when the host was
+    reached THROUGH a pivot mechanism, where ``127.0.0.1`` is the TARGET's localhost — a real
+    internal service surface, not the scanner's (see ``extract_internal_hosts(reached_via_pivot=
+    True)``). Generic link-local stays excluded (the two cloud-metadata IPs come via the
+    ``_META_HOSTS`` branch); the scanner's own Docker fabric stays excluded regardless of
+    provenance."""
+    if not internal_ip(ip):
+        return False
+    if _scanner_infra_ip(ip):          # the scanner's own Docker bridge / Desktop gateway
+        return False
+    a, b = (int(x) for x in ip.split(":", 1)[0].split(".")[:2])
+    return not (a == 169 and b == 254)   # loopback now allowed; generic link-local still _META_HOSTS-only
+
+
+def extract_internal_hosts(text: str, reached_via_pivot: bool = False) -> set[str]:
     """Internal IPs (RFC1918/loopback/link-local/CGNAT), internal/cloud DNS names, and
     cloud-metadata endpoints named in `text`. Public dotted-quads are excluded
     (version-number false positives). Returns BARE hosts — any ``:port`` on an IP is
     stripped so ``10.0.0.5:5000`` and ``10.0.0.5`` collapse to one host.
+
+    ``reached_via_pivot`` (set by the deep-pivot promoter when the text evidences an
+    SSRF/XXE/LFI/proxy reach — see ``reached_via_pivot()``) ALSO admits the target's loopback
+    (127/8), which is a genuine internal service surface reached through the foothold. Off by
+    default a reflected ``127.0.0.1`` is the scanner's/own localhost and is dropped as before.
     """
     if not text:
         return set()
     low = text.lower()
     out: set = set()
+    accept = _pivot_scannable_ip if reached_via_pivot else scannable_internal_ip
     for mo in _IP_RE.finditer(text):
         tok = mo.group(0).lower().rstrip(".")
-        if scannable_internal_ip(tok):             # excludes loopback/link-local (not pivot targets)
+        if accept(tok):                            # loopback admitted only when reached_via_pivot
             out.add(tok.split(":", 1)[0])          # drop :port → bare IP
     out |= {mo.group(0).lower().rstrip(".") for mo in _INTERNAL_NAME_RE.finditer(text)}
     # Cloud/k8s metadata hosts nest as substrings (kubernetes.default ⊂ …svc ⊂ …cluster.local);

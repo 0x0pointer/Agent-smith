@@ -141,6 +141,58 @@ class TestDepthSaturation:
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution")])) is False
 
 
+class TestLateralPivotBridge:
+    """open_bridges counts an un-pivoted SSRF/RCE-reached internal host (a lateral_pivot) as an
+    open bridge, and it drains through the SAME agent-controllable signals as primitive_unblock —
+    so the internal-pivot obligation is real but can never wedge."""
+
+    def _patch_reach_graph(self, monkeypatch, via="ssrf"):
+        from core.graph import model as m
+        import core.graph as cg
+
+        def make_graph():
+            g = m.Graph()
+            g.add_node("host:perimeter", m.HOST, "perimeter.test")
+            g.add_node("finding:ssrf", m.FINDING, "SSRF in /fetch", severity="high")
+            g.add_edge("finding:ssrf", "host:perimeter", m.FOUND_ON)
+            g.add_node("host:10.0.0.9", m.HOST, "10.0.0.9", discovered=True, via=via)
+            g.add_edge("finding:ssrf", "host:10.0.0.9", m.REACHES, via=via)
+            return g
+        monkeypatch.setattr(cg, "build_graph", make_graph)
+
+    def _fd(self, **extra):
+        f = {"id": "ssrf", "title": "SSRF in /fetch",
+             "description": "server-side request forgery reaches internal 10.0.0.9",
+             "severity": "high", "status": "confirmed"}
+        f.update(extra.pop("finding", {}))
+        return {"findings": [f], "chains": extra.get("chains", [])}
+
+    def test_unpivoted_reach_is_an_open_bridge(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd()
+        assert ph.open_bridges(fd) == 1
+        assert ph.synthesis_saturated(fd) is False
+
+    def test_dismissed_lead_drains_it(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(finding={"escalation_leads": [{"lead": "pivot", "status": "dismissed"}]})
+        assert ph.open_bridges(fd) == 0 and ph.synthesis_saturated(fd) is True
+
+    def test_filed_chain_drains_it(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "ssrf", "to_finding_id": "ssrf"}]}])
+        assert ph.open_bridges(fd) == 0
+
+    def test_false_positive_source_never_holds(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(finding={"status": "false_positive"})
+        assert ph.open_bridges(fd) == 0
+
+    def test_recon_reach_is_not_a_bridge(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch, via="recon")   # breadth, not a pivot lead
+        assert ph.open_bridges(self._fd()) == 0
+
+
 class TestCoverageSaturation:
     def test_pending_cells_not_saturated(self):
         assert ph.coverage_saturated({"matrix": [

@@ -420,7 +420,13 @@ def _initial_run_prompt(options_path: Path, notes_path: Path | None = None,
         f"Read the JSON start options from {options_path} and call "
         "session(action='start', options=<that JSON object>). "
         "Then call session(action='status') and continue autonomously with the next recommended "
-        "tool call until the scan is complete or genuinely blocked."
+        "tool call until the scan is complete or genuinely blocked. "
+        "Self-steering is required: BEFORE each non-trivial tool call (a scan, an exploit/injection "
+        "probe, a skill switch — not a plain status/recovery read), FIRST call "
+        "report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, "
+        "confidence, stop_condition, ...}) stating WHY you are about to act. It is non-blocking and "
+        "links the tool calls that follow to your reasoning (decision -> action -> result). Supply "
+        "only the fields you actually reasoned about — never invent them."
     )
     if notes_path is not None:
         prompt += (
@@ -934,7 +940,10 @@ def _resume_prompt() -> str:
         "Resume the agent-smith pentest run you are attached to. Call "
         "session(action='recovery') to recover your position, apply any pending operator "
         "instructions it reports FIRST, then continue with the next recommended tool call "
-        "until the scan is complete or genuinely blocked."
+        "until the scan is complete or genuinely blocked. "
+        "Before each non-trivial tool call, first record your reasoning with "
+        "report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, ...}) "
+        "— non-blocking, links the following calls to the 'why'."
     )
 
 

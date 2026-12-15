@@ -178,6 +178,40 @@ class TestBridgeRule:
         assert len(bridges) == 1 and bridges[0]["provider_id"] == "sqli" and bridges[0]["blocked_id"] == "wz"
 
 
+class TestLateralReachRule:
+    """Rule 5 — the ONLY cross-host rule, seeded by a pivot-mechanism REACHES edge."""
+
+    def _reach_graph(self, via="ssrf"):
+        g = m.Graph()
+        g.add_node("host:perimeter", m.HOST, "perimeter.test")
+        g.add_node("finding:ssrf", m.FINDING, "SSRF in /fetch", severity="high")
+        g.add_edge("finding:ssrf", "host:perimeter", m.FOUND_ON)
+        g.add_node("host:10.0.0.9", m.HOST, "10.0.0.9", discovered=True, via=via)
+        g.add_edge("finding:ssrf", "host:10.0.0.9", m.REACHES, via=via)
+        return g
+
+    def test_pivot_lead_fires_from_ssrf_reach(self):
+        lat = [c for c in chains.candidate_chains(self._reach_graph())
+               if c.get("kind") == "lateral_pivot"]
+        assert len(lat) == 1
+        assert lat[0]["reached_host"] == "10.0.0.9" and lat[0]["via"] == "ssrf"
+        assert lat[0]["finding_ids"] == ["ssrf"]          # single-source pivot lead
+
+    def test_recon_reach_is_not_a_lateral_lead(self):
+        # a recon-discovered subdomain is breadth, not a kill-chain lead → no lateral proposal.
+        assert not [c for c in chains.candidate_chains(self._reach_graph(via="recon"))
+                    if c.get("kind") == "lateral_pivot"]
+
+    def test_reached_host_with_finding_yields_two_finding_chain(self):
+        g = self._reach_graph()
+        g.add_node("finding:redis", m.FINDING, "Unauth Redis on 10.0.0.9", severity="critical")
+        g.add_edge("finding:redis", "host:10.0.0.9", m.FOUND_ON)
+        lat = [c for c in chains.candidate_chains(g) if c.get("kind") == "lateral_pivot"]
+        paired = [c for c in lat if len(c["finding_ids"]) == 2]
+        assert paired and paired[0]["combined_severity"] == "critical"
+        assert set(paired[0]["finding_ids"]) == {"ssrf", "redis"}
+
+
 # ── QA obligation ────────────────────────────────────────────────────────────
 
 class TestCompositionObligation:

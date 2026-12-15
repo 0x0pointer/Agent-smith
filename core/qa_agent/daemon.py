@@ -32,6 +32,9 @@ from .checks_depth import (
 from .checks_coverage import (
     _check_unregistered_findings,
 )
+from .checks_reasoning import (
+    _check_decision_logging,
+)
 from .checks_health import (
     _check_auth_failure,
     _check_budget_limit,
@@ -109,6 +112,9 @@ _CHECKS: list[tuple] = [
     (_check_post_exploit_depth,    ("session_data",)),
     # Reverse-shell with a placeholder LHOST → point at OOB / operator listener / documented dead-end
     (_check_reverse_shell_placeholder_lhost, ("entries", "session_data")),
+    # Advisory (lowest priority): self-steering isn't being captured — nudge the agent to file
+    # report(action='decision') so the reasoning trail (decision → action → result) is non-empty.
+    (_check_decision_logging,      ("session_data",)),
 ]
 
 

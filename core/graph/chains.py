@@ -158,6 +158,65 @@ def _chains_from_primitive_bridge(g: m.Graph) -> list[dict]:
     return props[:20]  # cap the rule's own output
 
 
+def _chains_from_reaches(g: m.Graph, findings: list) -> list[dict]:
+    """(5) A finding that REACHES an internal host through a pivot mechanism (SSRF/XXE/LFI/proxy/
+    lateral/cred-reuse) → 'pivot through the foothold, enumerate + exploit that host's internal
+    services'. THE lateral-movement bridge the same-host rules (2–4) structurally cannot propose:
+    the ONLY cross-host rule, justified by the REACHES provenance edge the graph draws from the
+    finding's own evidence (build._link_finding_discovered_hosts). When the reached host already
+    owns another finding, pair them into a provable two-finding lateral chain; otherwise propose
+    the pivot lead itself (terminal = own the reached internal host). 'recon'/'discovery' REACHES
+    edges are skipped — a discovered subdomain is breadth, not a kill-chain lead."""
+    from core.netextract import PIVOT_REACH_MECHANISMS
+    props: list[dict] = []
+    seen: set[tuple] = set()
+    for f in findings:
+        for e in g.out_edges(f.id, m.REACHES):
+            if e.attrs.get("via", "") not in PIVOT_REACH_MECHANISMS:
+                continue                       # recon/discovery reach is not a lateral lead
+            host = g.nodes.get(e.dst)
+            if host is None:
+                continue
+            via = e.attrs.get("via", "pivot")
+            hlabel = host.label or e.dst.split(":", 1)[-1]
+            # findings that live ON the reached host → a true, provable lateral terminal.
+            on_host = [o for o in findings
+                       if o.id != f.id and _owning_host(g, _host(g, o.id)) == host.id]
+            for terminal in (on_host or [None]):
+                if terminal is not None:
+                    steps = [f.label,
+                             f"pivot through the {via} foothold to reach {hlabel}",
+                             terminal.label]
+                    term_label, fids = terminal.label, [f.id.split(":", 1)[1],
+                                                         terminal.id.split(":", 1)[1]]
+                    sev = max((f.attrs.get("severity", "medium"),
+                               terminal.attrs.get("severity", "medium")),
+                              key=lambda s: _SEV_RANK.get(s, 0))
+                    score = _sev(f) + _sev(terminal) + 2
+                    rat = (f"'{f.label}' reaches {hlabel} via {via}, which already owns "
+                           f"'{terminal.label}' — pivot in and chain them.")
+                else:
+                    steps = [f.label,
+                             f"pivot through the {via} foothold onto {hlabel}",
+                             f"enumerate + exploit internal services on {hlabel}"]
+                    term_label, fids = f"own internal host {hlabel}", [f.id.split(":", 1)[1]]
+                    sev = f.attrs.get("severity", "medium")
+                    score = _sev(f) + 2
+                    rat = (f"'{f.label}' REACHES internal host {hlabel} via {via} — the perimeter "
+                           "foothold exposes an internal network; pivot in and enumerate it.")
+                key = (f.id, host.id, term_label)
+                if key in seen:
+                    continue
+                seen.add(key)
+                props.append({
+                    "steps": steps, "terminal": term_label, "combined_severity": sev,
+                    "rationale": rat, "kind": "lateral_pivot", "finding_ids": fids,
+                    "reached_host": hlabel, "via": via, "_score": score,
+                })
+    props.sort(key=lambda p: p["_score"], reverse=True)
+    return props[:20]
+
+
 def _unproven_count(proposal: dict, proven: set) -> int:
     """How many of a proposal's findings are NOT yet worked into a proven/filed chain — i.e.
     how much NEW ground it reaches. 0 means it only re-pairs already-chained findings."""
@@ -200,7 +259,8 @@ def candidate_chains(g: m.Graph, proven_fids: set | None = None) -> list[dict]:
     props = (_chains_from_escalation_leads(g, findings)
              + _chains_from_cred_leaks(g, findings)
              + _chains_from_creds_plus_finding(g, findings)
-             + _chains_from_primitive_bridge(g))
+             + _chains_from_primitive_bridge(g)
+             + _chains_from_reaches(g, findings))
 
     proven = proven_fids or set()
     # Novelty boost: rank proposals that reach findings no filed chain reaches ABOVE re-pairings
