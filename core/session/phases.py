@@ -164,9 +164,13 @@ def _pursued(f: dict, chain_fids: set) -> bool:
 
 
 def open_bridges(findings_data: dict) -> int:
-    """Count of UNATTEMPTED compositional bridges (finding B provides the primitive A needs).
-    Reuses the composition-obligation's own discharge logic, so 'no open bridge' means exactly
-    what that gate means. Fail-soft → 0 (never blocks a transition on a graph error)."""
+    """Count of UNATTEMPTED compositional bridges: a same-host primitive_unblock (finding B
+    provides the primitive A needs) OR a lateral_pivot (a finding REACHES an internal host via a
+    pivot mechanism — SSRF/RCE/LFI — that hasn't been driven in). Reuses the composition
+    obligation's own discharge logic, so 'no open bridge' means exactly what that gate means — and
+    both kinds discharge through the SAME agent-controllable signals (filed chain, or the terminal
+    finding PURSUED, which includes a dismissed escalation-lead = documented dead-end), so neither
+    can wedge. Fail-soft → 0 (never blocks a transition on a graph error)."""
     try:
         from core.graph import build_graph, candidate_chains
         chain_fids = _chain_fids(findings_data)
@@ -183,20 +187,36 @@ def open_bridges(findings_data: dict) -> int:
 
         n = 0
         for b in candidate_chains(build_graph()):
-            if b.get("kind") != "primitive_unblock":
-                continue
-            pid, bid = b.get("provider_id", ""), b.get("blocked_id", "")
-            if not _real(pid) or not _real(bid):
-                continue  # phantom candidate — not a real unblock obligation, never counts
-            # Discharged when a filed chain covers both ends OR the blocked finding is already
-            # PURSUED (driven to a terminal, or a documented dead-end). Using _pursued (not merely
-            # 'dismissed') makes predicate (iv) a subset of (iii): once every high/critical finding
-            # is pursued, every real bridge's blocked end is too, so open_bridges reaches 0 exactly
-            # when depth is genuinely mined out — the cure for the never-saturating wedge.
-            covered = pid in chain_fids and bid in chain_fids
-            if covered or _pursued(findings.get(bid, {}) or {}, chain_fids):
-                continue
-            n += 1
+            kind = b.get("kind")
+            if kind == "primitive_unblock":
+                pid, bid = b.get("provider_id", ""), b.get("blocked_id", "")
+                if not _real(pid) or not _real(bid):
+                    continue  # phantom candidate — not a real unblock obligation, never counts
+                # Discharged when a filed chain covers both ends OR the blocked finding is already
+                # PURSUED (driven to a terminal, or a documented dead-end). Using _pursued (not
+                # merely 'dismissed') makes predicate (iv) a subset of (iii): once every
+                # high/critical finding is pursued, every real bridge's blocked end is too, so
+                # open_bridges reaches 0 exactly when depth is genuinely mined out — the cure for
+                # the never-saturating wedge.
+                covered = pid in chain_fids and bid in chain_fids
+                if covered or _pursued(findings.get(bid, {}) or {}, chain_fids):
+                    continue
+                n += 1
+            elif kind == "lateral_pivot":
+                # A finding REACHES an internal host via a pivot mechanism (the only cross-host
+                # rule). finding_ids = [source] or [source, finding-on-reached-host]; the LAST is
+                # the terminal. Phantom-guarded like above (all ends must be real confirmed
+                # findings). Discharged when a filed chain covers every end OR the terminal is
+                # PURSUED — identical discharge surface to primitive_unblock, so the internal-pivot
+                # obligation is real but always drainable (prove it, or dismiss the lead as a
+                # documented dead-end).
+                fids = [x for x in (b.get("finding_ids") or []) if x]
+                if not fids or not all(_real(x) for x in fids):
+                    continue
+                covered = all(x in chain_fids for x in fids)
+                if covered or _pursued(findings.get(fids[-1], {}) or {}, chain_fids):
+                    continue
+                n += 1
         return n
     except Exception:
         return 0
@@ -253,7 +273,10 @@ def coverage_saturated(matrix: dict) -> bool:
 
 
 def synthesis_saturated(findings_data: dict) -> bool:
-    """C → complete-eligible: every provable cross-finding bridge is proven or dismissed."""
+    """C → complete-eligible: every provable cross-finding bridge — same-host primitive_unblock
+    AND cross-host lateral_pivot (an internal host reached via SSRF/RCE/LFI) — is proven or
+    dismissed. So synthesis no longer claims saturation while an SSRF/RCE-reached internal surface
+    sits un-pivoted."""
     return open_bridges(findings_data) == 0
 
 

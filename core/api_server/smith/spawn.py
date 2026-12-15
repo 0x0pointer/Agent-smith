@@ -192,6 +192,9 @@ def _cold_recovery_prompt(directive_text: str) -> str:
         "do NOT summarise what you plan to do, just start tool calls. "
         "If session(action='status') returns qa_alerts, answer them with "
         "session(action='qa_reply') before continuing. "
+        "Before each non-trivial tool call, first record your reasoning with "
+        "report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, ...}) "
+        "— non-blocking, links the following calls to the 'why'. "
         "Keep working autonomously until you are genuinely blocked and cannot "
         "proceed without new human input. Do NOT stop to ask questions."
         + directive_text
@@ -211,7 +214,10 @@ def _resume_prompt(directive_text: str) -> str:
         "coverage cells. If you were stuck repeating a tool that kept FAILING, STOP using it and "
         "switch approaches (e.g. use kali with curl instead of http_request). You may call "
         "session(action='status') once to re-sync coverage and answer any qa_alerts with "
-        "session(action='qa_reply'). Keep working autonomously until you are genuinely blocked. "
+        "session(action='qa_reply'). Before each non-trivial tool call, first record your reasoning "
+        "with report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, ...}) "
+        "— non-blocking, links the following calls to the 'why'. "
+        "Keep working autonomously until you are genuinely blocked. "
         "Do NOT stop to ask questions, do NOT summarise — just resume tool calls."
         + directive_text
     )

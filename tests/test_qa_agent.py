@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import core.qa_agent
 import core.quick_log
+from core.qa_agent.checks_reasoning import _check_decision_logging
 
 
 @pytest.fixture(autouse=True)
@@ -305,6 +306,60 @@ def test_unregistered_findings_no_steer_directive(monkeypatch):
     alert = _check_unregistered_findings(fnd, cov)
     assert alert["code"] == "DISCOVERY_GAP"
     assert calls == []  # no steering directive emitted
+
+
+# ---------------------------------------------------------------------------
+# _check_decision_logging — self-steering (decision) trail should be non-empty
+# ---------------------------------------------------------------------------
+
+def _write_events(tmp_path, monkeypatch, *, actions=0, decisions=0):
+    """Seed a run's smith-events stream and point the QA session handle at it, so
+    _events_dir() (derived from core.qa_agent._SESSION_FILE) resolves to tmp_path."""
+    monkeypatch.setattr(core.qa_agent, "_SESSION_FILE", tmp_path / "session.json")
+    ev_dir = tmp_path / "logs" / "smith-events"
+    ev_dir.mkdir(parents=True, exist_ok=True)
+    with (ev_dir / "engagement.jsonl").open("w", encoding="utf-8") as f:
+        for _ in range(actions):
+            f.write(json.dumps({"event_type": "action"}) + "\n")
+        for _ in range(decisions):
+            f.write(json.dumps({"event_type": "decision"}) + "\n")
+
+
+def test_decision_logging_none_when_not_running(tmp_path, monkeypatch):
+    _write_events(tmp_path, monkeypatch, actions=500, decisions=0)
+    assert _check_decision_logging({"status": "complete"}) is None
+
+
+def test_decision_logging_none_during_warmup(tmp_path, monkeypatch):
+    # Below the warm-up grace (12 actions) the check stays quiet even with 0 decisions.
+    _write_events(tmp_path, monkeypatch, actions=5, decisions=0)
+    assert _check_decision_logging({"status": "running"}) is None
+
+
+def test_decision_logging_fires_when_zero_decisions(tmp_path, monkeypatch):
+    _write_events(tmp_path, monkeypatch, actions=200, decisions=0)
+    alert = _check_decision_logging({"status": "running"})
+    assert alert is not None
+    assert alert["code"] == "DECISION_LOGGING_GAP"
+    assert alert["blocking"] is False
+    assert alert["urgency"] == "low"
+    assert "0 decisions" in alert["message"]
+
+
+def test_decision_logging_quiet_at_healthy_rate(tmp_path, monkeypatch):
+    # A healthy decision rate (well above the thin-trail floor) → no nudge.
+    _write_events(tmp_path, monkeypatch, actions=100, decisions=30)
+    assert _check_decision_logging({"status": "running"}) is None
+
+
+def test_decision_logging_fires_on_thin_trail(tmp_path, monkeypatch):
+    # Decisions present but the rate is thin (< 3%) after a large sample.
+    _write_events(tmp_path, monkeypatch, actions=200, decisions=2)
+    alert = _check_decision_logging({"status": "running"})
+    assert alert is not None
+    assert alert["code"] == "DECISION_LOGGING_GAP"
+    assert alert["blocking"] is False
+    assert "thin" in alert["message"]
 
 
 # ---------------------------------------------------------------------------
