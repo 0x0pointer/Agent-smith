@@ -225,6 +225,74 @@ async def test_add_finding_without_escalation_leads(findings_file):
 
 
 # ---------------------------------------------------------------------------
+# escalation_leads normalization — coerce the free-text STRING form models emit
+# into the canonical [{lead, status}] list (stall-trap fix). See core.findings.
+# ---------------------------------------------------------------------------
+
+def test_infer_lead_status_inverted_default():
+    inf = core.findings.infer_lead_status
+    # dead-end prose -> dismissed
+    assert inf("Dead end: no injectable parameter") == "dismissed"
+    assert inf("Role not superuser, pg_read unavailable") == "dismissed"
+    # driven-home / ambiguous resolution -> done (the inverted default)
+    assert inf("Chained to admin takeover, exploit chain filed") == "done"
+    assert inf("Used to confirm the mass-assignment vector") == "done"
+    # explicit still-to-do -> pending (keeps blocking so the model follows through)
+    assert inf("Should try pg_read next") == "pending"
+    assert inf("TODO: test second-order injection") == "pending"
+    assert inf("Untested: time-based blind") == "pending"
+    # empty -> pending (nothing asserted)
+    assert inf("") == "pending"
+
+
+def test_normalize_escalation_leads_shapes():
+    norm = core.findings.normalize_escalation_leads
+    assert norm(None) == []
+    assert norm("") == []
+    # bare string -> one dict with inferred status
+    out = norm("Dead end: not injectable")
+    assert out == [{"lead": "Dead end: not injectable", "status": "dismissed"}]
+    # list with a mix of strings and canonical dicts -> all dicts, dicts kept verbatim
+    out = norm(["Terminal: chained to RCE", {"lead": "crack hash", "status": "pending"}])
+    assert out[0] == {"lead": "Terminal: chained to RCE", "status": "done"}
+    assert out[1] == {"lead": "crack hash", "status": "pending"}
+    # canonical dict preserved unchanged
+    assert norm([{"lead": "x", "status": "done", "result": "r"}]) == \
+        [{"lead": "x", "status": "done", "result": "r"}]
+
+
+@pytest.mark.asyncio
+async def test_add_finding_coerces_string_escalation_lead(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="critical", target="t", description="d", evidence="e",
+        escalation_leads="Dead end: error-based only, sqlmap found no injectable param.",
+    )
+    leads = entry["escalation_leads"]
+    assert isinstance(leads, list) and isinstance(leads[0], dict)
+    assert leads[0]["status"] == "dismissed"
+    # persisted in canonical shape
+    data = json.loads(findings_file.read_text())
+    assert data["findings"][0]["escalation_leads"][0]["status"] == "dismissed"
+
+
+@pytest.mark.asyncio
+async def test_update_finding_coerces_string_escalation_lead(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="high", target="t", description="d", evidence="e",
+    )
+    ok = await core.findings.update_finding(
+        entry["id"],
+        escalation_leads="Terminal: dumped all hashes via UNION. No further escalation.",
+    )
+    assert ok
+    data = json.loads(findings_file.read_text())
+    lead = data["findings"][0]["escalation_leads"][0]
+    assert isinstance(lead, dict)
+    # "no further" is a dead-end marker -> dismissed (both done/dismissed are resolved)
+    assert lead["status"] in ("done", "dismissed")
+
+
+# ---------------------------------------------------------------------------
 # update_finding — new fields (severity, title, description, evidence, status)
 # ---------------------------------------------------------------------------
 

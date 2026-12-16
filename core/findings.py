@@ -143,6 +143,95 @@ def _save_for_run(data: dict, run_id: str | None) -> None:
 
 
 # ---------------------------------------------------------------------------
+# escalation_leads normalization
+# ---------------------------------------------------------------------------
+# The canonical escalation_leads shape is a list of {lead, status, result?} dicts
+# (see the module docstring). Models — especially smaller local ones — routinely write
+# a single free-text STRING instead ("Dead end: sqlmap found no injectable param",
+# "Terminal: chained to admin takeover. No further escalation possible."). Every
+# consumer (phase gates, graph chains, completion gates, QA depth checks) iterates
+# expecting dicts and silently drops a string, so an honestly-documented dead-end never
+# registers — and a depth gate that keys on a resolved lead can then wedge forever.
+# Coerce at the write boundary so what lands on disk is always canonical.
+
+# Classifying a free-text lead is INVERTED-DEFAULT by design. A keyword whitelist of every way
+# to say "dead-end" / "driven home" can never be exhaustive, and when a phrasing isn't listed the
+# lead falls to `pending` and a depth gate that keys on resolution WEDGES (the stall trap this
+# fixes). But in practice a free-text string written on a finding is an OUTCOME statement — the
+# structured {status:"pending"} dict is how an OPEN lead is tracked — so the robust rule is:
+#   a bare string is RESOLVED unless it explicitly reads as still-to-do.
+# That makes the done/dismissed lists non-load-bearing for the discharge decision (they only pick
+# the resolved LABEL for reports/QA); only the small, enumerable OPEN list decides whether a lead
+# still blocks. The gate's job is to stop SILENT drift past a foothold, not to police the honesty
+# of a documented outcome — adjudication/QA do that. An explicit open marker ("will try X next")
+# correctly keeps the lead pending so the model actually follows through.
+# Kept PRECISE on purpose: an open marker is the only thing that keeps a lead blocking, so a
+# false match here re-creates the wedge. Each phrase is an unambiguous "still-to-do"; short/common
+# substrings ("to test", "next:") are deliberately excluded because they also occur in resolved
+# prose ("nothing left to test"). A genuinely-open lead worded vaguely instead falls to the
+# resolved default — the recoverable error, since the completion gate still blocks on explicit
+# status:"pending" dict leads.
+_LEAD_OPEN_MARKERS = (
+    "todo", "to-do", "will try", "will attempt", "will test", "will check", "will need to",
+    "should try", "should attempt", "should test", "need to try", "need to test",
+    "needs testing", "needs test", "needs further", "not yet", "not attempted", "not tested",
+    "untested", "to be tested", "to be attempted", "to be explored", "left to test",
+    "haven't tried", "have not tried", "haven't tested", "have not tested", "not followed up",
+    "plan to", "planning to", "follow up", "follow-up", "followup", "in progress",
+    "still testing", "still trying", "still investigating", "yet to be", "revisit",
+    "come back to", "worth trying", "worth testing", "could try", "may try", "might try",
+    "investigate further", "explore further", "pending",
+)
+_LEAD_DISMISSED_MARKERS = (
+    "dead end", "dead-end", "deadend", "dead lead", "not exploitable", "non-exploitable",
+    "unexploitable", "not injectable", "no injectable", "not vulnerable", "cannot ", "can't ",
+    "could not", "couldn't", "unable", "no further", "not possible", "no path", "no viable",
+    "false positive", "no escalation", "not escalat", "ruled out", "blocked", "not reachable",
+    "no superuser", "not superuser", "insufficient privilege", "insufficient permission",
+    "no impact", "limited to", "only discloses", "disclosure only", "info disclosure only",
+    "read-only", "not feasible", "no way to", "rejected", "sanitiz", "parameteri",
+    "waf block", "filtered", "no rce", "no code exec", "no shell", "benign",
+)
+
+
+def infer_lead_status(text: str) -> str:
+    """Best-effort status for a free-text escalation lead. INVERTED DEFAULT: a non-empty lead is
+    treated as RESOLVED (``dismissed`` for a documented dead-end, else ``done``) unless it reads
+    as still-to-do (``pending``). An explicit open marker ("will try X next", "untested") wins
+    so the model follows through; otherwise a dead-end LABEL comes from dead-end language and
+    everything else is ``done``. The resolved default is deliberate — it keeps an un-anticipated
+    phrasing from wedging a depth gate (see the marker-list rationale above)."""
+    t = (text or "").strip().lower()
+    if not t:
+        return "pending"          # nothing asserted is not a resolution
+    if any(m in t for m in _LEAD_OPEN_MARKERS):
+        return "pending"
+    if any(m in t for m in _LEAD_DISMISSED_MARKERS):
+        return "dismissed"
+    return "done"
+
+
+def normalize_escalation_leads(value) -> list[dict]:
+    """Coerce any ``escalation_leads`` value into the canonical ``[{lead, status, ...}]``
+    list. A bare string (or a string element inside a list) becomes ``{lead, status}``
+    with the status inferred from the prose; an existing dict is kept verbatim; anything
+    else is dropped. Fail-soft — never raises into a finding write."""
+    try:
+        if not value:
+            return []
+        items = value if isinstance(value, list) else [value]
+        out: list[dict] = []
+        for it in items:
+            if isinstance(it, dict):
+                out.append(it)
+            elif isinstance(it, str) and it.strip():
+                out.append({"lead": it.strip(), "status": infer_lead_status(it)})
+        return out
+    except Exception:
+        return value if isinstance(value, list) else []
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -184,7 +273,7 @@ async def add_finding(
     if reproduction:
         entry["reproduction"] = reproduction
     if escalation_leads:
-        entry["escalation_leads"] = escalation_leads
+        entry["escalation_leads"] = normalize_escalation_leads(escalation_leads)
     if trace:
         entry["trace"] = trace
     if capabilities:
@@ -234,6 +323,8 @@ async def update_finding(finding_id: str, run_id: str | None = None, **fields) -
     Returns True if the finding was found and updated, False otherwise.
     """
     updates = {k: v for k, v in fields.items() if k in _UPDATABLE_FIELDS and v is not None}
+    if "escalation_leads" in updates:
+        updates["escalation_leads"] = normalize_escalation_leads(updates["escalation_leads"])
     if not updates:
         return False
     async with _lock:

@@ -148,14 +148,28 @@ def _chain_fids(findings_data: dict) -> set:
     return out
 
 
+def _lead_dicts(f: dict) -> list:
+    """escalation_leads as a list of dicts, coercing the free-text STRING form models
+    actually emit (see core.findings.normalize_escalation_leads) so an honestly-documented
+    dead-end registers even when it was stored as a bare string — the shape mismatch that
+    otherwise turns the foothold gate into a stall trap. Fail-soft."""
+    raw = f.get("escalation_leads")
+    if not raw:
+        return []
+    try:
+        from core.findings import normalize_escalation_leads
+        return normalize_escalation_leads(raw)
+    except Exception:
+        return [l for l in raw if isinstance(l, dict)] if isinstance(raw, list) else []
+
+
 def _pursued(f: dict, chain_fids: set) -> bool:
     """A high-value finding is 'pursued' when it has been driven onward: it's part of a
     proven chain, carries a done/dismissed escalation_lead (a documented dead-end), or is
     itself already a terminal (its text reads as RCE / shell / full takeover)."""
     if f.get("id") in chain_fids:
         return True
-    if any(isinstance(lead, dict) and lead.get("status") in ("done", "dismissed")
-           for lead in (f.get("escalation_leads") or [])):
+    if any(l.get("status") in ("done", "dismissed") for l in _lead_dicts(f)):
         return True
     text = f"{f.get('title', '')} {f.get('description', '')}".lower()
     return any(k in text for k in (
@@ -198,9 +212,10 @@ _FOOTHOLD_MARKERS: dict[str, tuple[str, ...]] = {
 def _resolved_lead(f: dict) -> bool:
     """A foothold whose escalation was EXPLICITLY resolved — driven home (done) or documented
     as a dead-end (dismissed). The honest discharge the skills mandate ('a foothold you could
-    not weaponize is closed by a dismissed escalation_lead, never by silence')."""
-    return any(isinstance(l, dict) and l.get("status") in ("done", "dismissed")
-               for l in (f.get("escalation_leads") or []))
+    not weaponize is closed by a dismissed escalation_lead, never by silence'). Tolerant of the
+    bare-string form models emit (coerced via _lead_dicts), so a documented dead-end discharges
+    the gate instead of wedging it."""
+    return any(l.get("status") in ("done", "dismissed") for l in _lead_dicts(f))
 
 
 def _foothold_class(f: dict) -> str | None:

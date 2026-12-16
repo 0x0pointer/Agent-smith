@@ -174,6 +174,20 @@ class TestFootholdWeaponizationGate:
         f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
         assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == set()
 
+    def test_bare_string_dead_end_discharges_class(self):
+        # STALL-TRAP REGRESSION: models write escalation_leads as a free-text STRING, not the
+        # canonical [{status}] list. The gate must recognise a string dead-end as a dismissal,
+        # else it wedges Phase A forever on a foothold the model honestly documented as dead.
+        f = {"id": "f1", "severity": "high", "title": "SQL Error Disclosure on /register",
+             "escalation_leads": "Dead end: error-based only, sqlmap found no injectable param."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+
+    def test_bare_string_pending_note_does_not_discharge(self):
+        # a vague/aspirational string is NOT a resolution — it must not silently discharge
+        f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+             "escalation_leads": "Looks interesting, should try pg_read next."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
+
     def test_codeexec_chain_discharges_class(self):
         sqli = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login"}
         rce = {"id": "f2", "severity": "critical",
