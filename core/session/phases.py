@@ -163,6 +163,120 @@ def _pursued(f: dict, chain_fids: set) -> bool:
         "full account takeover", "container escape", "cluster-admin", "domain admin"))
 
 
+# ── Foothold-weaponization obligation (the generic depth-primacy gate) ────────────
+# A foothold-CLASS finding is a confirmed vuln that is a KNOWN springboard to a higher
+# terminal — SQLi→(role enum)→superuser file-read + COPY..FROM PROGRAM→RCE, LFI/traversal/
+# XXE→config/source→RCE, cmdi/SSTI/deserialization→RCE, upload→webshell. Confirming it is
+# NOT the finish line; driving it to its terminal is. This predicate keeps Phase A open
+# while any foothold CLASS has been neither weaponized (a PROVEN chain whose terminal is
+# code_exec) nor dismissed (a done/dismissed escalation_lead = documented dead-end).
+# Deduped by CLASS, so weaponizing or dismissing ONE SQLi discharges the whole SQLi class —
+# no per-finding burden. Keyed on the vuln CLASS (generic tradecraft), never a target-
+# specific endpoint or CWE. NETWORK_REACH footholds (SSRF/proxy) are deliberately absent:
+# open_bridges already owns the internal-reach / lateral-pivot obligation, so this
+# complements it (the provider side that has no discovered consumer finding) without double-
+# counting. This is the structural teeth behind the skills' "weaponize a confirmed foothold
+# FIRST, or close it with a dismissed escalation_lead — never by silence" mandate, so a model
+# that games to the completion gates can no longer stand down on an un-weaponized primitive.
+_FOOTHOLD_MARKERS: dict[str, tuple[str, ...]] = {
+    "sqli": ("sql injection", "sqli", "sql error", "injectable", "union-based", "union select",
+             "boolean-based blind", "time-based blind", "error-based sql", "stacked quer"),
+    "file_read": ("local file inclusion", " lfi", "path traversal", "directory traversal",
+                  "arbitrary file read", "arbitrary-file-read", "file disclosure",
+                  "read arbitrary file", "xml external entit", "xxe", "pg_read_server_file",
+                  "load_file("),
+    "cmdi": ("command injection", "os command exec", "command execution via", "shell injection",
+             "cmd injection"),
+    "ssti": ("template injection", "ssti", "server-side template"),
+    "deser": ("insecure deserialization", "deserialization", "unmarshal", "objectinputstream",
+              "yaml.load", "pickle.loads"),
+    "upload": ("unrestricted file upload", "arbitrary file upload", "file upload bypass",
+               "upload a web shell", "webshell upload"),
+}
+
+
+def _resolved_lead(f: dict) -> bool:
+    """A foothold whose escalation was EXPLICITLY resolved — driven home (done) or documented
+    as a dead-end (dismissed). The honest discharge the skills mandate ('a foothold you could
+    not weaponize is closed by a dismissed escalation_lead, never by silence')."""
+    return any(isinstance(l, dict) and l.get("status") in ("done", "dismissed")
+               for l in (f.get("escalation_leads") or []))
+
+
+def _foothold_class(f: dict) -> str | None:
+    """The foothold CLASS of a finding (sqli / file_read / cmdi / ssti / deser / upload), or
+    None. Explicit injection_type first, else classify from title+description — generic vuln-
+    class tradecraft, not a per-target rule."""
+    it = str(f.get("injection_type") or "").lower()
+    if it in _FOOTHOLD_MARKERS:
+        return it
+    if it in ("traversal", "xxe", "lfi"):
+        return "file_read"
+    text = f"{f.get('title', '')} {f.get('description', '')}".lower()
+    for cls, markers in _FOOTHOLD_MARKERS.items():
+        if any(mk in text for mk in markers):
+            return cls
+    return None
+
+
+def _code_exec_chain_fids(findings_data: dict) -> set:
+    """Finding ids in a FILED chain whose terminal is real code-exec — the terminal finding
+    PROVIDES code_exec, or the chain's terminal_impact reads as RCE/shell. App-layer takeover
+    chains (SQLi→admin→IDOR, terminal 'full account takeover') do NOT classify as code_exec,
+    so they correctly do NOT discharge a foothold: composing app findings is not weaponizing
+    to RCE. Chains require on-disk transition artifacts to be filed, so this signal is hard to
+    fake."""
+    from core.graph import primitives as prim
+    findings = {f.get("id"): f for f in findings_data.get("findings", [])}
+    out: set = set()
+    for ch in findings_data.get("chains", []) or []:
+        steps = ch.get("steps", []) or []
+        if not steps:
+            continue
+        last = steps[-1] if isinstance(steps[-1], dict) else {}
+        term = findings.get(last.get("to_finding_id"), {}) or {}
+        term_caps = (set(prim.coerce_primitive_list(term.get("provides")))
+                     | prim.classify_provides(term.get("title", ""), term.get("description", ""),
+                                              term.get("cve", "") or ""))
+        ti = str(ch.get("terminal_impact") or "").lower()
+        if prim.CODE_EXEC in term_caps or any(
+                k in ti for k in ("remote code exec", "code execution", " rce", "reverse shell",
+                                  "web shell", "command execution")):
+            for s in steps:
+                if isinstance(s, dict):
+                    out.add(s.get("from_finding_id"))
+                    out.add(s.get("to_finding_id"))
+    return out
+
+
+def unweaponized_foothold_classes(findings_data: dict) -> set:
+    """Foothold CLASSES among confirmed high/critical findings that are neither weaponized (a
+    proven code-exec chain covers a finding of the class) nor dismissed (a done/dismissed
+    escalation_lead on any finding of the class). Deduped by class. Fail-soft → empty set
+    (never wedges a transition on a read error)."""
+    try:
+        weaponized = _code_exec_chain_fids(findings_data)
+        by_class: dict[str, list] = {}
+        for f in findings_data.get("findings", []):
+            if f.get("severity") not in ("high", "critical"):
+                continue
+            if f.get("status", "confirmed") == "false_positive":
+                continue
+            cls = _foothold_class(f)
+            if cls:
+                by_class.setdefault(cls, []).append(f)
+        owed = set()
+        for cls, fs in by_class.items():
+            if any(_resolved_lead(f) for f in fs):
+                continue  # class driven/dismissed via an explicit lead
+            if any(f.get("id") in weaponized for f in fs):
+                continue  # class weaponized via a proven code-exec chain
+            owed.add(cls)
+        return owed
+    except Exception:
+        return set()
+
+
 def open_bridges(findings_data: dict) -> int:
     """Count of UNATTEMPTED compositional bridges: a same-host primitive_unblock (finding B
     provides the primitive A needs) OR a lateral_pivot (a finding REACHES an internal host via a
@@ -229,6 +343,10 @@ def depth_saturated(sess: dict, findings_data: dict) -> bool:
       1. recon has run AND at least one hunt skill did real work (the hunt started);
       2. every APPLICABLE hunt skill has run — all mandatory skill-chain gates worked, i.e. the
          FULL skill sweep, not just one skill (_skills_exhausted);
+      2b. every confirmed foothold CLASS (SQLi / LFI·traversal·XXE / cmdi / SSTI / deser / upload)
+         is WEAPONIZED to its terminal (a proven code-exec chain) or DISMISSED (a documented
+         dead-end lead) — the generic depth-primacy obligation, deduped by class, enforced only
+         on the deep profile (unweaponized_foothold_classes);
       3. every high/critical finding is PURSUED — driven to a terminal, or a documented
          dead-end (dismissed escalation_lead);
       4. no provable exploit BRIDGE is left unattempted.
@@ -239,6 +357,11 @@ def depth_saturated(sess: dict, findings_data: dict) -> bool:
         return False  # the deep hunt hasn't genuinely run yet — keep hunting
     if not _skills_exhausted(sess):
         return False  # applicable skills still owe their deep pass — keep hunting, don't drift to breadth
+    if _enforce_deep_skills() and unweaponized_foothold_classes(findings_data):
+        return False  # a confirmed foothold class (SQLi/LFI/cmdi/SSTI/deser/upload) is not yet
+                      # weaponized to its terminal and not dismissed — drive it to RCE (prove a
+                      # chain) or document the dead-end before drifting to breadth. The generic
+                      # depth-primacy gate: confirming a foothold is not the finish line.
     highs = [f for f in findings_data.get("findings", [])
              if f.get("severity") in ("high", "critical")
              and f.get("status", "confirmed") != "false_positive"]

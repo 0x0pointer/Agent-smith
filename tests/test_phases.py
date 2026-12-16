@@ -133,12 +133,102 @@ class TestDepthSaturation:
 
     def test_pursued_via_chain(self, monkeypatch):
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
-        fd = self._fd([_crit(id="f1")], chains=[{"steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        # A NON-foothold high in a chain is pursued (criterion 3). A foothold-class finding
+        # (SQLi/LFI/…) has a stricter bar — mere chain membership no longer discharges it; see
+        # TestFootholdWeaponizationGate.
+        fd = self._fd([_crit(id="f1", title="IDOR on /account/{id}")],
+                      chains=[{"steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
         assert ph.depth_saturated(_sess(), fd) is True
 
     def test_open_bridge_blocks_saturation(self, monkeypatch):
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 1)   # a provable bridge unattempted
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution")])) is False
+
+
+class TestFootholdWeaponizationGate:
+    """Generic depth-primacy gate (core/session/phases.py): a confirmed foothold CLASS
+    (SQLi/LFI·traversal·XXE/cmdi/SSTI/deser/upload) keeps Phase A open until it is weaponized
+    to a code-exec terminal (a PROVEN chain) or dismissed (a documented dead-end lead). Keyed
+    on vuln class, deduped by class, enforced only on the deep profile. This is the structural
+    fix for the regression where a confirmed SQLi was never driven to RCE."""
+    def _fd(self, findings, chains=None):
+        return {"findings": findings, "chains": chains or []}
+
+    # ── pure classifier ──────────────────────────────────────────────────────
+    def test_foothold_class_detection(self):
+        assert ph._foothold_class({"title": "SQL Injection in /login"}) == "sqli"
+        assert ph._foothold_class({"injection_type": "traversal", "title": "x"}) == "file_read"
+        assert ph._foothold_class({"injection_type": "ssti", "title": "x"}) == "ssti"
+        assert ph._foothold_class({"title": "Local File Inclusion via ?page"}) == "file_read"
+        assert ph._foothold_class({"title": "Reflected XSS in search"}) is None   # not a foothold class
+        assert ph._foothold_class({"title": "Wildcard CORS"}) is None
+
+    def test_unweaponized_fires_on_bare_sqli(self):
+        f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — auth bypass"}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
+
+    def test_dismissed_lead_discharges_whole_class(self):
+        # dedup by class: dismissing ONE SQLi discharges the SQLi class even with siblings
+        f1 = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+              "escalation_leads": [{"lead": "role not superuser, no file-read", "status": "dismissed"}]}
+        f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
+        assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == set()
+
+    def test_codeexec_chain_discharges_class(self):
+        sqli = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login"}
+        rce = {"id": "f2", "severity": "critical",
+               "title": "Remote Code Execution via COPY FROM PROGRAM", "description": "os command exec"}
+        fd = self._fd([sqli, rce], chains=[{"terminal_impact": "remote code execution on DB host",
+                                            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.unweaponized_foothold_classes(fd) == set()
+
+    def test_app_layer_chain_does_NOT_discharge_class(self):
+        # the loophole being closed: SQLi→admin→takeover is a real chain but does NOT weaponize
+        # the SQLi (terminal is 'account takeover', not code-exec)
+        sqli = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — admin takeover"}
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.unweaponized_foothold_classes(fd) == {"sqli"}
+
+    # ── integration with depth_saturated ─────────────────────────────────────
+    def test_blocks_saturation_on_deep_profile(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        # SQLi swept into an app-layer takeover chain → 'pursued' by criterion 3, but still owes
+        # weaponization → Phase A stays open on the deep profile.
+        sqli = _crit(id="f1", title="SQL Injection in /login — admin takeover")
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is False
+
+    def test_weak_profile_does_not_enforce_foothold_gate(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
+        sqli = _crit(id="f1", title="SQL Injection in /login — admin takeover")
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is True   # weak profile keeps the lighter bar
+
+    def test_weaponized_foothold_saturates(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        sqli = _crit(id="f1", title="SQL Injection in /login")
+        rce = {"id": "f2", "severity": "critical",
+               "title": "Remote Code Execution via COPY FROM PROGRAM", "description": "os command exec"}
+        fd = self._fd([sqli, rce], chains=[{"terminal_impact": "remote code execution",
+                                            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is True
+
+    def test_non_foothold_high_unaffected(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        # a non-foothold high (XSS) that's pursued via a lead → the foothold gate must not block
+        f = _crit(title="Stored XSS in profile name",
+                  escalation_leads=[{"lead": "no RCE path", "status": "dismissed"}])
+        assert ph.depth_saturated(_sess(), self._fd([f])) is True
 
 
 class TestLateralPivotBridge:

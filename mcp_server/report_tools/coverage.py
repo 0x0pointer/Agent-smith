@@ -887,6 +887,16 @@ def _phase_a_deepwork_redirect(cov_type: str) -> str:
                 f"  • {len(unpursued)} high/critical finding(s) NOT yet driven to a terminal: "
                 f"{sample}{more}. Chain each onward (report(action='chain', ...)); if one truly "
                 "dead-ends, dismiss its escalation_lead with a rationale.")
+        owed_footholds = _phases.unweaponized_foothold_classes(data)
+        if owed_footholds:
+            lines.append(
+                f"  • Confirmed foothold-class vuln(s) NOT weaponized: {', '.join(sorted(owed_footholds))}. "
+                "Confirming is not the finish line — drive each to its terminal and file a PROVEN "
+                "report(action='chain') to RCE (e.g. SQLi → enumerate the DB role → if superuser: "
+                "pg_read_server_file + COPY..FROM PROGRAM → RCE; LFI/traversal → config/source → RCE; "
+                "upload → webshell). If a class truly dead-ends, file a DISMISSED escalation_lead with "
+                "the rationale (engine fingerprint, DB role, what you tried) — that discharges it. "
+                "Phase A will NOT advance while a foothold class is left un-weaponized and un-dismissed.")
         worked = _phases._worked_skills(sess)
         owed = sorted({s for g in (sess.get("gates", []) or [])
                        if g.get("status") != "satisfied"
