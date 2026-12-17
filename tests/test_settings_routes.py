@@ -28,6 +28,16 @@ _NOTIFIER_KEYS = (
     "ANTHROPIC_API_KEY",
     "SMITH_USE_API_KEY",
     "SMITH_SPAWN_USE_API_KEY",
+    "TWILIO_ACCOUNT_SID",
+    "TWILIO_AUTH_TOKEN",
+    "TWILIO_NUMBER",
+    "VOICE_ATTACKER_BACKEND",
+    "VOICE_ATTACKER_MODEL",
+    "VOICE_OBJECTIVE",
+    "VOICE_MAX_TURNS",
+    "VOICE_TTS_VOICE",
+    "VOICE_PUBLIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN",
 )
 
 
@@ -449,3 +459,128 @@ def test_post_settings_rejects_above_maximum_max_parallel_scans(env):
                     headers=_headers(op))
     assert r.status_code == 400
     assert r.json()["field"] == "platform.max_parallel_scans"
+
+
+# ── voice group: Twilio connection + LLM attacker backend ─────────────────────
+
+def test_get_settings_includes_voice_defaults(env):
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings", headers=_headers(op))
+    assert r.status_code == 200
+    voice = r.json()["voice"]
+    assert voice["backend"] == "api"                   # blank default
+    assert voice["number"] == ""
+    assert voice["account_sid"]["set"] is False
+    assert voice["auth_token"]["set"] is False
+
+
+def test_post_settings_writes_voice_and_masks_secrets(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {
+        "backend": "claude-code",
+        "number": "+31201234567",
+        "account_sid": "ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "auth_token": "SUPERSECRETtwiliotoken",
+        "oauth_token": "oauthSECRETvalue",
+        "max_turns": 20,
+        "tts_voice": "Polly.Matthew-Neural",
+        "public_base_url": "https://abcd.ngrok.app",
+    }})
+    assert r.status_code == 200, r.text
+    # Secrets never echoed back in full.
+    for leak in ("SUPERSECRETtwiliotoken", "oauthSECRETvalue"):
+        assert leak not in r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["VOICE_ATTACKER_BACKEND"] == "claude-code"
+    assert on_disk["TWILIO_NUMBER"] == "+31201234567"
+    assert on_disk["TWILIO_ACCOUNT_SID"] == "ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert on_disk["TWILIO_AUTH_TOKEN"] == "SUPERSECRETtwiliotoken"
+    assert on_disk["CLAUDE_CODE_OAUTH_TOKEN"] == "oauthSECRETvalue"
+    assert on_disk["VOICE_MAX_TURNS"] == "20"
+    assert on_disk["VOICE_PUBLIC_BASE_URL"] == "https://abcd.ngrok.app"
+    # Reflected into the GET view, masked.
+    view = client.get("/api/settings", headers=_headers(op)).json()["voice"]
+    assert view["auth_token"]["set"] is True
+    assert view["auth_token"]["preview"].endswith("oken")
+
+
+def test_post_settings_voice_api_backend_not_materialized(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {"backend": "api"}})
+    assert r.status_code == 200, r.text
+    assert "VOICE_ATTACKER_BACKEND" not in env_file.read_env(env)  # api is the blank default
+
+
+def test_post_settings_voice_codex_backend_persisted(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op),
+                    json={"voice": {"backend": "codex", "model": "gpt-6-sol"}})
+    assert r.status_code == 200, r.text
+    on_disk = env_file.read_env(env)
+    assert on_disk["VOICE_ATTACKER_BACKEND"] == "codex"
+    assert on_disk["VOICE_ATTACKER_MODEL"] == "gpt-6-sol"
+    assert client.get("/api/settings", headers=_headers(op)).json()["voice"]["backend"] == "codex"
+
+
+def test_post_settings_voice_rejects_bad_backend(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {"backend": "gemini"}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "voice.backend"
+    assert "VOICE_ATTACKER_BACKEND" not in env_file.read_env(env)
+
+
+def test_post_settings_voice_rejects_bad_number(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {"number": "0201234567"}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "voice.number"
+    assert "TWILIO_NUMBER" not in env_file.read_env(env)
+
+
+def test_post_settings_voice_rejects_bad_sid(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {"account_sid": "XY123"}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "voice.account_sid"
+
+
+def test_post_settings_voice_rejects_bad_max_turns(env):
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op), json={"voice": {"max_turns": 0}})
+    assert r.status_code == 400
+    assert r.json()["field"] == "voice.max_turns"
+
+
+def test_post_settings_voice_blank_secret_keeps_existing(env):
+    env.write_text("TWILIO_AUTH_TOKEN=keepmetoken\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op),
+                    json={"voice": {"auth_token": "", "clear": []}})
+    assert r.status_code == 200, r.text
+    assert env_file.read_env(env)["TWILIO_AUTH_TOKEN"] == "keepmetoken"
+
+
+def test_post_settings_voice_clear_removes_secret(env):
+    env.write_text("TWILIO_AUTH_TOKEN=removeme\n", encoding="utf-8")
+    client, op = _client_and_operator(env)
+    r = client.post("/api/settings", headers=_headers(op),
+                    json={"voice": {"auth_token": "", "clear": ["auth_token"]}})
+    assert r.status_code == 200, r.text
+    assert "TWILIO_AUTH_TOKEN" not in env_file.read_env(env)
+
+
+def test_voice_bridge_status_requires_operator(env):
+    client, _ = _client_and_operator(env)
+    run_token = dashboard_auth.mint_run_token("run-xyz")
+    assert client.get("/api/settings/voice/bridge", headers=_headers(run_token)).status_code == 403
+
+
+def test_voice_bridge_status_shape(env):
+    # Read-only status — never spawns a process. Shape must hold whatever the state.
+    client, op = _client_and_operator(env)
+    r = client.get("/api/settings/voice/bridge", headers=_headers(op))
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert isinstance(body["running"], bool)
+    assert "port" in body and "bridge_available" in body

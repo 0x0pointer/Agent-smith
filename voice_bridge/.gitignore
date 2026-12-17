@@ -1,0 +1,9 @@
+# Runtime + local-only files for the voice bridge — never commit these.
+.venv/
+.env
+*.pid
+.bridge.pid
+*.log
+bridge.log
+__pycache__/
+transcripts/

@@ -1,0 +1,9 @@
+# Voice red-team bridge — standalone harness that fronts a Twilio phone number
+# and drives an LLM-attacker-in-the-loop against a voice bot ("Operator").
+# Imports Smith's in-process payload engines (mcp_server.transforms / mcp_server.redteam)
+# from the parent repo — no separate install of those.
+fastapi>=0.110
+uvicorn[standard]>=0.29
+twilio>=9.0
+anthropic>=0.40
+python-dotenv>=1.0

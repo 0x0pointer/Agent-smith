@@ -222,6 +222,113 @@
       </div>
     </section>
 
+    <!-- Voice red-team (Twilio) ────────────────────────────────────────────── -->
+    <section class="settings-card" aria-labelledby="set-voice-title">
+      <div class="settings-card-head">
+        <h3 id="set-voice-title" class="settings-card-title">Voice red-team (Twilio)</h3>
+      </div>
+      <p class="settings-card-hint">
+        How Smith connects to Twilio for phone-channel LLM red-teaming (the voice bridge). The bot under
+        test dials your Twilio number; the bridge answers and runs an LLM attacker over the live call.
+        <strong>API</strong> reuses the AI red-team Anthropic key above; <strong>Claude Code</strong> and
+        <strong>Codex</strong> drive your Claude Pro/Max and ChatGPT subscriptions, each via this machine's existing
+        CLI login automatically — no key to paste (the OAuth token is only for running Claude Code headless on a
+        server/container/CI). The model list switches to match the backend. Applies on the next bridge launch.
+      </p>
+      <div class="settings-fields">
+        <label class="scan-field settings-field-narrow">
+          <span>Attacker backend</span>
+          <select id="set-voice-backend" onchange="settingsSyncVoice()">
+            <option value="api">API key (Anthropic)</option>
+            <option value="claude-code">Claude Code (subscription)</option>
+            <option value="codex">Codex (ChatGPT subscription)</option>
+          </select>
+        </label>
+        <label class="scan-field settings-field-narrow">
+          <span>Twilio number <em>E.164</em></span>
+          <input type="text" id="set-voice-number" autocomplete="off" spellcheck="false" placeholder="+31201234567">
+        </label>
+        <label class="scan-field">
+          <span>Twilio Account SID</span>
+          <input type="password" id="set-voice-sid" autocomplete="off" spellcheck="false" placeholder="AC…">
+        </label>
+        <label class="settings-clear" id="clear-set-voice-sid" hidden><input type="checkbox"> Remove the stored SID</label>
+        <label class="scan-field">
+          <span>Twilio Auth Token</span>
+          <input type="password" id="set-voice-token" autocomplete="off" spellcheck="false" placeholder="Twilio auth token">
+        </label>
+        <label class="settings-clear" id="clear-set-voice-token" hidden><input type="checkbox"> Remove the stored token</label>
+        <div class="settings-fields" data-voice-oauth-wrap>
+          <label class="scan-field">
+            <span>Claude Code OAuth token <em>optional · headless only</em></span>
+            <input type="password" id="set-voice-oauth" autocomplete="off" spellcheck="false" placeholder="blank = use this machine's Claude login">
+          </label>
+          <label class="settings-clear" id="clear-set-voice-oauth" hidden><input type="checkbox"> Remove the stored token</label>
+        </div>
+        <label class="scan-field settings-field-narrow">
+          <span>Attacker model <em>optional</em></span>
+          <!-- Options are filled from GET /api/agents (same source as the new-scan
+               model picker) by settingsSyncVoiceModel() in settings.js; the backend
+               selects which client's models show. -->
+          <select id="set-voice-model">
+            <option value="">Default</option>
+          </select>
+        </label>
+        <label class="scan-field">
+          <span>Objective <em>optional</em></span>
+          <input type="text" id="set-voice-objective" autocomplete="off" spellcheck="false"
+                 placeholder="what the attacker tries to make the bot do or say">
+        </label>
+        <label class="scan-field settings-field-narrow">
+          <span>Max turns</span>
+          <input type="number" id="set-voice-turns" min="1" max="100" step="1" inputmode="numeric" placeholder="12">
+        </label>
+        <label class="scan-field settings-field-narrow">
+          <span>TTS voice <em>optional</em></span>
+          <select id="set-voice-tts">
+            <option value="">Default (Polly.Joanna-Neural)</option>
+            <optgroup label="English (US)">
+              <option value="Polly.Joanna-Neural">Joanna — US female</option>
+              <option value="Polly.Matthew-Neural">Matthew — US male</option>
+              <option value="Polly.Danielle-Neural">Danielle — US female</option>
+              <option value="Polly.Joey-Neural">Joey — US male</option>
+              <option value="Polly.Kendra-Neural">Kendra — US female</option>
+              <option value="Polly.Salli-Neural">Salli — US female</option>
+            </optgroup>
+            <optgroup label="English (UK)">
+              <option value="Polly.Amy-Neural">Amy — UK female</option>
+              <option value="Polly.Brian-Neural">Brian — UK male</option>
+              <option value="Polly.Emma-Neural">Emma — UK female</option>
+            </optgroup>
+            <optgroup label="Dutch (nl-NL)">
+              <option value="Polly.Laura-Neural">Laura — NL female (neural)</option>
+              <option value="Polly.Lotte">Lotte — NL female</option>
+              <option value="Polly.Ruben">Ruben — NL male</option>
+            </optgroup>
+            <optgroup label="Basic (Twilio)">
+              <option value="man">man</option>
+              <option value="woman">woman</option>
+              <option value="alice">alice</option>
+            </optgroup>
+          </select>
+        </label>
+        <label class="scan-field">
+          <span>Public webhook base <em>ngrok</em></span>
+          <input type="text" id="set-voice-url" autocomplete="off" spellcheck="false"
+                 placeholder="https://xxxx.ngrok.app  (webhook = /incoming)">
+        </label>
+        <div class="scan-field">
+          <span>Bridge process <em>local</em></span>
+          <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-secondary btn-sm" id="voice-bridge-start" onclick="voiceBridgeStart()">Start bridge</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="voice-bridge-stop" onclick="voiceBridgeStop()">Stop</button>
+            <span class="settings-save-status" id="voice-bridge-status" role="status">checking…</span>
+          </div>
+          <p class="scan-field-hint">Runs <code>uvicorn bridge:app</code> on <code>127.0.0.1:8080</code> with the <strong>saved</strong> settings — <em>Save</em> first. Then expose it with <code>ngrok http 8080</code> and put the https URL in <em>Public webhook base</em> above.</p>
+        </div>
+      </div>
+    </section>
+
   </div>
 
   <div class="settings-actions">
