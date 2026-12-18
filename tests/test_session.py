@@ -538,7 +538,10 @@ def test_skill_worked_false_on_bare_declaration():
 def test_skill_worked_true_after_a_tool_call():
     core.session.start("example.com")
     core.session.set_skill("api-security")
-    core.session.add_tool_called("http")   # a tool fired while api-security is active
+    # Fix 4 — on the (default) full profile a HUNT skill needs a real deep pass (≥3 attributable
+    # calls), not a single set_skill+one-call rubber-stamp.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert core.session.skill_worked("api-security") is True
 
 
@@ -556,8 +559,10 @@ def test_skill_worked_false_for_freshly_declared_skill_even_after_prior_scan_wor
     assert core.session.skill_worked("business-logic") is False
     # pentester genuinely worked, so it stays satisfied.
     assert core.session.skill_worked("pentester") is True
-    # Now business-logic actually runs a tool -> it earns its gate.
-    core.session.add_tool_called("http")
+    # Now business-logic actually runs a real pass (Fix 4: a hunt skill needs ≥3 calls on the full
+    # profile) -> it earns its gate.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert core.session.skill_worked("business-logic") is True
 
 
@@ -604,11 +609,38 @@ def test_ai_redteam_deep_hint_present_until_met():
 
 
 def test_deep_requirement_scoped_to_ai_redteam_only():
-    # a skill with no deep requirement still clears on a single tool (no regression)
+    # a skill with NO deep requirement and NOT in the Fix-4 hunt set still clears on a single tool
+    # (no regression) — ssl-tls-audit is neither a _SKILL_DEEP_REQUIREMENTS nor a _HUNT_MINE skill.
+    core.session.start("example.com")
+    core.session.set_skill("ssl-tls-audit")
+    core.session.add_tool_called("testssl")
+    assert core.session.skill_worked("ssl-tls-audit") is True
+
+
+def test_fix4_hunt_skill_needs_deep_pass_on_full_profile(monkeypatch):
+    # Fix 4 — on the enforcing (frontier) profile a hunt skill does NOT clear on a single call; it
+    # needs a real pass (≥3 attributable calls). This is what stops a frontier model ticking every
+    # skill shallowly and skipping the BOLA/BFLA/negative-amount families.
+    import core.session.phases as ph
+    monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
     core.session.start("example.com")
     core.session.set_skill("web-exploit")
     core.session.add_tool_called("http")
-    assert core.session.skill_worked("web-exploit") is True
+    assert core.session.skill_worked("web-exploit") is False   # 1 call = rubber-stamp, not mined
+    core.session.add_tool_called("http")
+    core.session.add_tool_called("http")
+    assert core.session.skill_worked("web-exploit") is True     # 3 calls = a real pass
+
+
+def test_fix4_hunt_skill_single_call_ok_on_weak_profile(monkeypatch):
+    # Fix 4 is frontier-only: a SMALL model (enforce_coverage=False) keeps the single-touch bar, or
+    # it reproduces the coverage-gate game-then-stall. Works-for-all-targets guarantee.
+    import core.session.phases as ph
+    monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
+    core.session.start("example.com")
+    core.session.set_skill("web-exploit")
+    core.session.add_tool_called("http")
+    assert core.session.skill_worked("web-exploit") is True     # weak profile: one call counts
 
 
 def test_pending_gates_carries_deep_hint():
@@ -628,8 +660,9 @@ def test_reconcile_worked_gates_only_satisfies_worked_skills():
     core.session.reconcile_worked_gates()
     assert any(g["id"] == "api_coverage" and g["status"] == "pending"
                for g in core.session.get()["gates"])
-    # Now it does work → reconcile satisfies the gate.
-    core.session.add_tool_called("http")
+    # Now it does a real pass (Fix 4: ≥3 calls for a hunt skill) → reconcile satisfies the gate.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     core.session.reconcile_worked_gates()
     assert all(g["status"] == "satisfied"
                for g in core.session.get()["gates"] if g["id"] == "api_coverage")
@@ -648,9 +681,11 @@ def test_add_tool_called_eagerly_reconciles_gate_without_complete():
     core.session.set_skill("business-logic")
     assert any(g["id"] == "financial_coverage" and g["status"] == "pending"
                for g in core.session.get()["gates"])
-    # One tool fires under the active skill — gate reconciles immediately, with NO
-    # explicit reconcile_worked_gates() / complete() call in between.
-    core.session.add_tool_called("http")
+    # A real pass under the active skill — the gate reconciles the instant the Fix-4 deep-pass bar
+    # is crossed (≥3 calls for a hunt skill on the full profile), with NO explicit
+    # reconcile_worked_gates() / complete() call in between (the eager-reconcile contract holds).
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert all(g["status"] == "satisfied"
                for g in core.session.get()["gates"] if g["id"] == "financial_coverage")
 
@@ -1167,15 +1202,17 @@ def test_advance_phase_no_running_scan():
     assert core.session.advance_phase()["ok"] is False   # nothing started
 
 
-def test_maybe_advance_phase_auto_advances_on_saturation(monkeypatch):
-    # When the current phase is saturated, maybe_advance_phase auto-advances scan_phase and
-    # returns the new phase — so an autonomous run digs A→B→C instead of stalling in Phase A.
+def test_maybe_advance_phase_operator_gated_by_default(monkeypatch):
+    # DEFAULT (V1.1.0 restored): phases are operator-gated — even when the current phase LOOKS
+    # saturated, maybe_advance_phase does NOT advance; it only records the advisory hint so the
+    # dashboard can prompt the operator. Phase A thus runs unbounded until the human advances it.
+    monkeypatch.delenv("SMITH_AUTO_ADVANCE_PHASES", raising=False)
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
-    assert core.session.maybe_advance_phase() == "coverage"
-    assert core.session.get()["scan_phase"] == "coverage"             # advanced
-    assert core.session.get().get("phase_advice") is None             # hint cleared on advance
+    assert core.session.maybe_advance_phase() is None
+    assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
+    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
 
 
 def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
@@ -1187,16 +1224,16 @@ def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
     assert core.session.get()["scan_phase"] == "exploit"             # unchanged
 
 
-def test_maybe_advance_phase_operator_gated_optout(monkeypatch):
-    # SMITH_OPERATOR_GATED_PHASES=1 restores the old operator-only behavior: no auto-advance,
-    # just the advisory hint for the dashboard.
-    monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
+def test_maybe_advance_phase_auto_advances_with_legacy_flag(monkeypatch):
+    # Legacy escape hatch SMITH_AUTO_ADVANCE_PHASES=1 opts back into saturation-driven auto-advance
+    # (for a fully-unattended run with no operator): a saturated phase advances and returns it.
+    monkeypatch.setenv("SMITH_AUTO_ADVANCE_PHASES", "1")
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
-    assert core.session.maybe_advance_phase() is None
-    assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
-    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+    assert core.session.maybe_advance_phase() == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"             # advanced
+    assert core.session.get().get("phase_advice") is None             # hint cleared on advance
 
 
 # ---------------------------------------------------------------------------

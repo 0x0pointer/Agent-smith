@@ -89,6 +89,85 @@ def test_exploit_escalation_deep_pivot_gating(steer_session, session_data, fires
         assert res["code"] == "EXPLOIT_ESCALATION"
 
 
+# ── deep-pivot nudge is SILENCED once the finding was genuinely followed up, through any of
+#    several robust signals — so it stops regenerating forever on a finding the agent already
+#    chained / documented / exploited (the live #deep-pivot false-negative bug). ──
+
+_OLD = "2020-01-01T00:00:00+00:00"          # well past the 10-min grace
+_NEWER = "2020-01-01T01:00:00+00:00"        # a tool entry AFTER the finding
+_OLDER = "2019-12-31T23:00:00+00:00"        # a tool entry BEFORE the finding
+
+
+def _finding(**over):
+    f = {"id": "f-rce", "title": "RCE via SSTI", "severity": "critical",
+         "target": "http://x.test/t", "timestamp": _OLD}
+    f.update(over)
+    return f
+
+
+def _fires(entries, findings, tmp):
+    scan_session.start("http://x.test", depth="danger", scan_mode="pentest")
+    return _check_exploit_escalation(entries, findings, {"depth": "danger"}) is not None
+
+
+def test_exploit_escalation_silenced_by_proven_chain(steer_session):
+    # The finding is an endpoint of a proven chain → demonstrated impact, no nag.
+    findings = {"findings": [_finding()],
+                "chains": [{"name": "k", "steps": [{"from_finding_id": "f-rce",
+                                                    "to_finding_id": "f-x"}]}]}
+    assert _fires([], findings, steer_session) is False
+
+
+def test_exploit_escalation_silenced_by_dismissed_lead(steer_session):
+    # An honest documented dead-end (dismissed) is a resolution, not a gap.
+    findings = {"findings": [_finding(escalation_leads=[
+        {"lead": "RCE path blocked — PIN not derivable remotely.", "status": "dismissed"}])]}
+    assert _fires([], findings, steer_session) is False
+
+
+def test_exploit_escalation_silenced_by_string_deadend_lead(steer_session):
+    # A bare-string lead is coerced (normalize_escalation_leads) → 'dismissed' → silences.
+    findings = {"findings": [_finding(
+        escalation_leads="DISMISSED: not exploitable, read-only disclosure.")]}
+    assert _fires([], findings, steer_session) is False
+
+
+def test_exploit_escalation_silenced_by_done_lead(steer_session):
+    findings = {"findings": [_finding(escalation_leads=[
+        {"lead": "weaponized to shell", "status": "done"}])]}
+    assert _fires([], findings, steer_session) is False
+
+
+def test_exploit_escalation_silenced_by_host_tooling(steer_session):
+    # http_request against the finding host AFTER it was logged counts as follow-up.
+    entries = [{"type": "TOOL", "name": "http_request",
+                "target": "http://x.test/console", "ts": _NEWER}]
+    assert _fires(entries, {"findings": [_finding()]}, steer_session) is False
+
+
+def test_exploit_escalation_silenced_by_kali_command_host(steer_session):
+    # kali/sqlmap entries log an EMPTY target; the host rides in the command string.
+    entries = [{"type": "TOOL", "name": "kali_sqlmap", "target": "",
+                "command": "sqlmap -u http://x.test/t --dump", "ts": _NEWER}]
+    assert _fires(entries, {"findings": [_finding()]}, steer_session) is False
+
+
+def test_exploit_escalation_not_silenced_by_other_host(steer_session):
+    # Tooling against a DIFFERENT host must not silence this finding's nudge.
+    entries = [{"type": "TOOL", "name": "http_request",
+                "target": "http://other.test/x", "ts": _NEWER},
+               {"type": "TOOL", "name": "kali", "target": "",
+                "command": "nmap 10.0.0.5", "ts": _NEWER}]
+    assert _fires(entries, {"findings": [_finding()]}, steer_session) is True
+
+
+def test_exploit_escalation_not_silenced_by_tooling_before_finding(steer_session):
+    # A tool run BEFORE the finding was logged is not follow-up.
+    entries = [{"type": "TOOL", "name": "http_request",
+                "target": "http://x.test/t", "ts": _OLDER}]
+    assert _fires(entries, {"findings": [_finding()]}, steer_session) is True
+
+
 # ── 2f: deep-pivot start norm shows for danger + benchmark, not a normal scan ──
 
 def test_start_norm_deep_pivot_block(coverage_file):

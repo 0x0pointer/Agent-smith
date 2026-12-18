@@ -918,9 +918,11 @@ def _phase_a_deepwork_redirect(cov_type: str) -> str:
         f"DEFERRED — '{cov_type}' is breadth cell-testing (Phase B work) and you are in PHASE A "
         "(deep exploitation). The matrix is being built for Phase B, but do NOT drain it yet — do "
         "the DEEP work still owed:\n" + body + "\n"
-        "The scan AUTO-ADVANCES to Phase B only when depth is exhausted (all applicable skills run, "
-        "every high/critical driven to a terminal or a documented dead-end, and no provable bridge "
-        "left) — the sweep runs THEN. Keep hunting; don't burn cells."
+        "Phase A is UNBOUNDED and the OPERATOR advances phases (dashboard button / 'advance to phase "
+        "B' steer) — it does NOT auto-advance and you do NOT call session(complete) to advance. The "
+        "sweep and all breadth cell-draining run in Phase B, AFTER the operator advances. Until then "
+        "keep hunting the whole surface deeply — every endpoint, parameter and injection class; "
+        "don't burn cells."
     )
 
 
@@ -997,11 +999,14 @@ async def _do_coverage(data):
     if not cov_type:
         cov_type = _infer_coverage_type(data)
 
-    # THREE-PHASE: Phase A (deep hunt) BUILDS the matrix freely (endpoint / import_openapi are
-    # discovery — useful for Phase B/C) but must NOT DRAIN it. The bulk breadth-testing types
-    # (sweep / bulk_tested / next_batch / auto_crosscutting) are Phase B work; in Phase A they
-    # redirect so the model drives findings to terminal instead of burning cells. Registration
-    # and single-cell 'tested' (linking a confirmed exploit to its cell) stay allowed.
+    # THREE-PHASE (V1.1.0 restored): Phase A is the slow, manual, UNBOUNDED deep hunt — breadth
+    # cell-draining is Phase B and is REFUSED here. That refusal is what keeps the model in the
+    # hours-to-days per-cell grind that produced ~90 findings; the earlier "relax Phase A" change
+    # (which allowed the server-side ``sweep`` in Phase A) is reverted because it let the model
+    # mechanically auto-close the matrix instead of hunting it, collapsing depth. ALL drain ops —
+    # the server-side ``sweep`` AND the manual bookkeeping (bulk_tested / next_batch /
+    # auto_crosscutting) — are Phase-B-only. Registration and single-cell 'tested' (linking a
+    # confirmed exploit to its cell) stay allowed so Phase-A findings are recorded against the matrix.
     if cov_type in ("sweep", "bulk_tested", "next_batch", "auto_crosscutting"):
         from core import session as _sess
         from core.session import phases as _phases

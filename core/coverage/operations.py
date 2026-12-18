@@ -34,6 +34,15 @@ from .validation import (
 
 _CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
+# Fix 3 — cross-cutting types whose verdict is app-wide (one CORS policy / header set / CSRF
+# scheme / cache policy for the whole app), generated ONCE per matrix instead of per endpoint.
+# Kept in lock-step with core.coverage.autoclose.CROSSCUTTING_TYPES (which closes them with a
+# single app-wide verdict); imported fail-soft so a refactor there can't break registration.
+try:
+    from .autoclose import CROSSCUTTING_TYPES as _APP_WIDE_CROSSCUTTING
+except Exception:  # pragma: no cover - defensive
+    _APP_WIDE_CROSSCUTTING = ("cors", "security_headers", "csrf", "cache")
+
 
 def _sanitize_registered(value: str, maxlen: int = 256) -> str:
     """Neutralize a discovery-derived string (endpoint path / param name) before it
@@ -139,9 +148,28 @@ def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candid
     endpoint_level_types = list(_APPLICABILITY["endpoint/default"])
     if classify_endpoint(path) == "ai-redteam":
         endpoint_level_types += _APPLICABILITY.get("llm_endpoint/default", [])
+    # Fix 3 — the APP-WIDE cross-cutting types (same CORS policy, same security headers, same CSRF
+    # scheme / cache policy on every response) are generated ONCE per matrix, not fanned across
+    # every endpoint. That per-endpoint fan-out was ~58% of all cells and dominated the 'vulnerable'
+    # count (63 cors + 63 security_headers cells = the same two app-wide issues ×63) without a
+    # single distinct finding, inflating the drain burden. Mirrors core.coverage.autoclose
+    # CROSSCUTTING_TYPES, which already closes these with ONE app-wide verdict. The remaining
+    # endpoint/default types (rate_limit/method_tampering/jwt/race/bfla) genuinely vary per endpoint
+    # and stay per-endpoint (they're all no-autocloser, so they never pin Phase B regardless).
+    existing_appwide = {c.get("injection_type") for c in data["matrix"] if c.get("param") == "_app"}
     for inj_type in endpoint_level_types:
-        data["matrix"].append(_make_cell(ep_id, "_endpoint", "endpoint", inj_type, candidate))
-        n += 1
+        if inj_type in _APP_WIDE_CROSSCUTTING:
+            # Attach the single app-wide cell to a CONFIRMED endpoint only (a candidate cell is
+            # gate-excluded, which would wrongly drop the app-wide coverage), and only if one does
+            # not already exist for this type anywhere in the matrix.
+            if candidate or inj_type in existing_appwide:
+                continue
+            data["matrix"].append(_make_cell(ep_id, "_app", "endpoint", inj_type, candidate))
+            existing_appwide.add(inj_type)
+            n += 1
+        else:
+            data["matrix"].append(_make_cell(ep_id, "_endpoint", "endpoint", inj_type, candidate))
+            n += 1
     return n
 
 

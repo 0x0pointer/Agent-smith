@@ -211,23 +211,29 @@ def _depth_resume_call() -> str | None:
 
 
 def _exploit_hunt_call() -> str:
-    """Phase A next-move: deep hunting; matrix may build but is not drained."""
+    """Phase A next-move: the slow, UNBOUNDED, manual deep hunt — matrix builds but is NOT drained
+    here (V1.1.0 behavior). The operator advances phases; nothing auto-advances."""
     return (
-        "PHASE A — DEEP EXPLOITATION. The coverage matrix may fill as you discover endpoints "
-        "(that's useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it yet — "
-        "that breadth work is Phase B and will be REFUSED here. "
-        "Hunt the high-value surface and drive every confirmed finding to its TERMINAL: "
+        "PHASE A — DEEP EXPLOITATION. This phase is UNBOUNDED and the OPERATOR advances phases "
+        "(dashboard button / 'advance to phase B' steer): it does NOT auto-advance, and you do NOT "
+        "call session(complete) to advance — there is always more surface to test deeply, so keep "
+        "hunting until the operator moves you to Phase B. The coverage matrix may fill as you "
+        "discover endpoints (useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it "
+        "here — that breadth cell-draining is Phase B and will be REFUSED. "
+        "Work the WHOLE high-value surface MANUALLY and deeply — every endpoint, every parameter, "
+        "every injection class — and drive every confirmed finding to its TERMINAL: "
         "chain the MANDATORY skills (RCE → /post-exploit, LLM/AI → /ai-redteam, creds/JWT → "
         "/credential-audit, structured params or generated tokens/IDs → /param-fuzz "
         "(mass-assignment → privilege escalation, token/ID entropy → predictable-value account "
-        "takeover — these are chain PRIMITIVES, not breadth checkboxes; run it in Phase A after "
-        "the injection sweep, don't defer it to Phase B), financial/stateful → /business-logic), "
-        "escalate each primitive as "
-        "far as it goes (privilege, lateral, cloud/IMDS, data access, second-order), and file "
-        "report(action='chain', ...) for every proven kill-chain. When every high/critical "
-        "finding is either driven to a terminal or has a documented dead-end (dismissed "
-        "escalation_lead), the scan AUTO-ADVANCES to Phase B (systematic coverage) — you don't "
-        "call anything to switch phases."
+        "takeover — these are chain PRIMITIVES, not breadth checkboxes), financial/stateful → "
+        "/business-logic), escalate each primitive as far as it goes (privilege, lateral, "
+        "cloud/IMDS, data access, second-order), and file report(action='chain', ...) for every "
+        "proven kill-chain. NOTE: writing off a CONFIRMED FOOTHOLD (SQLi / LFI·traversal·XXE / "
+        "cmdi / SSTI / deser / upload) as a dead-end requires PROOF you actually tried — run the "
+        "weaponization attempt (exec_sandbox, an OOB poll, the failing http/kali request) and cite "
+        "its artifact_id in the escalation_lead (escalation_leads=[{lead, status:'dismissed', "
+        "artifact_id:'<the attempt's id>'}]). A free-text 'RCE path blocked' with no attempt "
+        "artifact will NOT discharge it — weaponize or prove the dead-end."
     )
 
 

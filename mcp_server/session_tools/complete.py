@@ -47,9 +47,10 @@ def _fully_saturated(current: dict, findings_data: dict) -> bool:
     """The scan is genuinely EXHAUSTED: it has reached Phase C (synthesis) AND every saturation
     predicate holds — depth mined out, the coverage matrix drained, every provable cross-finding
     bridge proven or dismissed. All three predicates are dischargeable (a documented dead-end
-    counts), so this always terminates. maybe_advance_phase() walks scan_phase forward as each
-    phase saturates, so reaching synthesis already implies A and B saturated; we re-check
-    defensively. Returns False (keep digging) until the whole A→B→C pipeline is done."""
+    counts), so this always terminates. Phases are operator-gated, so reaching synthesis means the
+    OPERATOR advanced the scan through A and B; we re-check all three predicates defensively before
+    an autonomous finalize. Returns False (keep digging) until the whole A→B→C pipeline is done —
+    which, under operator gating, cannot happen until the operator has advanced to synthesis."""
     from core.session import phases as _phases
     from core.coverage import get_matrix
     if _phases.current_phase(current) != _phases.SYNTHESIS:
@@ -96,9 +97,10 @@ def _thorough_keep_working_response(current: dict) -> str:
     phase = _phases.current_phase(now)
     header = (
         "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
-        "The scan auto-completes once ALL THREE phases are saturated (deep exploitation → "
-        "systematic coverage → synthesis); it will NOT finish early. The operator may force-"
-        "complete sooner from the dashboard. Do NOT stop or hand off. "
+        "Phases are OPERATOR-GATED: the scan does NOT auto-advance or auto-complete — the operator "
+        "advances A→B→C and ends the scan from the dashboard (or a typed 'advance to phase B' / "
+        "'complete' steer). Do NOT call session(complete) to advance a phase, and do NOT stop or "
+        "hand off; keep doing the current phase's work until the operator moves you on. "
         f"Current phase: {_phases.phase_label(phase)}."
     )
     # PR-C: append the ADVISORY uncovered per-instance surface to the next-work directive
@@ -138,7 +140,8 @@ def _thorough_keep_working_response(current: dict) -> str:
             "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
-    lines.append("Keep going — the scan auto-completes once the matrix is drained and synthesis saturates.")
+    lines.append("Keep going — the operator advances to synthesis and ends the scan from the dashboard; "
+                 "it does not auto-complete.")
     return "\n".join(lines)
 
 
@@ -157,6 +160,13 @@ def _thorough_gate(current: dict) -> str:
     enforced neither the 3 passes nor a coverage floor, and even told the agent not
     to call complete() again, so a single call (or none) let the scan be treated as
     finished. This restores the '3 phases + unlimited' contract."""
+    # Fix 6a — the session DOC is authoritative for the pass counter, not the in-memory global.
+    # A per-run MCP respawn (watchdog/orchestrator) reimports this module fresh, zeroing
+    # ``_st._analysis_passes``; the resume path restores it, but a dropped-write respawn could
+    # still leave the global behind the persisted value, snapping the 3-pass floor back to 1 (the
+    # 12→1 reset seen live). Reconcile up to the persisted doc value here so no pass is lost.
+    _st._analysis_passes = max(int(_st._analysis_passes or 0),
+                               int(current.get("analysis_passes") or 0))
     _st._analysis_passes += 1
     current["analysis_passes"] = _st._analysis_passes
     _st.scan_session._flush()

@@ -127,8 +127,12 @@ class TestDepthSaturation:
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution on /x")])) is True
 
     def test_pursued_via_dismissed_lead(self, monkeypatch):
+        # Generic criterion-3 discharge: a NON-foothold high is 'pursued' by a free-text dismissed
+        # lead (lenient, so synthesis stays drainable). A foothold class has the stricter proof bar
+        # (TestFootholdWeaponizationGate); use a non-foothold finding here to test the generic path.
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
-        f = _crit(escalation_leads=[{"lead": "role not superuser", "status": "dismissed"}])
+        f = _crit(title="IDOR on /account/{id}",
+                  escalation_leads=[{"lead": "no further escalation path", "status": "dismissed"}])
         assert ph.depth_saturated(_sess(), self._fd([f])) is True
 
     def test_pursued_via_chain(self, monkeypatch):
@@ -167,20 +171,41 @@ class TestFootholdWeaponizationGate:
         f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — auth bypass"}
         assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
 
-    def test_dismissed_lead_discharges_whole_class(self):
-        # dedup by class: dismissing ONE SQLi discharges the SQLi class even with siblings
+    def test_freetext_dismissal_does_NOT_discharge_class(self, monkeypatch):
+        # Fix 1 (depth-primacy): a free-text 'blocked'/'no further' dismissal with NO proof-of-
+        # attempt artifact no longer discharges a critical foothold — that was the gaming hole
+        # (efb9 stood down a provable Werkzeug RCE / SSRF / SQLi with a sentence). The model must
+        # weaponize (file a code-exec chain) or PROVE the dead-end with an attempt artifact.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: False)
         f1 = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
               "escalation_leads": [{"lead": "role not superuser, no file-read", "status": "dismissed"}]}
         f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
+        assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == {"sqli"}
+
+    def test_dismissal_with_proof_artifact_discharges_class(self, monkeypatch):
+        # dedup by class: dismissing ONE SQLi with a PROVEN attempt discharges the whole SQLi class.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: a == "exec_sandbox_120000_deadbeef")
+        f1 = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+              "escalation_leads": [{"lead": "not superuser — COPY FROM PROGRAM denied",
+                                    "status": "dismissed",
+                                    "artifact_id": "exec_sandbox_120000_deadbeef"}]}
+        f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
         assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == set()
 
-    def test_bare_string_dead_end_discharges_class(self):
-        # STALL-TRAP REGRESSION: models write escalation_leads as a free-text STRING, not the
-        # canonical [{status}] list. The gate must recognise a string dead-end as a dismissal,
-        # else it wedges Phase A forever on a foothold the model honestly documented as dead.
+    def test_artifact_id_embedded_in_lead_prose_discharges(self, monkeypatch):
+        # Forgiving path: the proof artifact id may be embedded in the free-text lead/result the
+        # model emits, not only a structured field — as long as it exists on disk.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: a == "kali_131542_0a1b2c3d")
+        f = {"id": "f1", "severity": "high", "title": "SQL Error Disclosure on /register",
+             "escalation_leads": "Dead end: sqlmap kali_131542_0a1b2c3d found no injectable param."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+
+    def test_bare_string_dead_end_does_NOT_discharge_class(self, monkeypatch):
+        # A bare free-text dead-end with no artifact id does NOT discharge (Fix 1).
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: False)
         f = {"id": "f1", "severity": "high", "title": "SQL Error Disclosure on /register",
              "escalation_leads": "Dead end: error-based only, sqlmap found no injectable param."}
-        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
 
     def test_bare_string_pending_note_does_not_discharge(self):
         # a vague/aspirational string is NOT a resolution — it must not silently discharge
@@ -295,6 +320,48 @@ class TestLateralPivotBridge:
     def test_recon_reach_is_not_a_bridge(self, monkeypatch):
         self._patch_reach_graph(monkeypatch, via="recon")   # breadth, not a pivot lead
         assert ph.open_bridges(self._fd()) == 0
+
+    def _patch_paired_reach_graph(self, monkeypatch):
+        """SSRF reaches an internal host that ALSO carries its own finding → a 2-finding
+        lateral_pivot [ssrf (source), redis (terminal)]."""
+        from core.graph import model as m
+        import core.graph as cg
+
+        def make_graph():
+            g = m.Graph()
+            g.add_node("host:perimeter", m.HOST, "perimeter.test")
+            g.add_node("finding:ssrf", m.FINDING, "SSRF in /fetch", severity="high")
+            g.add_edge("finding:ssrf", "host:perimeter", m.FOUND_ON)
+            g.add_node("host:10.0.0.9", m.HOST, "10.0.0.9", discovered=True, via="ssrf")
+            g.add_edge("finding:ssrf", "host:10.0.0.9", m.REACHES, via="ssrf")
+            g.add_node("finding:redis", m.FINDING, "Unauth Redis on 10.0.0.9", severity="critical")
+            g.add_edge("finding:redis", "host:10.0.0.9", m.FOUND_ON)
+            return g
+        monkeypatch.setattr(cg, "build_graph", make_graph)
+
+    def _paired_fd(self, source_extra=None, term_extra=None):
+        src = {"id": "ssrf", "title": "SSRF in /fetch", "description": "reaches internal 10.0.0.9",
+               "severity": "high", "status": "confirmed"}
+        src.update(source_extra or {})
+        term = {"id": "redis", "title": "Unauth Redis on 10.0.0.9", "description": "",
+                "severity": "critical", "status": "confirmed"}
+        term.update(term_extra or {})
+        return {"findings": [src, term], "chains": []}
+
+    def test_paired_bridge_open_when_neither_end_pursued(self, monkeypatch):
+        self._patch_paired_reach_graph(monkeypatch)
+        assert ph.open_bridges(self._paired_fd()) == 1
+
+    def test_paired_bridge_drained_by_dismissing_the_pivot_SOURCE(self, monkeypatch):
+        # Fix 6b: the terminal (redis) is NOT pursued, but the model documents the pivot mechanism
+        # as a dead-end on the SSRF SOURCE ("metadata creds unreachable / pod isolated"). That must
+        # zero the bridge — otherwise a provable-impossible internal pivot wedges synthesis forever
+        # (the efb9 stall: coverage drained, phase=synthesis, open_bridges never reaches 0).
+        self._patch_paired_reach_graph(monkeypatch)
+        fd = self._paired_fd(source_extra={
+            "escalation_leads": [{"lead": "pivot reaches host but service unreachable from pod",
+                                  "status": "dismissed"}]})
+        assert ph.open_bridges(fd) == 0 and ph.synthesis_saturated(fd) is True
 
 
 class TestCoverageSaturation:

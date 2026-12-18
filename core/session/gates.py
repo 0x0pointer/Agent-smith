@@ -274,6 +274,50 @@ def _skill_did_tool(skill_name: str, tool_name: str) -> bool:
                for e in _sess._current.get("skill_history", []))
 
 
+# Fix 4 — the deep hunt skills. On the DEEP/enforcing profile each must have MINED its surface, not
+# merely been touched once: a single set_skill + one tool call used to flip ``worked`` and clear the
+# gate, so a frontier model could tick every skill shallowly and still skip the BOLA/BFLA/negative-
+# amount families that only a real per-skill pass surfaces. WEAK profiles keep the single-touch bar —
+# forcing a deep sweep on a small model reproduces the coverage-gate 'game-then-stall' (see the
+# coverage-gate-profile-aware memory), so this raise is frontier-only.
+_HUNT_MINE_SKILLS = frozenset({
+    "web-exploit", "api-security", "business-logic", "param-fuzz", "credential-audit",
+})
+_HUNT_MINE_MIN_CALLS = 3   # ≥3 attributable tool CALLS — distinguishes a real per-skill pass from a
+                           # single set_skill+one-call rubber-stamp. Stall-proof: any genuine hunt
+                           # fires many more (an http-only SQLi hunt alone is dozens of calls).
+
+
+def _hunt_skill_mined(skill_name: str) -> bool:
+    """Whether a hunt skill has done enough attributable work to count as a real deep pass (Fix 4).
+    True (no extra bar) for non-hunt skills and on weak profiles. On the deep profile a hunt skill
+    needs ≥``_HUNT_MINE_MIN_CALLS`` attributable tool CALLS, OR a 2nd re-invocation (its history has
+    ≥2 worked entries) — either is evidence it mined the surface rather than rubber-stamping with a
+    single call. Keyed on the non-deduped ``tool_calls`` counter (NOT distinct tool names), so a
+    deep single-tool hunt (dozens of http_request calls) is NEVER mistaken for a rubber-stamp and
+    can't stall. Legacy entries without ``tool_calls`` fall back to 'has ≥1 tool' so an older
+    session is not retro-blocked. Fail-safe → True (never wedges a gate on a read error)."""
+    try:
+        if skill_name not in _HUNT_MINE_SKILLS:
+            return True
+        from core.session.phases import _enforce_deep_skills
+        if not _enforce_deep_skills():
+            return True   # weak profile — single touch counts (avoid game-then-stall)
+        if _sess._current is None:
+            return True
+        entries = [e for e in _sess._current.get("skill_history", [])
+                   if e.get("skill") == skill_name and e.get("worked")]
+        if len(entries) >= 2:
+            return True   # the model came back to the skill a second time — a real pass
+        calls = sum(int(e.get("tool_calls", 0) or 0) for e in entries)
+        if calls == 0:
+            # legacy entry (pre tool_calls tracking) — don't retro-block; a recorded tool suffices
+            return any(e.get("tools") for e in entries)
+        return calls >= _HUNT_MINE_MIN_CALLS
+    except Exception:
+        return True
+
+
 def _coverage_types_tested(types) -> bool:
     """True if at least one matrix cell of these injection types was TESTED **with the
     attack toolchain** (closed with a redteam/transform/garak artifact, not a bare
@@ -345,6 +389,8 @@ def skill_worked(skill_name: str) -> bool:
     req = _SKILL_DEEP_REQUIREMENTS.get(skill_name)
     if req and not _deep_requirement_met(skill_name, req):
         return False
+    if not _hunt_skill_mined(skill_name):   # Fix 4 — frontier-only deep-pass bar
+        return False
     return True
 
 
@@ -374,11 +420,25 @@ def set_step(step: str) -> dict | None:
 
 
 def _phases_operator_gated() -> bool:
-    """Opt-out: ``SMITH_OPERATOR_GATED_PHASES`` restores the old purely operator-driven
-    progression (maybe_advance_phase becomes an advisory no-op; only the dashboard advances
-    phases). Default OFF → phases auto-advance on saturation for every scan type."""
+    """Phases are OPERATOR-GATED by DEFAULT — restoring V1.1.0 behavior. ``maybe_advance_phase()``
+    is an advisory no-op; the scan phase only moves when the OPERATOR advances it (dashboard button
+    / typed 'advance to phase B' steer) via ``advance_phase()``. Phase A therefore runs thorough and
+    UNBOUNDED until the human advances it — nothing graduates the deep pass early.
+
+    Why this is the default again: the saturation auto-advance that shipped after V1.1.0 let the
+    model graduate Phase A as soon as it had mined the easy depth (skills run + footholds dismissed
+    + highs pursued), which fires at ~20% matrix coverage. The rest of the matrix then drained via
+    the mechanical Phase-B sweep (cells auto-closed as tested_clean without being hunted), collapsing
+    depth from ~90 findings to ~16-23. V1.1.0 kept the model in the slow, manual, hours-to-days
+    Phase-A grind because nothing could advance it but the operator — that is the behavior we want.
+
+    Escape hatch: ``SMITH_AUTO_ADVANCE_PHASES=1`` opts back into the legacy saturation auto-advance
+    (e.g. a fully-unattended benchmark that MUST finish with no operator to drive the dashboard).
+    The old ``SMITH_OPERATOR_GATED_PHASES`` opt-in is still honoured and is now redundant."""
     import os
-    return os.environ.get("SMITH_OPERATOR_GATED_PHASES", "").strip().lower() in ("1", "true", "yes", "on")
+    if os.environ.get("SMITH_AUTO_ADVANCE_PHASES", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False  # legacy: caller explicitly wants saturation-driven auto-advance
+    return True  # DEFAULT: operator-gated (V1.1.0)
 
 
 def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
@@ -396,23 +456,17 @@ def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
 
 
 def maybe_advance_phase() -> str | None:
-    """Auto-advance A→B→C when the CURRENT phase is genuinely SATURATED; return the new phase
-    (or None if it did not move).
+    """OPERATOR-GATED by default (V1.1.0): compute the advisory saturation hint and return None —
+    the phase is NOT moved here. The scan phase only changes when the operator advances it via
+    ``advance_phase()`` (dashboard button / typed steer), so Phase A runs unbounded until the human
+    decides the deep pass is done (see ``_phases_operator_gated`` for the full rationale and the
+    ``SMITH_AUTO_ADVANCE_PHASES=1`` legacy escape hatch).
 
-    Saturation is measured by the dischargeable predicates in ``core.session.phases``
-    (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``). Each one always
-    terminates — a documented dead-end counts as discharged — so this can neither run away nor
-    deadlock, and it never cuts a phase short: ``next_phase()`` only returns a forward phase once
-    the current phase's OWN goal is exhausted (all applicable skills worked, every high/critical
-    finding pursued, no unattempted bridge for A; every closeable cell tested for B).
-
-    Why this replaced the old operator-gated no-op: an autonomous run (benchmark, or any run the
-    operator is not actively driving) never left Phase A, so the systematic coverage sweep (Phase
-    B) never ran and the scan finished with only the deep-hunt findings — far fewer than a full
-    sweep surfaces. Auto-advancing on saturation makes EVERY scan type dig through depth AND
-    breadth AND synthesis before it can complete. The operator can still advance manually
-    (``advance_phase``), and ``SMITH_OPERATOR_GATED_PHASES=1`` restores the old operator-only
-    behavior."""
+    The advisory hint is measured by the dischargeable predicates in ``core.session.phases``
+    (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``) and stored on the
+    session as ``phase_advice`` so the dashboard can show a 'ready to advance?' prompt. When the
+    legacy ``SMITH_AUTO_ADVANCE_PHASES=1`` escape hatch is set, this instead auto-advances A→B→C on
+    saturation (the old behavior) and returns the new phase."""
     from core.session import phases as _phases
     _sess._reconcile_if_external_write()
     if _sess._current is None or _sess._current.get("status") != "running":
@@ -488,6 +542,12 @@ def _mark_active_skill_worked(tool_name: str = "") -> tuple[bool, bool]:
                 if tool_name not in tools:
                     tools.append(tool_name)
                     changed = True
+                # Fix 4 — a NON-deduped attributable-call counter. ``tools`` dedupes by name, so it
+                # can't tell a 1-call rubber-stamp from a deep http_request hunt (both have
+                # tools==['http_request']); this count can, and it's what the frontier deep-pass bar
+                # keys on without stalling a single-tool hunt.
+                e["tool_calls"] = int(e.get("tool_calls", 0) or 0) + 1
+                changed = True
             return changed, newly_worked
     return False, False
 
@@ -522,7 +582,20 @@ def add_tool_called(tool_name: str, target: str = "") -> None:
     # which is exactly what loops a local model back onto it. Only runs on the
     # False→True transition (cheap), and fail-soft so gate reconciliation can never
     # break a tool call.
-    if newly_worked:
+    # Reconcile on the worked False→True flip (weak profiles + non-hunt skills clear on call 1),
+    # AND — Fix 4 — the moment a hunt skill crosses its deep-pass bar on the enforcing profile,
+    # where ``worked`` flips on call 1 but ``skill_worked`` only turns True at _HUNT_MINE_MIN_CALLS.
+    # Without this second trigger the gate would linger until the next complete() even though the
+    # skill is now mined — re-opening the HTTP-only-skill stall the eager reconcile was added to fix.
+    should_reconcile = newly_worked
+    if not should_reconcile:
+        active = _sess._current.get("skill")
+        if active in _HUNT_MINE_SKILLS:
+            calls = sum(int(e.get("tool_calls", 0) or 0)
+                        for e in _sess._current.get("skill_history", [])
+                        if e.get("skill") == active and e.get("worked"))
+            should_reconcile = (calls == _HUNT_MINE_MIN_CALLS)   # fire once, at the crossing
+    if should_reconcile:
         try:
             reconcile_worked_gates()
         except Exception:

@@ -209,13 +209,61 @@ _FOOTHOLD_MARKERS: dict[str, tuple[str, ...]] = {
 }
 
 
-def _resolved_lead(f: dict) -> bool:
-    """A foothold whose escalation was EXPLICITLY resolved — driven home (done) or documented
-    as a dead-end (dismissed). The honest discharge the skills mandate ('a foothold you could
-    not weaponize is closed by a dismissed escalation_lead, never by silence'). Tolerant of the
-    bare-string form models emit (coerced via _lead_dicts), so a documented dead-end discharges
-    the gate instead of wedging it."""
-    return any(l.get("status") in ("done", "dismissed") for l in _lead_dicts(f))
+# NOTE ON TWO DISCHARGE BARS (Fix 1): the SYNTHESIS bridge discharge (open_bridges) stays LENIENT —
+# a free-text done/dismissed lead counts, via _pursued/_lead_dicts — so synthesis always drains and
+# never wedges. The DEPTH foothold gate (unweaponized_foothold_classes) uses the STRICTER
+# _resolved_lead_proven below, which requires a weaponization-attempt artifact on disk, so a model
+# cannot stand a confirmed foothold down with a sentence.
+
+
+def _artifact_on_disk(artifact_id: str) -> bool:
+    """True if ``artifacts/<artifact_id>.txt`` exists — the same disk-existence convention as
+    mcp_server.scan_engine.artifacts.artifact_exists, replicated here via core.paths so this core
+    predicate never imports mcp_server. Fail-soft → False."""
+    try:
+        from core import paths as _paths
+        aid = (artifact_id or "").strip()
+        return bool(aid) and (_paths.ARTIFACTS_DIR / f"{aid}.txt").exists()
+    except Exception:
+        return False
+
+
+_ARTIFACT_ID_RE = None  # lazily compiled
+
+
+def _lead_has_proof(lead: dict) -> bool:
+    """A resolution is PROVEN when it carries a weaponization-attempt artifact that EXISTS on
+    disk — evidence the model actually tried (a failed exec_sandbox, an OOB poll with no
+    callback, an http attempt the target refused), not a free-text 'RCE path blocked'. This is
+    the teeth behind Fix 1: a critical foothold can only be written off as a dead-end once a real
+    attempt is on record, so a model can no longer stand a primitive down with a sentence.
+    Sources: an explicit artifact_id field on the lead, or an artifact-id token embedded in the
+    lead / result / evidence prose (the forgiving path for the bare-dict form models emit)."""
+    if not isinstance(lead, dict):
+        return False
+    global _ARTIFACT_ID_RE
+    if _ARTIFACT_ID_RE is None:
+        import re
+        # artifact ids look like  http_request_153012_a1b2c3d4 / exec_sandbox_..._deadbeef
+        _ARTIFACT_ID_RE = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*_\d{6}_[0-9a-f]{8}")
+    cands: list[str] = []
+    for k in ("artifact_id", "proof_artifact_id", "attempt_artifact_id", "transition_artifact_id"):
+        v = lead.get(k)
+        if isinstance(v, str) and v.strip():
+            cands.append(v.strip())
+    blob = " ".join(str(lead.get(k, "") or "") for k in ("lead", "result", "evidence", "note"))
+    cands.extend(_ARTIFACT_ID_RE.findall(blob))
+    return any(_artifact_on_disk(a) for a in cands)
+
+
+def _resolved_lead_proven(f: dict) -> bool:
+    """STRICT foothold discharge (Fix 1): a done/dismissed escalation_lead counts ONLY when it is
+    backed by a weaponization-attempt artifact on disk (_lead_has_proof). Genuine weaponization
+    files a code-exec CHAIN (the other discharge path in unweaponized_foothold_classes), so this
+    predicate is the honest-dead-end lane: you may write a foothold off, but only after a proven
+    attempt. Deliberately NOT used for the synthesis bridge discharge, which stays lenient."""
+    return any(l.get("status") in ("done", "dismissed") and _lead_has_proof(l)
+               for l in _lead_dicts(f))
 
 
 def _foothold_class(f: dict) -> str | None:
@@ -282,10 +330,11 @@ def unweaponized_foothold_classes(findings_data: dict) -> set:
                 by_class.setdefault(cls, []).append(f)
         owed = set()
         for cls, fs in by_class.items():
-            if any(_resolved_lead(f) for f in fs):
-                continue  # class driven/dismissed via an explicit lead
             if any(f.get("id") in weaponized for f in fs):
-                continue  # class weaponized via a proven code-exec chain
+                continue  # class weaponized via a proven code-exec chain (on-disk transitions)
+            if any(_resolved_lead_proven(f) for f in fs):
+                continue  # class written off as a dead-end — but PROVEN by a weaponization-attempt
+                          # artifact on disk (Fix 1), never a free-text 'blocked'
             owed.add(cls)
         return owed
     except Exception:
@@ -343,7 +392,16 @@ def open_bridges(findings_data: dict) -> int:
                 if not fids or not all(_real(x) for x in fids):
                     continue
                 covered = all(x in chain_fids for x in fids)
-                if covered or _pursued(findings.get(fids[-1], {}) or {}, chain_fids):
+                # Discharged when a filed chain covers every end, OR the terminal is PURSUED, OR the
+                # pivot SOURCE (fids[0]) is pursued (Fix 6b). Dismissing the pivot MECHANISM itself —
+                # "SSRF reaches 169.254.169.254 but the metadata creds are unreachable / the pod is
+                # isolated" — documents the whole lateral pivot as a dead-end, so it must zero the
+                # bridge even when the graph lists an un-pursued terminal finding on the reached
+                # host. Without this, a provable-impossible internal pivot wedged synthesis forever
+                # (the efb9 stall: coverage drained, phase=synthesis, but open_bridges never hit 0).
+                if (covered
+                        or _pursued(findings.get(fids[-1], {}) or {}, chain_fids)
+                        or _pursued(findings.get(fids[0], {}) or {}, chain_fids)):
                     continue
                 n += 1
         return n

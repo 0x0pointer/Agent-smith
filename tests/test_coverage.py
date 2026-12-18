@@ -78,12 +78,32 @@ async def test_add_endpoint_generates_endpoint_level_cells(coverage_file):
         path="/api/data", method="GET", params=[],
     )
     data = json.loads(coverage_file.read_text())
-    ep_cells = [c for c in data["matrix"] if c["param"] == "_endpoint"]
-    inj_types = {c["injection_type"] for c in ep_cells}
-    assert "cors" in inj_types
-    assert "csrf" in inj_types
-    assert "security_headers" in inj_types
-    assert "rate_limit" in inj_types
+    # Fix 3: app-wide cross-cutting types live on the single '_app' scope (one per matrix); the
+    # genuinely per-endpoint types live on '_endpoint'.
+    app_types = {c["injection_type"] for c in data["matrix"] if c["param"] == "_app"}
+    ep_types = {c["injection_type"] for c in data["matrix"] if c["param"] == "_endpoint"}
+    assert "cors" in app_types
+    assert "csrf" in app_types
+    assert "security_headers" in app_types
+    assert "rate_limit" in ep_types
+
+
+@pytest.mark.asyncio
+async def test_appwide_crosscutting_generated_once_per_matrix(coverage_file):
+    # Fix 3: registering many endpoints must NOT fan cors/security_headers/csrf/cache across all of
+    # them — exactly ONE app-wide cell per type for the whole app (that fan-out was ~58% of cells).
+    names = ("alpha", "bravo", "charlie", "delta", "echo")
+    for nm in names:
+        await core.coverage.add_endpoint(
+            path=f"/api/{nm}", method="GET",
+            params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        )
+    data = json.loads(coverage_file.read_text())
+    for t in ("cors", "security_headers", "csrf", "cache"):
+        n = sum(1 for c in data["matrix"] if c["injection_type"] == t)
+        assert n == 1, f"{t} fanned out {n}× — app-wide type must be a single cell"
+    # per-endpoint types still fan out (one per distinct endpoint)
+    assert sum(1 for c in data["matrix"] if c["injection_type"] == "rate_limit") == len(names)
 
 
 @pytest.mark.asyncio
@@ -1051,10 +1071,10 @@ def test_parse_artifact_headers():
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_allows_appwide_csrf_share_one_artifact(coverage_file, tmp_path, monkeypatch):
-    """csrf is now a response-property type exempt from the reuse cap — one
-    app-wide artifact may close many csrf cells (the cap still blocks injection
-    types). Without the exemption the 3rd csrf cell would be rejected."""
+async def test_bulk_update_appwide_crosscutting_share_one_artifact(coverage_file, tmp_path, monkeypatch):
+    """Fix 3: the app-wide cross-cutting types are now a SINGLE cell each (cors/security_headers/
+    csrf/cache). One app-wide artifact may close them together (response-property types are exempt
+    from the per-injection-type reuse cap), without any rejection."""
     _seed_findings(monkeypatch, tmp_path, "F1")
     for p in ("/a", "/b", "/c"):
         await core.coverage.add_endpoint(
@@ -1063,16 +1083,18 @@ async def test_bulk_update_allows_appwide_csrf_share_one_artifact(coverage_file,
             discovered_by="test",
         )
     data = json.loads(coverage_file.read_text())
-    csrf = [c for c in data["matrix"] if c["injection_type"] == "csrf"]
-    assert len(csrf) >= 3
+    appwide = [c for c in data["matrix"]
+               if c["injection_type"] in ("cors", "security_headers", "csrf", "cache")]
+    # exactly one cell per app-wide type (not fanned ×3 across the endpoints)
+    assert sorted(c["injection_type"] for c in appwide) == ["cache", "cors", "csrf", "security_headers"]
     art = _make_artifact("http_request")
     updates = [
         {"cell_id": c["id"], "status": "vulnerable", "finding_id": "F1",
-         "artifact_id": art, "notes": "no csrf protection app-wide"}
-        for c in csrf[:3]
+         "artifact_id": art, "notes": "app-wide verdict"}
+        for c in appwide
     ]
     res = await core.coverage.bulk_update(updates)
-    assert res["updated"] == 3
+    assert res["updated"] == 4
     assert res["rejected"] == 0
 
 

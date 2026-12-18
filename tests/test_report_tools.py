@@ -801,13 +801,27 @@ async def test_autolink_skips_without_artifact_or_injection(coverage_file):
 
 @pytest.mark.asyncio
 async def test_coverage_drain_deferred_in_phase_a(monkeypatch):
-    # Phase A: sweep/bulk_tested/next_batch/auto_crosscutting are REFUSED (breadth = Phase B).
+    # V1.1.0 restored (Fix 5 reverted): ALL breadth cell-draining — the server-side SWEEP as well as
+    # the manual bookkeeping types — is REFUSED in Phase A. Phase A is the slow manual deep hunt;
+    # draining the matrix (including the mechanical sweep) is Phase B, so depth isn't starved by
+    # the model mechanically auto-closing cells instead of hunting them.
     from mcp_server.report_tools.coverage import _do_coverage
     import core.session as sess
     monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "exploit"})
     for t in ("sweep", "bulk_tested", "next_batch", "auto_crosscutting"):
         out = await _do_coverage({"type": t})
         assert "DEFERRED" in out and "PHASE A" in out, f"{t} not deferred in Phase A"
+
+
+@pytest.mark.asyncio
+async def test_sweep_deferred_in_phase_a(monkeypatch):
+    # The automated sweep is Phase-B work and is REFUSED in Phase A (V1.1.0): the model must hunt
+    # the surface manually/deeply in Phase A, not mechanically auto-close the matrix.
+    from mcp_server.report_tools.coverage import _do_coverage
+    import core.session as sess
+    monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "exploit"})
+    out = await _do_coverage({"type": "sweep"})
+    assert "DEFERRED" in out and "PHASE A" in out
 
 
 @pytest.mark.asyncio

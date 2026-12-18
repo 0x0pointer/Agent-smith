@@ -1248,6 +1248,26 @@ class TestDoComplete:
 
         assert st._complete_attempts == 0  # thorough never counts a complete() attempt
 
+    def test_fix6a_thorough_pass_counter_recovers_from_doc_after_respawn(self, tmp_path, monkeypatch):
+        # Fix 6a — a per-run MCP respawn reimports the module and zeroes the in-memory
+        # _analysis_passes global; the SESSION DOC still holds the real count. _thorough_gate must
+        # reconcile UP to the persisted value before incrementing, so the 3-pass floor doesn't snap
+        # back to 1 (the live 12→1 reset). Here the doc says 1 pass done; after one complete() the
+        # count must resume at 2 (not restart at 1).
+        import core.session as scan_session
+        import mcp_server.session_tools as st
+        monkeypatch.setattr(st, "_min_iterations", lambda: 3)
+        monkeypatch.setattr(st, "_is_whitebox_scan", lambda: False)
+        monkeypatch.setattr(st, "_deepen_brief", lambda n: f"DEEPEN-BRIEF-PASS-{n}")
+        self._setup_session(tmp_path, monkeypatch, depth="thorough")
+        # simulate the respawn: global reset to 0, but the doc persisted 1 completed pass
+        monkeypatch.setattr(st, "_analysis_passes", 0)
+        scan_session.get()["analysis_passes"] = 1
+        scan_session._flush()
+        out = _do_complete()
+        assert "THOROUGH PASS 2/3" in out        # recovered to 2, did NOT restart at 1
+        assert st._analysis_passes == 2
+
     def test_thorough_keep_working_finalizes_when_saturated(self, tmp_path, monkeypatch):
         # Once the whole pipeline is saturated, the thorough keep-working path finalizes the scan
         # autonomously (no operator click), with quality_gate='passed'.
