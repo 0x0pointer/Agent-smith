@@ -1,8 +1,9 @@
-"""Human-gated phase progression — typed-steer parser + /api/phase endpoints.
+"""Operator-driven phase progression — typed-steer parser + /api/phase endpoints.
 
-Phases never auto-advance; the operator drives A→B→C via a dashboard button
-(/api/phase/advance) or a typed steer ("advance to phase B", "next phase")
-parsed server-side in /api/steer.
+Phases AUTO-ADVANCE A→B→C on genuine saturation (see test_session.py); the operator
+can ALSO advance EARLY at any time via a dashboard button (/api/phase/advance) or a
+typed steer ("advance to phase B", "next phase") parsed server-side in /api/steer.
+These tests cover that operator-driven early-advance path.
 """
 from fastapi.testclient import TestClient
 

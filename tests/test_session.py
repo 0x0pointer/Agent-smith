@@ -1164,7 +1164,7 @@ def test_intervention_pending_predicate():
 
 
 # ---------------------------------------------------------------------------
-# phase control — human-gated A→B→C (advance_phase / maybe_advance_phase)
+# phase control — auto-advancing A→B→C on saturation (advance_phase / maybe_advance_phase)
 # ---------------------------------------------------------------------------
 
 def test_advance_phase_moves_one_step_forward():
@@ -1202,21 +1202,23 @@ def test_advance_phase_no_running_scan():
     assert core.session.advance_phase()["ok"] is False   # nothing started
 
 
-def test_maybe_advance_phase_operator_gated_by_default(monkeypatch):
-    # DEFAULT (V1.1.0 restored): phases are operator-gated — even when the current phase LOOKS
-    # saturated, maybe_advance_phase does NOT advance; it only records the advisory hint so the
-    # dashboard can prompt the operator. Phase A thus runs unbounded until the human advances it.
-    monkeypatch.delenv("SMITH_AUTO_ADVANCE_PHASES", raising=False)
+def test_maybe_advance_phase_auto_advances_by_default(monkeypatch):
+    # DEFAULT (proven behavior): phases AUTO-ADVANCE on genuine saturation. When the current phase
+    # is saturated (next_phase returns a forward phase), maybe_advance_phase advances and returns it.
+    # This is what lets an autonomous run reach Phase B and drain the matrix (the strict
+    # depth_saturated predicate keeps Phase A deep until then).
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
-    assert core.session.maybe_advance_phase() is None
-    assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
-    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+    assert core.session.maybe_advance_phase() == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"             # advanced — auto/saturation
+    assert core.session.get().get("phase_advice") is None             # hint cleared on advance
 
 
 def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
     # Nothing saturated → no advance, only the advisory hint is (not) recorded.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: None)
@@ -1224,16 +1226,17 @@ def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
     assert core.session.get()["scan_phase"] == "exploit"             # unchanged
 
 
-def test_maybe_advance_phase_auto_advances_with_legacy_flag(monkeypatch):
-    # Legacy escape hatch SMITH_AUTO_ADVANCE_PHASES=1 opts back into saturation-driven auto-advance
-    # (for a fully-unattended run with no operator): a saturated phase advances and returns it.
-    monkeypatch.setenv("SMITH_AUTO_ADVANCE_PHASES", "1")
+def test_maybe_advance_phase_operator_gated_with_flag(monkeypatch):
+    # Opt-in SMITH_OPERATOR_GATED_PHASES=1 HOLDS the run in its phase (interactive engagement): even
+    # when the current phase LOOKS saturated, maybe_advance_phase does NOT advance; it only records
+    # the advisory hint so the dashboard can prompt the operator, who advances via advance_phase().
+    monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
-    assert core.session.maybe_advance_phase() == "coverage"
-    assert core.session.get()["scan_phase"] == "coverage"             # advanced
-    assert core.session.get().get("phase_advice") is None             # hint cleared on advance
+    assert core.session.maybe_advance_phase() is None
+    assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
+    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
 
 
 # ---------------------------------------------------------------------------

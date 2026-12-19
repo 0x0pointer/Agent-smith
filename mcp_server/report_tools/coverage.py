@@ -918,11 +918,13 @@ def _phase_a_deepwork_redirect(cov_type: str) -> str:
         f"DEFERRED — '{cov_type}' is breadth cell-testing (Phase B work) and you are in PHASE A "
         "(deep exploitation). The matrix is being built for Phase B, but do NOT drain it yet — do "
         "the DEEP work still owed:\n" + body + "\n"
-        "Phase A is UNBOUNDED and the OPERATOR advances phases (dashboard button / 'advance to phase "
-        "B' steer) — it does NOT auto-advance and you do NOT call session(complete) to advance. The "
-        "sweep and all breadth cell-draining run in Phase B, AFTER the operator advances. Until then "
-        "keep hunting the whole surface deeply — every endpoint, parameter and injection class; "
-        "don't burn cells."
+        "Phase A is UNBOUNDED: the scan AUTO-ADVANCES to Phase B only when depth is genuinely "
+        "exhausted (every applicable hunt skill mined, every high/critical driven to a terminal or a "
+        "disk-backed dead-end, every foothold class weaponized-or-dismissed, no provable bridge left) "
+        "— the sweep and all breadth cell-draining run THEN, in Phase B. Do NOT call session(complete) "
+        "to force it. Until depth saturates, keep hunting the whole surface deeply — every endpoint, "
+        "parameter and injection class; don't burn cells. (The operator can also advance early from "
+        "the dashboard.)"
     )
 
 

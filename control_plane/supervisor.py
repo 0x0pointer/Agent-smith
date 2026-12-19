@@ -335,6 +335,28 @@ def _output_progress_sig(workdir: str) -> tuple | None:
         return None
 
 
+def _cap_out_sig(workdir: str) -> tuple | None:
+    """Output signature for the recovery-CAP reset: the content fingerprint
+    (_output_progress_sig) PLUS the scan phase.
+
+    A genuine A→B→C phase transition is real structural progress, so it must reset
+    the futile-restart counter too — not only a new finding or a newly-closed cell.
+    This matters at the moment a run saturates one phase and auto-advances to the
+    next: the advance itself is forward motion the cap should credit, even in the
+    brief window before the new phase closes its first cell. (The stall detector
+    keeps the pure content signature — a phase advance already rides into it via the
+    cell closures that drive saturation.) Fail-soft: phase defaults to "" so a bad
+    session.json read degrades to the old findings/cells-only behaviour."""
+    base = _output_progress_sig(workdir)
+    if base is None:
+        return None
+    try:
+        phase = str(_read_run_session(workdir).get("scan_phase") or "")
+    except Exception:
+        phase = ""
+    return tuple(base) + (phase,)
+
+
 def _read_run_session(workdir: str) -> dict:
     """The run's own session.json (its live source of truth), or {} if unreadable.
 
@@ -513,12 +535,13 @@ def _update_progress(state: dict, prog: tuple, now: float, out_sig: tuple | None
     stuck.
 
     The consecutive-futile-recovery counters (the restart cap), however, reset ONLY on
-    real OUTPUT progress — new findings or newly-closed coverage cells (``out_sig``) —
-    NOT on the heartbeat/log churn. A fast-failing respawn loop (a weak model that exits
-    in seconds each time, bumping the heartbeat + worker.log every cycle) would otherwise
-    reset the cap on every restart, so ``restarts`` never reached ``_MAX_PER_RUN`` and the
-    supervisor respawned it forever producing nothing (the live bug). Keyed on output, the
-    cap climbs across futile respawns and finally pauses the run.
+    real OUTPUT progress — new findings, newly-closed coverage cells, or a genuine A→B→C
+    phase advance (``out_sig``, built by ``_cap_out_sig``) — NOT on the heartbeat/log
+    churn. A fast-failing respawn loop (a weak model that exits in seconds each time,
+    bumping the heartbeat + worker.log every cycle) would otherwise reset the cap on every
+    restart, so ``restarts`` never reached ``_MAX_PER_RUN`` and the supervisor respawned it
+    forever producing nothing (the live bug). Keyed on output, the cap climbs across futile
+    respawns and finally pauses the run.
     """
     first = "last_progress" not in state
     progressed = (not first) and (list(prog) != list(state.get("last_progress") or []))
@@ -612,7 +635,7 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
             and _looks_cyber_blocked(workdir)):
         return _pause_cyber_blocked(repo, run_id, row, state, alive, now)
 
-    progressed = _update_progress(state, _progress_tuple(workdir, hb), now, _output_progress_sig(workdir))
+    progressed = _update_progress(state, _progress_tuple(workdir, hb), now, _cap_out_sig(workdir))
     stale_for = now - float(state.get("last_progress_ts") or now)
 
     # REFUSED only when the worker EXITED having done ~nothing (declined up front);

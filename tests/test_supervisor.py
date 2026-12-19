@@ -390,7 +390,7 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
             "last_restart_ts": 0,
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
-            "cap_out_sig": [1, 2],
+            "cap_out_sig": [2, 3, "exploit"],   # frozen content + phase (findings=2, cells=3, Phase A)
         },
     )
 
@@ -446,7 +446,7 @@ def test_manual_resume_after_consecutive_cap_can_auto_recover_again(repo, monkey
             "last_restart_ts": 0,
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
-            "cap_out_sig": [1, 1],
+            "cap_out_sig": [1, 1, "exploit"],   # frozen content + phase (findings=1, cells=1, Phase A)
         },
     )
 
@@ -539,6 +539,35 @@ def test_restart_cap_resets_on_output_not_log_churn():
     assert state["restarts"] == 5                                # NOT reset
     supervisor._update_progress(state, (3, 300), 2.0, (4, 10))   # a new finding lands
     assert state["restarts"] == 0                                # reset only now
+
+
+def test_cap_out_sig_appends_scan_phase(tmp_path):
+    # The CAP signature = the content fingerprint PLUS the scan phase, so a genuine phase
+    # advance counts as cap-resetting progress even before the new phase closes a cell.
+    (tmp_path / "findings.json").write_text(json.dumps([{"id": "a"}]), encoding="utf-8")
+    (tmp_path / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": {"c1": {"status": "vulnerable"}}}), encoding="utf-8")
+    (tmp_path / "session.json").write_text(
+        json.dumps({"scan_phase": "coverage"}), encoding="utf-8")
+    assert supervisor._cap_out_sig(str(tmp_path)) == (1, 1, "coverage")
+
+
+def test_cap_out_sig_zero_when_no_output(tmp_path):
+    # No findings/coverage files → base sig is (0,0); phase defaults to "" (no session.json).
+    assert supervisor._cap_out_sig(str(tmp_path)) == (0, 0, "")
+
+
+def test_restart_cap_resets_on_phase_advance():
+    # Findings + cells frozen, but the scan advanced A→B. That phase transition is real
+    # structural progress, so the restart cap must reset on it too (the belt-and-suspenders
+    # behind the auto-advance fix for the operator-gate autonomous trap).
+    state = {"restarts": 7}
+    supervisor._update_progress(state, (1, 100), 0.0, (2, 5, "exploit"))   # baseline, Phase A
+    assert state["restarts"] == 7
+    supervisor._update_progress(state, (2, 200), 1.0, (2, 5, "exploit"))   # churn, nothing moved
+    assert state["restarts"] == 7                                          # NOT reset
+    supervisor._update_progress(state, (3, 300), 2.0, (2, 5, "coverage"))  # A→B advance only
+    assert state["restarts"] == 0                                          # reset on the transition
 
 
 def _seed_output(workdir: Path, findings: int, cells: int) -> None:

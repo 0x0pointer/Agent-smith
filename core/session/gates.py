@@ -420,25 +420,28 @@ def set_step(step: str) -> dict | None:
 
 
 def _phases_operator_gated() -> bool:
-    """Phases are OPERATOR-GATED by DEFAULT — restoring V1.1.0 behavior. ``maybe_advance_phase()``
-    is an advisory no-op; the scan phase only moves when the OPERATOR advances it (dashboard button
-    / typed 'advance to phase B' steer) via ``advance_phase()``. Phase A therefore runs thorough and
-    UNBOUNDED until the human advances it — nothing graduates the deep pass early.
+    """Phases AUTO-ADVANCE A→B→C on GENUINE saturation by default — and this is the behavior PROVEN
+    to drive these local models to full matrix coverage (the Dec-2026 runs that reached 100% matrix
+    all advanced ``(auto/saturation)``; the operator-gated default that briefly shipped trapped
+    autonomous runs in Phase A at ~6% because nothing advanced them and the recovery cap then killed
+    them — see the ``operator-gate-autonomous-trap`` finding).
 
-    Why this is the default again: the saturation auto-advance that shipped after V1.1.0 let the
-    model graduate Phase A as soon as it had mined the easy depth (skills run + footholds dismissed
-    + highs pursued), which fires at ~20% matrix coverage. The rest of the matrix then drained via
-    the mechanical Phase-B sweep (cells auto-closed as tested_clean without being hunted), collapsing
-    depth from ~90 findings to ~16-23. V1.1.0 kept the model in the slow, manual, hours-to-days
-    Phase-A grind because nothing could advance it but the operator — that is the behavior we want.
+    The thing that keeps Phase A DEEP is NOT operator-gating — it is the STRICT ``depth_saturated``
+    predicate (the foothold-weaponization gate: every SQLi/LFI/cmdi/SSTI/deser/upload class driven to
+    a PROVEN terminal or a disk-backed dead-end, every applicable hunt skill MINED, every high/crit
+    pursued, no bridge left). Auto-advancing on THAT strict signal gives both outcomes at once: a
+    long, deep Phase A (it will not advance until depth is genuinely mined out — the ~20% early-exit
+    was a WEAKER predicate, since fixed) AND the Phase-B sweep that drains the matrix to ~100%.
 
-    Escape hatch: ``SMITH_AUTO_ADVANCE_PHASES=1`` opts back into the legacy saturation auto-advance
-    (e.g. a fully-unattended benchmark that MUST finish with no operator to drive the dashboard).
-    The old ``SMITH_OPERATOR_GATED_PHASES`` opt-in is still honoured and is now redundant."""
+    Operator control is preserved: the dashboard 'Advance phase' button / typed steer still advances
+    EARLY anytime (``advance_phase``). To HOLD a run in Phase A past saturation (an interactive
+    engagement where the human wants to keep hunting), set ``SMITH_OPERATOR_GATED_PHASES=1`` —
+    ``maybe_advance_phase()`` then becomes an advisory no-op and only the operator advances.
+    ``SMITH_AUTO_ADVANCE_PHASES`` is still honoured (now redundant with the default)."""
     import os
-    if os.environ.get("SMITH_AUTO_ADVANCE_PHASES", "").strip().lower() in ("1", "true", "yes", "on"):
-        return False  # legacy: caller explicitly wants saturation-driven auto-advance
-    return True  # DEFAULT: operator-gated (V1.1.0)
+    if os.environ.get("SMITH_OPERATOR_GATED_PHASES", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True   # opt-in: purely operator-driven — hold Phase A until the human advances
+    return False  # DEFAULT: auto-advance on the STRICT depth_saturated / coverage_saturated signal
 
 
 def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
@@ -456,17 +459,21 @@ def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
 
 
 def maybe_advance_phase() -> str | None:
-    """OPERATOR-GATED by default (V1.1.0): compute the advisory saturation hint and return None —
-    the phase is NOT moved here. The scan phase only changes when the operator advances it via
-    ``advance_phase()`` (dashboard button / typed steer), so Phase A runs unbounded until the human
-    decides the deep pass is done (see ``_phases_operator_gated`` for the full rationale and the
-    ``SMITH_AUTO_ADVANCE_PHASES=1`` legacy escape hatch).
+    """AUTO-ADVANCE A→B→C when the CURRENT phase is genuinely SATURATED; return the new phase (or
+    None if it did not move). Saturation is measured by the dischargeable predicates in
+    ``core.session.phases`` (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``).
+    Each always terminates — a disk-backed dead-end counts as discharged — so this can neither run
+    away nor deadlock, and it never cuts a phase short: ``next_phase()`` only returns a forward phase
+    once the current phase's OWN goal is exhausted (all applicable hunt skills MINED, every high/crit
+    pursued, every foothold class weaponized-or-dead-ended, no unattempted bridge for A; every
+    closeable cell tested for B). That strict Phase-A bar is what keeps the deep hunt long; advancing
+    on it is what lets the Phase-B sweep drain the matrix — without it an autonomous run is trapped in
+    Phase A and the recovery cap eventually kills it (the ``operator-gate-autonomous-trap`` finding).
 
-    The advisory hint is measured by the dischargeable predicates in ``core.session.phases``
-    (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``) and stored on the
-    session as ``phase_advice`` so the dashboard can show a 'ready to advance?' prompt. When the
-    legacy ``SMITH_AUTO_ADVANCE_PHASES=1`` escape hatch is set, this instead auto-advances A→B→C on
-    saturation (the old behavior) and returns the new phase."""
+    The hint is ALSO recorded on the session as ``phase_advice`` for the dashboard 'ready to advance?'
+    prompt. When ``SMITH_OPERATOR_GATED_PHASES=1`` the phase is NOT moved here (advisory-only) — only
+    the operator advances via ``advance_phase()`` — so an interactive run can hold Phase A past
+    saturation."""
     from core.session import phases as _phases
     _sess._reconcile_if_external_write()
     if _sess._current is None or _sess._current.get("status") != "running":

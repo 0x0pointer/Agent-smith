@@ -212,12 +212,15 @@ def _depth_resume_call() -> str | None:
 
 def _exploit_hunt_call() -> str:
     """Phase A next-move: the slow, UNBOUNDED, manual deep hunt — matrix builds but is NOT drained
-    here (V1.1.0 behavior). The operator advances phases; nothing auto-advances."""
+    here. The scan AUTO-ADVANCES to Phase B once depth is genuinely saturated (the operator can
+    also advance early from the dashboard)."""
     return (
-        "PHASE A — DEEP EXPLOITATION. This phase is UNBOUNDED and the OPERATOR advances phases "
-        "(dashboard button / 'advance to phase B' steer): it does NOT auto-advance, and you do NOT "
-        "call session(complete) to advance — there is always more surface to test deeply, so keep "
-        "hunting until the operator moves you to Phase B. The coverage matrix may fill as you "
+        "PHASE A — DEEP EXPLOITATION. This phase is UNBOUNDED: the scan AUTO-ADVANCES to Phase B "
+        "only when depth is genuinely saturated — every applicable hunt skill mined, every "
+        "high/critical driven to a terminal or a disk-backed dead-end, every foothold class "
+        "weaponized-or-dismissed, no provable bridge left (the operator can also advance early from "
+        "the dashboard). Do NOT call session(complete) to force it — there is always more surface "
+        "to test deeply, so keep hunting until depth saturates. The coverage matrix may fill as you "
         "discover endpoints (useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it "
         "here — that breadth cell-draining is Phase B and will be REFUSED. "
         "Work the WHOLE high-value surface MANUALLY and deeply — every endpoint, every parameter, "

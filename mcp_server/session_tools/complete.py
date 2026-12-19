@@ -47,10 +47,10 @@ def _fully_saturated(current: dict, findings_data: dict) -> bool:
     """The scan is genuinely EXHAUSTED: it has reached Phase C (synthesis) AND every saturation
     predicate holds — depth mined out, the coverage matrix drained, every provable cross-finding
     bridge proven or dismissed. All three predicates are dischargeable (a documented dead-end
-    counts), so this always terminates. Phases are operator-gated, so reaching synthesis means the
-    OPERATOR advanced the scan through A and B; we re-check all three predicates defensively before
-    an autonomous finalize. Returns False (keep digging) until the whole A→B→C pipeline is done —
-    which, under operator gating, cannot happen until the operator has advanced to synthesis."""
+    counts), so this always terminates. Phases AUTO-ADVANCE on genuine saturation (the operator can
+    also advance early), so reaching synthesis means A and B were each saturated or operator-advanced;
+    we re-check all three predicates defensively before an autonomous finalize. Returns False (keep
+    digging) until the whole A→B→C pipeline is done."""
     from core.session import phases as _phases
     from core.coverage import get_matrix
     if _phases.current_phase(current) != _phases.SYNTHESIS:
@@ -97,10 +97,10 @@ def _thorough_keep_working_response(current: dict) -> str:
     phase = _phases.current_phase(now)
     header = (
         "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
-        "Phases are OPERATOR-GATED: the scan does NOT auto-advance or auto-complete — the operator "
-        "advances A→B→C and ends the scan from the dashboard (or a typed 'advance to phase B' / "
-        "'complete' steer). Do NOT call session(complete) to advance a phase, and do NOT stop or "
-        "hand off; keep doing the current phase's work until the operator moves you on. "
+        "Phases AUTO-ADVANCE A→B→C on genuine saturation of the current phase (the operator can also "
+        "advance early from the dashboard, or with a typed 'advance to phase B' / 'complete' steer). "
+        "Do NOT call session(complete) to force a phase advance, and do NOT stop or hand off; keep "
+        "doing the current phase's work — it advances on its own once this phase is genuinely drained. "
         f"Current phase: {_phases.phase_label(phase)}."
     )
     # PR-C: append the ADVISORY uncovered per-instance surface to the next-work directive
@@ -140,8 +140,9 @@ def _thorough_keep_working_response(current: dict) -> str:
             "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
-    lines.append("Keep going — the operator advances to synthesis and ends the scan from the dashboard; "
-                 "it does not auto-complete.")
+    lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
+                 "(the operator can also advance early from the dashboard), and auto-completes once all "
+                 "three phases are saturated.")
     return "\n".join(lines)
 
 
