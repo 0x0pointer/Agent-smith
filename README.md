@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="https://nullpointer.studio/design/FullLogo_Transparent.png" alt="nullpointer.studio" width="320">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/nullpointer-logo-darkmode.png">
+    <img src="docs/img/nullpointer-logo-lightmode.png" alt="nullpointer.studio" width="320">
+  </picture>
 </p>
 
 # agent-smith
