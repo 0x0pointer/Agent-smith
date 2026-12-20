@@ -167,6 +167,29 @@ class TestFootholdWeaponizationGate:
         assert ph._foothold_class({"title": "Reflected XSS in search"}) is None   # not a foothold class
         assert ph._foothold_class({"title": "Wildcard CORS"}) is None
 
+    def test_description_payload_enumeration_does_not_misclassify(self):
+        # Regression (run-9170f613 deadlock): a Stored XSS finding whose DESCRIPTION enumerates
+        # example payloads of OTHER classes ("...command injection payloads (;id)...") must NOT be
+        # classified as a cmdi foothold — the title names XSS, so it is XSS. Before the fix this
+        # single false positive wedged the Phase-A foothold gate on a phantom, un-weaponizable
+        # "cmdi" class, trapping the run at 5% matrix until the operator intervened.
+        f = {"id": "x", "severity": "high",
+             "title": "Stored XSS — Unsanitized Input in Transfer Description Field",
+             "description": "XSS payloads (<script>alert(1)</script>), SSTI payloads ({{7*7}}), "
+                            "and command injection payloads (;id) are all stored as-is."}
+        assert ph._foothold_class(f) is None
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+
+    def test_title_foothold_marker_wins_over_nonfoothold_mention(self):
+        # The title names a foothold (ssti) → ssti wins over the incidental "XSS" mention.
+        assert ph._foothold_class({"title": "SSTI leading to XSS in template name"}) == "ssti"
+
+    def test_description_fallback_still_classifies_untitled_foothold(self):
+        # A real foothold whose TITLE omits the class is still caught via the description fallback
+        # (keeps the gate's teeth — this is the test_codeexec_chain_discharges_class finding shape).
+        assert ph._foothold_class({"title": "Remote Code Execution via COPY FROM PROGRAM",
+                                   "description": "os command exec"}) == "cmdi"
+
     def test_unweaponized_fires_on_bare_sqli(self):
         f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — auth bypass"}
         assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}

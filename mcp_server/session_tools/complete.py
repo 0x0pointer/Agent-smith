@@ -60,12 +60,86 @@ def _fully_saturated(current: dict, findings_data: dict) -> bool:
             and _phases.synthesis_saturated(findings_data))
 
 
+def _operator_signed_off_complete(current: dict) -> bool:
+    """True when the operator resolved a completion-sign-off HIR with a COMPLETE choice (rather
+    than KEEP_GOING). Lets the agent's next complete() actually finalize instead of re-raising the
+    hold — so the HIR's own 'COMPLETE' resolve choice works, not just the dashboard's direct
+    Complete-Scan button. The MOST RECENT sign-off decides (a later KEEP_GOING re-opens the hold)."""
+    for iv in reversed((current or {}).get("intervention_history", []) or []):
+        if not isinstance(iv, dict) or iv.get("code") != "HIR_COMPLETION_SIGNOFF":
+            continue
+        choice = str((iv.get("resolution") or {}).get("choice") or "").strip().upper()
+        return choice.startswith("COMPLETE")
+    return False
+
+
+def _completion_held_for_operator(current: dict) -> str | None:
+    """HOLD completion for the operator's dashboard sign-off instead of self-completing.
+
+    The autonomous control plane removed the human who, in V1.1.0, was the final
+    completeness check ("COMPLETION HELD — human sign-off required via dashboard"). The
+    operator's decision ("Honest autonomous gates, hold at completion") restores that final
+    gate: an OPERATOR-ATTENDED run (a control-plane run the operator drives from the
+    dashboard — SMITH_OPERATOR_RESUME_ONLY=1, non-benchmark) never self-marks complete. The
+    phases still auto-advance A→B→C on genuine saturation; only the FINAL finalize waits for
+    the human.
+
+    Raises a one-time completion-sign-off HIR so (a) the supervisor pauses the run cleanly
+    instead of churning complete() into the recovery cap, and (b) the dashboard shows the
+    operator a Complete / keep-hunting choice. The canonical sign-off is the dashboard's
+    Complete Scan button (operator force-complete → scan_session.complete() → terminal, caught
+    by the terminal short-circuit at the top of _do_complete); resuming with KEEP_GOING sends
+    the agent back to work and the next saturated complete() re-raises the prompt.
+
+    Returns the HELD directive, or None when the run should self-complete (benchmark, or no
+    attending operator — holding one of those would hang with nobody to sign off)."""
+    from .hir import _operator_resume_only
+    if not _operator_resume_only(current):
+        return None  # benchmark / unattended — self-complete (a hold would hang forever)
+    if _operator_signed_off_complete(current):
+        return None  # operator approved completion via the sign-off HIR → finalize now
+    if not _st.scan_session.intervention_pending(current):
+        _st.scan_session.trigger_intervention(
+            "HIR_COMPLETION_SIGNOFF",
+            ("All three phases are saturated (deep exploitation → systematic coverage → "
+             "synthesis). The scan is READY TO COMPLETE and is holding for your sign-off — "
+             "this operator-attended run never self-marks complete. Review the findings and "
+             "the coverage matrix, then finalize from the dashboard (Complete Scan), or resume "
+             "it to keep hunting / widen coverage."),
+            ["auto-advanced A→B→C on genuine saturation",
+             "every applicable hunt skill mined; every high/critical finding pursued",
+             "every confirmed foothold class weaponized or documented as a dead-end",
+             "coverage matrix drained; every provable exploit chain pursued or dismissed"],
+            ["COMPLETE — finalize the scan (dashboard Complete Scan button)",
+             "KEEP_GOING — resume and keep hunting / widen coverage"],
+        )
+        try:
+            log.note("COMPLETION HELD for operator sign-off (all three phases saturated)")
+        except Exception:
+            pass
+    return (
+        "COMPLETION HELD — all three phases are saturated, but this operator-attended run does "
+        "NOT self-complete: the final sign-off is the operator's, via the dashboard. The scan is "
+        "now PAUSED awaiting that decision. Write ONE brief final summary of the findings for the "
+        "operator, then END your turn. Do NOT call session(action='complete') again and do NOT "
+        "start a new scan — the operator finalizes it (Complete Scan), or resumes you to keep "
+        "hunting, from the dashboard."
+    )
+
+
 def _autonomous_finalize(reason: str) -> str:
-    """Self-complete a genuinely-exhausted scan — no operator click needed. This is NOT an early
-    finish: it only fires once _fully_saturated() holds (all three phases drained). The operator
-    can still force-complete EARLIER from the dashboard, and can keep steering before saturation.
-    Applies to every scan type (benchmark, thorough/danger, standard) so an autonomous run can
-    actually end instead of hanging on a human sign-off that never comes."""
+    """Finalize a genuinely-exhausted scan. This is NOT an early finish — it only fires once
+    _fully_saturated() holds (all three phases drained).
+
+    OPERATOR-ATTENDED runs (control-plane, non-benchmark) HOLD here for the operator's dashboard
+    sign-off instead of self-completing (the V1.1.0 contract, restored per the operator's
+    "hold at completion" decision — see _completion_held_for_operator). A fully-autonomous run
+    (benchmark, or no attending operator) self-completes, since holding it would hang on a human
+    sign-off that never comes."""
+    current = _st.scan_session.get() or {}
+    held = _completion_held_for_operator(current)
+    if held is not None:
+        return held
     _st.scan_session.complete(
         notes=("autonomous completion — all phases saturated (deep exploitation, systematic "
                "coverage, synthesis); every applicable skill ran and every provable chain was pursued"),
@@ -141,8 +215,9 @@ def _thorough_keep_working_response(current: dict) -> str:
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
     lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
-                 "(the operator can also advance early from the dashboard), and auto-completes once all "
-                 "three phases are saturated.")
+                 "(the operator can also advance early from the dashboard). Once all three phases are "
+                 "saturated an operator-attended run HOLDS for the operator's dashboard sign-off (it "
+                 "never self-marks complete); a fully-autonomous run self-completes.")
     return "\n".join(lines)
 
 

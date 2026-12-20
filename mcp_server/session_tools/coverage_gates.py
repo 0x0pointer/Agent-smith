@@ -3,14 +3,19 @@ import mcp_server.session_tools as _st
 from .integrity_gates import _integrity_blockers
 
 
-# Coverage gating threshold (percent of cells addressed). With auto-discovery
-# producing matrices of 700-900 cells per OpenAPI spec, this is a HARD FLOOR
-# only — exceeding it means the scan did real testing, not a wall demanding
-# every cell be ground through. Pushing the model past the floor used to drive
-# it into a canned-payload treadmill that produced false-negative tested_clean
-# closures (see the coverage-grind regression analysis: one HTTP request was
-# being reused to "close" 36 different injection cells).
-_COVERAGE_FLOOR_PCT = 40
+# Coverage gating threshold (percent of CLOSEABLE cells addressed — the floor view below
+# excludes no-autocloser + candidate cells). Raised 40 → 85 (operator decision, 2026-12-20:
+# "honest autonomous gates — a run should be near 85% matrix before it can finish"). Below it,
+# _low_coverage_blocker keeps the model working the matrix instead of finishing on a thin
+# surface. It is NOT a hard wall that can wedge — two backstops sit above it: the completion
+# HOLD (an operator-attended run pauses for sign-off once saturated, so the human can approve
+# remaining gaps — see complete._completion_held_for_operator) and the stuck-completion HIR
+# (_MAX_COMPLETE_ATTEMPTS, which fires when the model genuinely cannot reach the floor). The
+# closure-INTEGRITY guards (artifact-backed / auth-blocked / mass-reuse rejection) still reject
+# the canned-payload treadmill that gaming a high floor used to produce (one HTTP request reused
+# to "close" 36 cells). Only enforced on the enforce_coverage profile; local/medium/small stay
+# findings-driven.
+_COVERAGE_FLOOR_PCT = 85
 
 # Cross-cutting cell types that are fanned out for EVERY endpoint (taxonomy.py)
 # but have NO automated closer anywhere — not the injection sweep (sweep.py) nor

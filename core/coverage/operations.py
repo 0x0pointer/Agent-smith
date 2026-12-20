@@ -133,10 +133,18 @@ def _make_cell(ep_id: str, param: str, param_type: str, inj_type: str, candidate
     }
 
 
-def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candidate: bool) -> int:
+def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candidate: bool,
+                   include_endpoint_level: bool = True) -> int:
     """Append auto-generated matrix cells for a new endpoint: per-param injection cells
     (type-canonicalized so the right injection set fans out) + endpoint-level cross-cutting
-    cells (CORS/CSRF/headers, plus LLM cells for an AI endpoint). Returns the count added."""
+    cells (CORS/CSRF/headers, plus LLM cells for an AI endpoint). Returns the count added.
+
+    ``include_endpoint_level`` (default True): also fan the endpoint-level cross-cutting
+    cells. A pivot-stub registration passes ``params=[]`` with it True to get the
+    endpoint-level cells ONLY — so a promoted internal host is a VISIBLE, testable block
+    instead of a zero-cell ghost. The later re-registration-with-params upgrade passes it
+    False so the per-param injection cells are added WITHOUT duplicating the endpoint-level
+    cells the stub already fanned."""
     n = 0
     for param in params:
         p_name = _sanitize_registered(param.get("name", ""), 128)  # AS-08
@@ -145,6 +153,8 @@ def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candid
         for inj_type in _applicable_types(p_type, p_hint, p_name):
             data["matrix"].append(_make_cell(ep_id, p_name, p_type, inj_type, candidate))
             n += 1
+    if not include_endpoint_level:
+        return n
     endpoint_level_types = list(_APPLICABILITY["endpoint/default"])
     if classify_endpoint(path) == "ai-redteam":
         endpoint_level_types += _APPLICABILITY.get("llm_endpoint/default", [])
@@ -221,15 +231,22 @@ def register_pivot_stub(host: str, path: str = "/", method: str = "GET",
     (IMPROVEMENT-PLAN 1.4).
 
     The host becomes a distinct, host-tagged block in the coverage matrix the moment it is
-    promoted, so "which endpoint belongs to which host" is answerable immediately — WITHOUT
-    fanning out any cells. No injection/cross-cutting cells means no NA bloat and nothing to
-    stall completion while the host is still unreachable (its scan obligation is tracked by the
-    surface ledger, not the matrix). Real, testable cells are fanned out LATER, when the agent
-    re-registers the endpoint WITH params through add_endpoint once a route (tunnel) exists —
-    the dedup path upgrades this stub in place.
+    promoted, so "which endpoint belongs to which host" is answerable immediately. It is a STUB
+    only in the sense that its PARAMS are not known yet (no per-param injection cells) — but it
+    is NOT cell-free: the endpoint-level cross-cutting cells are fanned now so the host is a
+    VISIBLE, testable block instead of a zero-cell ghost. (A zero-cell endpoint was the
+    "no boxes at all for whole endpoints" regression — a promoted internal host, often the
+    highest-value surface, silently absent from the matrix and from its coverage %.) Those
+    endpoint-level cells are all no-autocloser types (rate_limit/method_tampering/jwt/race/bfla;
+    the app-wide cors/headers/csrf/cache dedupe to the existing ones), so they can NEVER pin
+    coverage_saturated or the completion floor — the host shows up with zero risk of stalling
+    completion while it is still unreachable. The per-param injection cells are fanned LATER,
+    when the agent re-registers the endpoint WITH params through add_endpoint once a route
+    (tunnel) exists — the dedup path upgrades this stub in place (adding ONLY the param cells).
 
     Sync + fail-soft (it runs in the promotion hot path, which must never raise). Dedups on
-    (host, normalized_path, method). Returns {"endpoint_id", "dedup"} or {} on failure."""
+    (host, normalized_path, method). Returns {"endpoint_id", "dedup", "new_cells"} or {} on
+    failure."""
     try:
         ep_host = _sanitize_registered(_host_of(host) or host, 256)
         if not ep_host:
@@ -255,11 +272,14 @@ def register_pivot_stub(host: str, path: str = "/", method: str = "GET",
             "discovered_at": datetime.now(timezone.utc).isoformat(),
             "auth_context": "unknown",
             "candidate": False,
-            "stub": True,     # attribution-only: no cells; upgraded by add_endpoint dedup
+            "stub": True,     # params unknown yet; upgraded in place by add_endpoint dedup
         })
+        # Fan the endpoint-level cross-cutting cells now (params=[] → no per-param injection
+        # cells) so the promoted host is a visible, testable block, not a zero-cell ghost.
+        new_cells = _fan_out_cells(data, ep_id, path, [], candidate=False)
         _cov._recount(data)
         _cov._save(data)
-        return {"endpoint_id": ep_id, "dedup": False}
+        return {"endpoint_id": ep_id, "dedup": False, "new_cells": new_cells}
     except Exception:
         return {}
 
@@ -324,7 +344,11 @@ async def add_endpoint(
                     ep["params"] = params
                     ep["discovered_by"] = discovered_by
                     ep["auth_context"] = auth_context
-                    stub_cells = _fan_out_cells(data, ep["id"], path, params, candidate)
+                    # Add the per-param injection cells ONLY — register_pivot_stub already
+                    # fanned the endpoint-level cross-cutting cells at promotion time, so
+                    # re-fanning them here would duplicate them.
+                    stub_cells = _fan_out_cells(data, ep["id"], path, params, candidate,
+                                                include_endpoint_level=False)
                     _cov._recount(data)
                     _cov._save(data)
                 upgraded = _upgrade_candidate_if_confirmed(data, ep, candidate)

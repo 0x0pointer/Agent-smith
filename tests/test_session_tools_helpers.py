@@ -1650,7 +1650,7 @@ def test_low_coverage_blocker_fires_below_floor_even_when_findings_rich():
 
 def test_low_coverage_blocker_passes_above_floor():
     cov = {"matrix": []}
-    assert _low_coverage_blocker(cov, total=100, addressed=50, pct=50.0) is None
+    assert _low_coverage_blocker(cov, total=100, addressed=90, pct=90.0) is None
 
 
 def test_low_coverage_floor_excludes_no_autocloser_types():

@@ -891,20 +891,21 @@ def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", ar
     }
 
 
-def test_low_coverage_floor_blocks_below_40():
-    """Below the 40% hard floor → blocks completion (matrix is the deliverable)."""
+def test_low_coverage_floor_blocks_below_85():
+    """Below the 85% hard floor → blocks completion (matrix is the deliverable). 50% worked —
+    which the old 40% floor let through — now blocks (the raised honest-coverage floor)."""
     from mcp_server.session_tools import _low_coverage_blocker
     cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    out = _low_coverage_blocker(cov, total=10, addressed=2, pct=20.0)
+    out = _low_coverage_blocker(cov, total=10, addressed=5, pct=50.0)
     assert out is not None and "SCAN NOT COMPLETE" in out
 
 
 def test_low_coverage_at_or_above_floor_passes():
-    """At or above the 40% floor → no block."""
+    """At or above the 85% floor → no block."""
     from mcp_server.session_tools import _low_coverage_blocker
     cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    assert _low_coverage_blocker(cov, total=10, addressed=4, pct=40.0) is None
-    assert _low_coverage_blocker(cov, total=10, addressed=6, pct=60.0) is None
+    assert _low_coverage_blocker(cov, total=100, addressed=85, pct=85.0) is None
+    assert _low_coverage_blocker(cov, total=100, addressed=95, pct=95.0) is None
 
 
 def test_low_coverage_blocker_raw_fires_regardless_of_findings():
