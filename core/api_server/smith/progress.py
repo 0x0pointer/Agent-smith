@@ -104,22 +104,45 @@ def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:
 
 
 def _autoresolve_go_deeper(n: int, pending: int) -> None:
-    """Non-blocking GO_DEEPER steer: the no-progress respawn run still has testable
-    coverage open, so keep going autonomously instead of pausing the operator with a
-    complete/abort/deeper question whose answer is obviously 'keep going'. Fail-soft."""
+    """Non-blocking GO-DEEPER steer: the no-progress respawn run isn't a dead end, so keep
+    going autonomously instead of pausing the operator with a question whose answer is
+    obviously 'keep going'. DEPTH-PRIMACY (2026-12-21): push WEAPONIZATION, not cell-closing
+    — the old message told the respawn to 'close the pending cells', the escape hatch a
+    stalling model games instead of turning a confirmed primitive into RCE. If a confirmed
+    foothold is unweaponized, hand back its concrete recipe; else push depth on the best
+    finding. Coverage is the last resort, never the headline. Fail-soft."""
+    try:
+        import json
+        from core.weaponization import next_recipe
+        data = json.loads(_api._FINDINGS_FILE.read_text())
+        if isinstance(data, list):
+            data = {"findings": data}
+        recipe = next_recipe(data)
+    except Exception:
+        recipe = None
+    if recipe:
+        message = (
+            f"[AUTONOMOUS] The last {n} respawns filed no new finding — but you have a CONFIRMED "
+            "foothold you never weaponized. That is your next move, NOT closing coverage cells:\n\n"
+            + recipe + "\n\nCall session(action='recovery') to re-orient, then execute it. If you "
+            "truly cannot weaponize it, record the attempt as a dismissed escalation_lead (with "
+            "the artifact) and move to the next confirmed finding."
+        )
+    else:
+        message = (
+            f"[AUTONOMOUS] The last {n} respawns filed no new finding. Do NOT fall back to closing "
+            "coverage cells for 'progress' — go DEEPER: call session(action='recovery'), take the "
+            "highest-value confirmed finding and push it to its terminal impact (RCE / data "
+            "exfiltration / account takeover), then chain into /post-exploit. Only once every "
+            f"confirmed finding is driven to its terminal should you test the {pending} pending "
+            "cell(s) with real probes. If something is blocked on operator-only input "
+            "(credentials / scope), record session(action='wishlist_add') and call "
+            "session(action='intervene') — otherwise keep testing."
+        )
     try:
         from core.steering import steering_queue, RESUME_TESTING
         steering_queue.add_directive(
-            code=RESUME_TESTING,
-            message=(
-                f"[AUTONOMOUS] The last {n} respawns closed no cells and filed no findings, "
-                f"but {pending} coverage cell(s) are still PENDING — that is testable work, "
-                "not a dead end. Resume and close them: call session(action='recovery'), then "
-                "test the pending cells (close each with its artifact_id). If every remaining "
-                "cell is genuinely blocked on something only the operator can provide "
-                "(credentials / scope), record it with session(action='wishlist_add') and call "
-                "session(action='intervene') — otherwise keep testing."
-            ),
+            code=RESUME_TESTING, message=message,
             priority="high", skill=None, trigger="NO_PROGRESS_GO_DEEPER",
         )
     except Exception:

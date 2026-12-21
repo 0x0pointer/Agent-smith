@@ -242,11 +242,20 @@ def _do_recovery():
         in_progress_cells = in_progress_cells[:max_cells]
 
     target = current.get("target", "")
+    # DEPTH-PRIMACY (2026-12-21): if a confirmed foothold is NOT yet weaponized to code exec,
+    # recovery hands back its concrete escalation recipe as the top action + next call — ahead
+    # of any pending-cell drain — so a recovered/compacted model escalates the primitive instead
+    # of falling back to coverage breadth. None when every confirmed foothold is already pursued.
+    try:
+        from core.weaponization import next_recipe
+        weaponize = next_recipe(data)
+    except Exception:
+        weaponize = None
     action_list = _build_action_list(
         integrity_warnings, in_progress_cells, pending_escalations,
-        resume_step, unsatisfied_gates,
+        resume_step, unsatisfied_gates, weaponize,
     )
-    next_call = _concrete_next_call(target, tools_run, in_progress_cells, pending_count, phase)
+    next_call = _concrete_next_call(target, tools_run, in_progress_cells, pending_count, phase, weaponize)
 
     result = _build_recovery_result(
         current, cov, data, extra_cells,

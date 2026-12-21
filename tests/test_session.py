@@ -891,31 +891,14 @@ def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", ar
     }
 
 
-def test_low_coverage_floor_blocks_below_85():
-    """Below the 85% hard floor → blocks completion (matrix is the deliverable). 50% worked —
-    which the old 40% floor let through — now blocks (the raised honest-coverage floor)."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    out = _low_coverage_blocker(cov, total=10, addressed=5, pct=50.0)
-    assert out is not None and "SCAN NOT COMPLETE" in out
-
-
-def test_low_coverage_at_or_above_floor_passes():
-    """At or above the 85% floor → no block."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    assert _low_coverage_blocker(cov, total=100, addressed=85, pct=85.0) is None
-    assert _low_coverage_blocker(cov, total=100, addressed=95, pct=95.0) is None
-
-
-def test_low_coverage_blocker_raw_fires_regardless_of_findings():
-    """The RAW blocker always fires below the floor (it is profile-blind by design).
-    Whether it is APPLIED is decided by its caller _coverage_blockers via the
-    profile's enforce_coverage flag — tested separately below."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    out = _low_coverage_blocker(cov, total=840, addressed=5, pct=0.6)
-    assert out is not None and "SCAN NOT COMPLETE" in out
+def test_coverage_floor_decoupled_from_completion():
+    """DEPTH-PRIMACY (2026-12-21): the coverage-% floor no longer blocks completion.
+    _completeness_blockers must NOT emit a low-coverage 'SCAN NOT COMPLETE' message
+    even at near-zero coverage — matrix % is advisory, not a completion gate."""
+    from mcp_server.session_tools import _completeness_blockers
+    cov = {"matrix": [{"id": "c1", "status": "pending", "injection_type": "sqli"}]}
+    out = _completeness_blockers(cov, data={})
+    assert not any("SCAN NOT COMPLETE" in b for b in out)
 
 
 def _low_cov_matrix():
@@ -926,14 +909,16 @@ def _low_cov_matrix():
     }
 
 
-def test_coverage_blockers_floor_enforced_for_full_profile(monkeypatch):
-    """enforce_coverage=True (full / capable cloud model): low coverage hard-blocks
-    completion — the matrix is the deliverable and the model can work it."""
+def test_coverage_blockers_no_floor_even_for_full_profile(monkeypatch):
+    """DEPTH-PRIMACY (2026-12-21): even on enforce_coverage=True (full / cloud), low
+    coverage no longer hard-blocks completion — the cell-% floor was removed as an
+    escape hatch. The matrix % is advisory; completion is driven by depth + findings-
+    mapped + integrity, not by how many cells are closed."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": True})
     from mcp_server.session_tools import _coverage_blockers
     blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert any("SCAN NOT COMPLETE" in b for b in blockers)
+    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
 
 
 def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):

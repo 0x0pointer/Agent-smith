@@ -56,6 +56,7 @@ from .checks_skills import (
     _check_no_spider_after_httpx,
     _check_post_exploit_depth,
     _check_stuck_retrieval_escalation,
+    _check_weaponization_depth,
 )
 
 _log = logging.getLogger(__name__)
@@ -108,6 +109,9 @@ _CHECKS: list[tuple] = [
     # the escalation path it never takes on its own. Delivery is instruction-based
     # today; see design note re: harness-side injection.
     (_check_stuck_retrieval_escalation, ("entries", "findings_data", "session_data", "coverage_data")),
+    # DEPTH CHAIN (pre-RCE): a confirmed foothold is not yet weaponized → hand the concrete
+    # escalation recipe, ahead of breadth skills. Bridges the gap before post_exploit_rce opens.
+    (_check_weaponization_depth,   ("findings_data", "session_data")),
     # Deep post-exploitation: RCE→shell, container escape, real lateral movement
     (_check_post_exploit_depth,    ("session_data",)),
     # Reverse-shell with a placeholder LHOST → point at OOB / operator listener / documented dead-end

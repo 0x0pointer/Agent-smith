@@ -209,7 +209,7 @@ def test_floor_view_excludes_candidate_cells():
     from mcp_server.session_tools import coverage_gates as cg
     # 2 confirmed cells (both addressed) + 8 candidate cells (all pending). The raw
     # pct is 2/10 = 20%, but over CONFIRMED cells it is 2/2 = 100% — the candidates are
-    # excluded so they can neither deflate the figure nor wedge the (85%) floor.
+    # excluded from the advisory closeable-% so they can't deflate the figure.
     matrix = (
         [{"injection_type": "sqli", "status": "tested_clean"},
          {"injection_type": "xss", "status": "tested_clean"}]
@@ -220,4 +220,3 @@ def test_floor_view_excludes_candidate_cells():
     total, addressed = len(matrix), 2
     f_total, f_addr, f_pct = cg._floor_view(cov_data, total, addressed)
     assert f_total == 2 and f_addr == 2 and f_pct == 100.0
-    assert cg._low_coverage_blocker(cov_data, total, addressed, addressed / total * 100) is None

@@ -3,19 +3,17 @@ import mcp_server.session_tools as _st
 from .integrity_gates import _integrity_blockers
 
 
-# Coverage gating threshold (percent of CLOSEABLE cells addressed — the floor view below
-# excludes no-autocloser + candidate cells). Raised 40 → 85 (operator decision, 2026-12-20:
-# "honest autonomous gates — a run should be near 85% matrix before it can finish"). Below it,
-# _low_coverage_blocker keeps the model working the matrix instead of finishing on a thin
-# surface. It is NOT a hard wall that can wedge — two backstops sit above it: the completion
-# HOLD (an operator-attended run pauses for sign-off once saturated, so the human can approve
-# remaining gaps — see complete._completion_held_for_operator) and the stuck-completion HIR
-# (_MAX_COMPLETE_ATTEMPTS, which fires when the model genuinely cannot reach the floor). The
-# closure-INTEGRITY guards (artifact-backed / auth-blocked / mass-reuse rejection) still reject
-# the canned-payload treadmill that gaming a high floor used to produce (one HTTP request reused
-# to "close" 36 cells). Only enforced on the enforce_coverage profile; local/medium/small stay
-# findings-driven.
-_COVERAGE_FLOOR_PCT = 85
+# DEPTH-PRIMACY (2026-12-21): the coverage-% FLOOR no longer blocks completion, on ANY
+# profile. Measured evidence (same-target old-vs-new, local model): a cell-% completion
+# requirement is an ESCAPE HATCH — when the model stalls on the hard weaponization step it
+# "makes progress" by closing hundreds of cells (609 distinct probes burned to close 653
+# cells in one run) instead of turning a confirmed SQLi/console/SSRF primitive into RCE. The
+# matrix is now a REPORT of what was tested (its % stays visible in session(status)/recovery
+# via _floor_view below and meta.addressed/total), not a gate the model games to satisfy.
+# What STILL gates completion: findings-mapped (_findings_mapped_blocker — reflect what you
+# exploited), the closure-INTEGRITY guards (_integrity_blockers — artifact-backed / not
+# auth-blocked / no mass-reuse), empty-matrix / under-registered advisories, the depth/foothold
+# phase logic, and the operator completion HOLD. The prior 40→85 floor raise was reverted here.
 
 # Cross-cutting cell types that are fanned out for EVERY endpoint (taxonomy.py)
 # but have NO automated closer anywhere — not the injection sweep (sweep.py) nor
@@ -60,49 +58,6 @@ def _floor_view(cov: dict, total: int, addressed: int) -> tuple[int, int, float]
     c_pct = (c_addr / c_total * 100) if c_total else 100.0
     return c_total, c_addr, c_pct
 
-
-def _low_coverage_blocker(cov: dict, total: int, addressed: int, pct: float) -> str | None:
-    """Block completion while the coverage matrix is substantially unworked.
-
-    The matrix IS the deliverable — testing every endpoint/param is the job, and
-    finding bugs happens *while* working it. So a scan does NOT 'complete' just
-    because it found vulnerabilities; it completes when the matrix is worked (or a
-    human approves the remaining gaps via the stuck-completion HIR). Fires below
-    _COVERAGE_FLOOR_PCT; the caller skips it for CTF runs.
-
-    This deliberately fires even for findings-rich scans (the old waiver let a scan
-    'finish' at 5/840) and for every model profile (the floor was dormant for all).
-    Anti-grind: it fires at COMPLETION — after the exploitation passes — so the
-    model exploits first, then covers the rest with REAL probes; the honesty guards
-    reject artifact-less / auth-blocked / mass-reused closures, and the message
-    drives the next batch instead of inviting bulk not_applicable. The
-    stuck-completion HIR (_MAX_COMPLETE_ATTEMPTS) is the safety valve when the model
-    genuinely can't reach the floor, so this can't hard-stall.
-    """
-    # Judge the floor over the cells the automated closers can actually drive to
-    # done — not the auto-fanned manual-only cross-cutting cells that inflate the
-    # denominator into an unreachable wall.
-    f_total, f_addr, f_pct = _floor_view(cov, total, addressed)
-    if f_pct >= _COVERAGE_FLOOR_PCT:
-        return None
-    pending = sum(1 for c in cov.get("matrix", [])
-                  if c.get("status", "pending") == "pending" and not c.get("candidate"))
-    return (
-        f"SCAN NOT COMPLETE — the coverage matrix is the deliverable and it is only {f_pct:.0f}% worked "
-        f"({f_addr}/{f_total} closeable cells; {pending} still untested). Working the matrix IS the "
-        f"remaining job, not optional bookkeeping — you do NOT finish by finding some bugs while most "
-        f"cells are untested. Close cells FAST with the mechanized closers, not one-by-one: "
-        f"(1) report(action='coverage', data={{type:'sweep', max_cells:60}}) repeatedly — it probes + "
-        f"auto-closes pending injection cells (sqli/xss/ssti/cmdi/traversal) and hands you oracle-"
-        f"positive candidates to confirm+file; (2) report(action='coverage', data={{type:'auto_"
-        f"crosscutting'}}) to bulk-close app-wide CORS / security-header / CSRF / cache cells in one "
-        f"call. For what remains, report(action='coverage', data={{type:'next_batch'}}) → test with "
-        f"REAL probes (sqlmap / nuclei / targeted payloads — never canned filler) → close via "
-        f"report(action='coverage', data={{type:'bulk_tested', updates:[...]}}). Mark a cell "
-        f"not_applicable ONLY when the injection type is genuinely irrelevant to that param (with a "
-        f"specific reason) — do NOT bulk-N/A to clear the count. Keep working the matrix; if you are "
-        f"genuinely blocked the scan will pause for a human to approve the gaps."
-    )
 
 def _rich_exploitation(data: dict | None) -> bool:
     """True when the scan has found substantial real issues — used to waive the
@@ -167,17 +122,16 @@ def _findings_mapped_blocker(cov: dict, data: dict | None) -> str | None:
     )
 
 
-def _completeness_blockers(
-    cov: dict, data: dict | None, total: int, addressed: int, pct: float,
-) -> list[str]:
-    """The two coverage-COMPLETENESS gates (low-coverage floor + findings-mapped) —
-    they demand the model work MORE of the matrix. The caller applies the
-    enforce_coverage profile guard + CTF bypass; for local (medium/small) profiles
-    these never run, so the scan completes on findings like V1.0.2."""
+def _completeness_blockers(cov: dict, data: dict | None) -> list[str]:
+    """Coverage-COMPLETENESS gate: findings-mapped ONLY.
+
+    The low-coverage % FLOOR was removed from completion (2026-12-21, depth-primacy —
+    see the module header): a cell-% requirement is an escape hatch a stalling model
+    games by closing cells instead of weaponizing a confirmed primitive. What remains
+    is findings-mapped — reflect the injection findings you actually confirmed as
+    vulnerable cells — which is cheap (one cell per finding) and never drives breadth
+    busywork. Still profile-gated + CTF-bypassed by the caller."""
     out: list[str] = []
-    low_cov = _low_coverage_blocker(cov, total, addressed, pct)
-    if low_cov:
-        out.append(low_cov)
     mapped = _findings_mapped_blocker(cov, data)
     if mapped:
         out.append(mapped)
@@ -237,24 +191,18 @@ def _coverage_blockers(cov: dict, data: dict | None = None, ctf_mode: bool = Fal
     # Use the pre-computed "addressed" counter from _recount(); fall back to the sum for
     # matrices written before this field existed.
     addressed = meta.get("addressed", meta.get("tested", 0) + meta.get("not_applicable", 0))
-    pct = (addressed / total) * 100
 
-    # Coverage-COMPLETENESS gates (low-coverage floor + findings-mapped) demand the
-    # model work MORE of the matrix. They are profile-gated via enforce_coverage:
-    # ON for full (a capable cloud model can work a 700-cell matrix), OFF for
-    # medium/small. A local model has no in-loop injection-sweep tooling to honestly
-    # close hundreds of cells, so a hard floor against an auto-fanned 700-cell matrix
-    # just forces gaming (false tested_clean on 500s) and then a HIR_NO_PROGRESS
-    # stall — V1.0.2 ran the local model coverage-dormant and it completed cleanly on
-    # findings. Flip medium→enforce_coverage once the automated endpoint_sweep lands.
-    # The current coverage % stays visible in session(status)/recovery, so the gap is
-    # still surfaced as an advisory. The closure-INTEGRITY guards below
-    # (artifact-backed, suspect-N/A, skipped-no-evidence) stay on for EVERY profile.
+    # Coverage-COMPLETENESS gate (findings-mapped only — the low-coverage % floor was
+    # removed from completion, see module header). Still profile-gated via
+    # enforce_coverage so CTF/local runs stay findings-driven. The coverage % stays
+    # visible in session(status)/recovery as an advisory (meta.addressed/total,
+    # _floor_view). The closure-INTEGRITY guards below (artifact-backed, suspect-N/A,
+    # skipped-no-evidence) stay on for EVERY profile.
     from mcp_server.scan_engine.budget import get_profile
     enforce_cov = bool(get_profile().get("enforce_coverage", True))
 
     if enforce_cov and not ctf_mode:
-        blockers.extend(_completeness_blockers(cov, data, total, addressed, pct))
+        blockers.extend(_completeness_blockers(cov, data))
 
     blockers.extend(_integrity_blockers(cov.get("matrix", []), enforce_cov, ctf_mode))
     under_blocker = _underregistered_endpoints_blocker(cov, enforce_cov and not ctf_mode)

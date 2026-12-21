@@ -256,10 +256,19 @@ def _pending_cell_count(workdir: str) -> int:
     return _count_pending_cells(cov.get("matrix", cov) if isinstance(cov, dict) else cov)
 
 
-def _steer_stalled_deeper(run_id: str, pending: int, findings_n: int, cells_n: int) -> bool:
-    """Inject a run-scoped GO_DEEPER steer for an alive-but-output-frozen worker that still
-    has open coverage, so it keeps going instead of pausing the operator. The run's MCP
-    server delivers the directive on the worker's next tool call. Returns True if queued.
+def _steer_stalled_deeper(run_id: str, workdir: str, pending: int,
+                          findings_n: int, cells_n: int) -> bool:
+    """Inject a run-scoped GO-DEEPER steer for an alive-but-output-frozen worker, so it keeps
+    going instead of pausing the operator. The run's MCP server delivers the directive on the
+    worker's next tool call. Returns True if queued.
+
+    DEPTH-PRIMACY (2026-12-21): this steer must push WEAPONIZATION, never breadth. The old
+    message told a stalled worker the "fastest progress" was report(coverage, sweep) to close
+    cells — the exact escape hatch that let a model make cell-closing "progress" instead of
+    turning a confirmed primitive into RCE (measured: 609 probes burned on 653 cells, 0
+    COPY-TO-PROGRAM attempts). So: if there is a CONFIRMED-but-unweaponized foothold, hand back
+    the concrete weaponization recipe; otherwise push depth on the highest-value finding. Coverage
+    is a LAST resort, never the headline and never "fastest".
 
     force=True so each new stall window SUPERSEDES the prior steer (one active directive,
     not a growing pile). Fail-soft: any error returns False and the caller pauses as before.
@@ -268,17 +277,33 @@ def _steer_stalled_deeper(run_id: str, pending: int, findings_n: int, cells_n: i
         from core.steering import steering_queue, RESUME_TESTING
     except Exception:
         return False
-    msg = (
-        f"[AUTONOMOUS] You've kept making tool calls but filed no new finding and closed no "
-        f"new coverage cell (held at {findings_n} findings / {cells_n} addressed), yet "
-        f"{pending} cell(s) are still PENDING — that is testable work, not a dead end, so do "
-        "NOT stop or wait for the operator. Close the open cells: fastest is "
-        "report(action='coverage', type='sweep') to server-probe and auto-close the injection "
-        "cells, then test the rest and close each with its artifact_id. If a cell is genuinely "
-        "blocked on operator-only input (credentials/scope), record it with "
-        "session(action='wishlist_add') and move on. Use session(action='intervene') only if "
-        "you truly cannot proceed without a human."
-    )
+    try:
+        from core.weaponization import next_recipe_from_workdir
+        recipe = next_recipe_from_workdir(workdir)
+    except Exception:
+        recipe = None
+    if recipe:
+        msg = (
+            "[AUTONOMOUS] Output stalled — but you are sitting on a CONFIRMED foothold you have "
+            "NOT weaponized. That, not coverage, is your next move. Do NOT fall back to closing "
+            "cells for 'progress':\n\n" + recipe + "\n\nIf you genuinely cannot weaponize it, "
+            "record the attempt as a dismissed escalation_lead (with the artifact of what you "
+            "tried) and move to the next confirmed finding. Only if NO confirmed finding remains "
+            "unexploited should you test a still-pending cell — with a REAL probe, never canned "
+            "filler. Use session(action='intervene') only if you truly cannot proceed."
+        )
+    else:
+        msg = (
+            f"[AUTONOMOUS] Output stalled (held at {findings_n} findings / {cells_n} addressed) "
+            "with no new finding. Do NOT stop and do NOT fall back to closing coverage cells for "
+            "'progress' — breadth is not the goal. Go DEEPER: take the highest-value confirmed "
+            "finding and push it to its terminal impact (RCE / data exfiltration / account "
+            "takeover), then chain into /post-exploit. Only once every confirmed finding is driven "
+            f"to its terminal should you test remaining pending cells ({pending} open) with real "
+            "probes. If a cell is blocked on operator-only input (credentials/scope), record "
+            "session(action='wishlist_add') and move on; use session(action='intervene') only if "
+            "you truly cannot proceed without a human."
+        )
     try:
         return bool(steering_queue.add_directive(
             code=RESUME_TESTING, message=msg, priority="high", skill=None,
@@ -791,7 +816,7 @@ def _maybe_pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
         # going"). First preference: STEER the alive worker back to the open cells while the
         # budget lasts (its MCP server injects the GO_DEEPER directive on the next tool call).
         steers = int(state.get("stall_steers") or 0)
-        if steers < _STALL_MAX_STEERS and _steer_stalled_deeper(run_id, pending, findings_n, cells_n):
+        if steers < _STALL_MAX_STEERS and _steer_stalled_deeper(run_id, workdir, pending, findings_n, cells_n):
             state["stall_steers"] = steers + 1
             state["last_output_ts"] = now         # rebase the stall window for the next cycle
             _log.info("supervisor: steered stalled run %s GO_DEEPER (%d pending cells, "

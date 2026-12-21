@@ -275,10 +275,15 @@ def _deep_pivot_next_call() -> str | None:
 
 
 def _concrete_next_call(target: str, tools_run: set, in_progress: list, pending_count: int,
-                        phase: str = "exploit") -> str:
+                        phase: str = "exploit", weaponize: str | None = None) -> str:
     """Return a single concrete tool call string the model should execute next — PHASE-AWARE:
     in Phase A it hands back the deep hunt (never 'burn cells'); Phase B drains the matrix;
-    Phase C composes. This is what stops compaction from resetting the model to breadth."""
+    Phase C composes. This is what stops compaction from resetting the model to breadth.
+
+    DEPTH-PRIMACY (2026-12-21): ``weaponize`` (a concrete recipe from core.weaponization when a
+    confirmed foothold is unweaponized) takes priority over the pending-cell drain in EVERY
+    phase except an explicit in-progress cell — a recovered model must escalate a confirmed
+    primitive to RCE before it falls back to coverage breadth."""
     from core.session import phases as _phases
     if in_progress:
         cell = in_progress[0]
@@ -307,6 +312,13 @@ def _concrete_next_call(target: str, tools_run: set, in_progress: list, pending_
         return f"scan(tool='spider', target='{target}')"
     if "nuclei" not in tools_run:
         return f"scan(tool='nuclei', target='{target}')"
+    # DEPTH-PRIMACY: a CONFIRMED-but-unweaponized foothold outranks both the generic Phase-A
+    # hunt and the Phase-B cell drain — escalate the primitive to RCE first, in any phase.
+    if weaponize:
+        return (
+            "WEAPONIZE the confirmed foothold before any coverage work — this is your next "
+            "action:\n" + weaponize
+        )
     # PHASE A: hunt deep, never breadth cell-burning (the matrix isn't built yet).
     if phase == _phases.EXPLOIT:
         return _exploit_hunt_call()
@@ -369,9 +381,15 @@ def _build_action_list(
     pending_escalations: list[dict],
     resume_step: str,
     unsatisfied_gates: list[dict] | None = None,
+    weaponize: str | None = None,
 ) -> list[str]:
     """Build prioritized action list for recovery."""
     actions: list[str] = []
+
+    # DEPTH-PRIMACY: a confirmed-but-unweaponized foothold is the top action — above gates,
+    # above coverage — because escalating a primitive to RCE is the deliverable breadth isn't.
+    if weaponize:
+        actions.append("WEAPONIZE a confirmed foothold to code execution — " + weaponize)
 
     # Gates are highest priority — they block completion
     for gate in (unsatisfied_gates or []):

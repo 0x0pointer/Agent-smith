@@ -184,6 +184,43 @@ def _check_core_skill_chain(entries: list[dict], session_data: dict,
     return alerts
 
 
+def _check_weaponization_depth(findings_data: dict, session_data: dict) -> list[dict]:
+    """Chain-into-weaponization check (2026-12-21, depth-primacy). The enforced skill chain
+    pushes breadth (web-exploit → param-fuzz → business-logic); the DEEP chain that made the
+    old version's depth — turn a confirmed foothold into code execution, then /post-exploit —
+    was never a mandatory link. _check_post_exploit_depth only fires AFTER an RCE finding opens
+    its gate, so a model that confirms SQLi/SSTI/etc. and stops at it (the measured failure: 0
+    COPY-TO-PROGRAM attempts on confirmed SQLi) gets no chain nudge at all. This bridges that
+    gap: while a confirmed foothold is NOT yet weaponized, surface the concrete escalation recipe
+    as a non-blocking chain directive. Deduped (one directive at a time); goes quiet the moment
+    the primitive is weaponized (a code-exec chain / dismissed lead) or already filed as RCE."""
+    try:
+        from core.weaponization import next_recipe
+        recipe = next_recipe(findings_data)
+    except Exception:
+        recipe = None
+    if not recipe:
+        return []
+    alerts = [{
+        "code": "FOOTHOLD_UNWEAPONIZED", "urgency": "high", "blocking": False,
+        "message": ("A confirmed foothold is NOT yet weaponized to code execution — escalate it "
+                    "before coverage/breadth work. " + recipe.split("\n", 1)[0]),
+    }]
+    try:
+        if not _qa._has_pending_directives():
+            from core.steering import steering_queue, CHAIN_REQUIRED
+            steering_queue.add_directive(
+                code=CHAIN_REQUIRED,
+                message=("DEPTH CHAIN — you have a CONFIRMED foothold you have not weaponized. "
+                         "Escalating it to code execution is the next link in the chain, ahead of "
+                         "any coverage/breadth skill:\n" + recipe),
+                priority="high", skill=None, trigger="FOOTHOLD_UNWEAPONIZED",
+            )
+    except Exception:
+        pass
+    return alerts
+
+
 def _check_post_exploit_depth(session_data: dict) -> list[dict]:
     """Once a confirmed RCE / container / internal-reachability gate has opened, nudge
     the DEEP post-exploitation skills that turn 'command execution proven' into a real
@@ -551,6 +588,21 @@ def _check_stuck_retrieval_escalation(
         except Exception:
             defense_table = ""
 
+    # DEPTH-PRIMACY (2026-12-21): if the stall is sitting on a CONFIRMED-but-unweaponized
+    # foothold, the fix is not abstract retrieval — it's the concrete escalation of THAT
+    # primitive. Lead the STUCK message with the exact weaponization recipe; the retrieval
+    # escalation stays as the fallback for when no confirmed foothold is open.
+    try:
+        from core.weaponization import next_recipe
+        _weap = next_recipe({"findings": findings})
+    except Exception:
+        _weap = None
+    _weap_lead = (
+        "You are STUCK but you hold a CONFIRMED foothold you have NOT weaponized — escalate "
+        "THAT first, it is the highest-value move:\n" + _weap + "\n\nIf you have genuinely "
+        "already tried it, then escalate via RETRIEVAL:\n"
+    ) if _weap else "Before continuing or completing, escalate via RETRIEVAL:\n"
+
     from core.steering import steering_queue, CHAIN_REQUIRED
     # force=True: the queue dedups on code+skill, and STUCK shares CHAIN_REQUIRED +
     # the area's skill with the MISSING_* chain directives — without force, a pending
@@ -562,7 +614,7 @@ def _check_stuck_retrieval_escalation(
         code=CHAIN_REQUIRED,
         message=(
             f"STUCK: ~{idle_min}min with no new finding on this {area['area']} target and no flag — "
-            f"you are repeating attempts. Before continuing or completing, escalate via RETRIEVAL:\n"
+            f"you are repeating attempts. {_weap_lead}"
             f"1) STUDY THE TECHNIQUE (do not just paste payloads): call session(action='set_skill', "
             f"options={{skill:'{skill}', reason:'stuck - retrieval escalation'}}). Understand HOW and "
             f"WHY the technique works, then ADAPT it to THIS target ({area['adapt']}) and execute — "

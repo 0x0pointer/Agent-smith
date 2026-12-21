@@ -76,8 +76,7 @@ from .integrity_gates import (
     _suspect_na_cells,
 )
 from .coverage_gates import (
-    _COVERAGE_FLOOR_PCT,
-    _low_coverage_blocker,
+    _floor_view,
     _rich_exploitation,
     _CROSSCUTTING_CELL_TYPES,
     _INJECTION_FINDING_KEYWORDS,

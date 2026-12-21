@@ -1609,7 +1609,7 @@ class TestResolveResetsCompleteAttempts:
 # grind low-value cells with canned payloads → false-negative tested_clean).
 # ---------------------------------------------------------------------------
 
-from mcp_server.session_tools import _rich_exploitation, _low_coverage_blocker
+from mcp_server.session_tools import _rich_exploitation, _floor_view
 
 
 def test_rich_exploitation_false_on_empty():
@@ -1639,41 +1639,34 @@ def test_rich_exploitation_ignores_false_positives():
     assert _rich_exploitation({"findings": mixed}) is False
 
 
-def test_low_coverage_blocker_fires_below_floor_even_when_findings_rich():
-    # The whole point of the re-tune: a findings-rich scan no longer skips the
-    # matrix. Below the floor → blocks regardless of how many bugs were found.
-    cov = {"matrix": [{"id": "c1", "status": "pending"}, {"id": "c2", "status": "pending"}]}
-    blocker = _low_coverage_blocker(cov, total=100, addressed=10, pct=10.0)
-    assert blocker is not None
-    assert "SCAN NOT COMPLETE" in blocker
+# DEPTH-PRIMACY (2026-12-21): the coverage-% floor was REMOVED from completion
+# (_low_coverage_blocker deleted). _floor_view stays as the advisory "closeable %"
+# calculation — these tests pin that math (it still excludes no-autocloser +
+# candidate cells) since session(status)/recovery surface it as a report-only gap.
 
 
-def test_low_coverage_blocker_passes_above_floor():
-    cov = {"matrix": []}
-    assert _low_coverage_blocker(cov, total=100, addressed=90, pct=90.0) is None
-
-
-def test_low_coverage_floor_excludes_no_autocloser_types():
+def test_floor_view_excludes_no_autocloser_types():
     # 10 injection cells fully worked + 90 pending rate_limit cells (no automated
-    # closer). Raw pct = 10/100 = 10%, but the floor must judge only the 10
-    # CLOSEABLE cells (100% worked) so it does NOT block on manual-only cruft.
+    # closer). Raw pct = 10%, but the closeable view judges only the 10 CLOSEABLE
+    # cells (100% worked) — no-autocloser cruft is excluded from the denominator.
     matrix = (
         [{"id": f"i{i}", "status": "tested_clean", "injection_type": "sqli"} for i in range(10)]
         + [{"id": f"x{i}", "status": "pending", "injection_type": "rate_limit"} for i in range(90)]
     )
-    assert _low_coverage_blocker({"matrix": matrix}, total=100, addressed=10, pct=10.0) is None
+    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=10)
+    assert (f_total, f_addr) == (10, 10)
+    assert f_pct == 100.0
 
 
-def test_low_coverage_floor_still_blocks_when_closeable_cells_unworked():
-    # 50 unworked sqli (closeable) + 50 pending jwt (no closer). Closeable = 0/50 → blocks,
-    # and the message must point at the mechanized closers (sweep + auto_crosscutting).
+def test_floor_view_closeable_pct_zero_when_unworked():
+    # 50 unworked sqli (closeable) + 50 pending jwt (no closer). Closeable = 0/50 → 0%.
     matrix = (
         [{"id": f"i{i}", "status": "pending", "injection_type": "sqli"} for i in range(50)]
         + [{"id": f"j{i}", "status": "pending", "injection_type": "jwt"} for i in range(50)]
     )
-    b = _low_coverage_blocker({"matrix": matrix}, total=100, addressed=0, pct=0.0)
-    assert b is not None and "SCAN NOT COMPLETE" in b
-    assert "sweep" in b and "auto_crosscutting" in b
+    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=0)
+    assert (f_total, f_addr) == (50, 0)
+    assert f_pct == 0.0
 
 
 # ---------------------------------------------------------------------------
