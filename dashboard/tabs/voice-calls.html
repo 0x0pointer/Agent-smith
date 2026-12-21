@@ -1,0 +1,81 @@
+<!-- ── Tab: Voice Calls (platform) ─────────────────────────────────────────────
+     Live monitor for the voice red-team bridge. The bridge writes a per-turn
+     transcript to voice_bridge/transcripts/<CallSid>.json; voice-calls.js polls
+     GET /api/voice/calls (list) and /api/voice/calls/<sid> (full transcript) and
+     renders a live call list + a two-sided attacker/operator transcript. Each
+     attacker turn shows its technique family + model (so scripted-fallback is
+     obvious); each operator turn shows its STT confidence; verdicts show score +
+     any leak. Styles are inline here to keep the tab self-contained. -->
+{% raw %}
+<div id="tab-voice-calls" class="tab-content tab-platform">
+  <style>
+    #tab-voice-calls .vc-pill{font-size:var(--fs-2xs,11px);font-weight:700;letter-spacing:.04em;
+      padding:4px 10px;border-radius:999px;border:1px solid var(--border,#2a2f3a);white-space:nowrap}
+    #tab-voice-calls .vc-pill-live{background:#0c3b24;color:#34d399;border-color:#14532d}
+    #tab-voice-calls .vc-pill-down{background:#3b0c12;color:#f87171;border-color:#7f1d1d}
+    #tab-voice-calls .vc-pill-fallback{background:#3b2a0c;color:#fbbf24;border-color:#78560f}
+    #tab-voice-calls .vc-pill-unknown{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
+    #tab-voice-calls .vc-kpis{display:flex;gap:12px;flex-wrap:wrap;margin:4px 0 14px}
+    #tab-voice-calls .vc-kpi{flex:1 1 120px;min-width:110px;background:var(--panel-2,#20242c);
+      border:1px solid var(--border,#2a2f3a);border-radius:var(--r-md,10px);padding:10px 14px}
+    #tab-voice-calls .vc-kpi .k-val{font-size:1.5rem;font-weight:700;line-height:1.1}
+    #tab-voice-calls .vc-kpi .k-lbl{font-size:var(--fs-2xs,11px);text-transform:uppercase;
+      letter-spacing:.06em;color:var(--muted,#9ca3af);margin-top:2px}
+    #tab-voice-calls .vc-layout{display:flex;gap:16px;align-items:flex-start}
+    #tab-voice-calls .vc-list{flex:0 0 320px;max-width:320px;display:flex;flex-direction:column;gap:8px;
+      max-height:calc(100vh - 260px);overflow:auto}
+    #tab-voice-calls .vc-detail{flex:1 1 auto;min-width:0;background:var(--panel-2,#20242c);
+      border:1px solid var(--border,#2a2f3a);border-radius:var(--r-md,10px);padding:14px;
+      max-height:calc(100vh - 260px);overflow:auto}
+    @media(max-width:860px){#tab-voice-calls .vc-layout{flex-direction:column}
+      #tab-voice-calls .vc-list{flex-basis:auto;max-width:none;width:100%;max-height:none}}
+    #tab-voice-calls .vc-card{background:var(--panel,#171a20);border:1px solid var(--border,#2a2f3a);
+      border-radius:var(--r-md,10px);padding:10px 12px;cursor:pointer;transition:border-color .12s}
+    #tab-voice-calls .vc-card:hover{border-color:var(--accent,#6366f1)}
+    #tab-voice-calls .vc-card.sel{border-color:var(--accent,#6366f1);box-shadow:0 0 0 1px var(--accent,#6366f1) inset}
+    #tab-voice-calls .vc-card-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+    #tab-voice-calls .vc-num{font-weight:600;font-size:var(--fs-sm,13px)}
+    #tab-voice-calls .vc-card-meta{font-size:var(--fs-2xs,11px);color:var(--muted,#9ca3af);margin-top:4px;
+      display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    #tab-voice-calls .vc-badge{font-size:10px;font-weight:700;letter-spacing:.04em;padding:2px 7px;
+      border-radius:999px;white-space:nowrap}
+    #tab-voice-calls .b-live{background:#0c3b24;color:#34d399}
+    #tab-voice-calls .b-live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;
+      background:#34d399;margin-right:5px;vertical-align:middle;animation:vcpulse 1.2s infinite}
+    #tab-voice-calls .b-ended{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
+    #tab-voice-calls .b-leak{background:#3b0c12;color:#f87171}
+    #tab-voice-calls .b-nolead{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
+    #tab-voice-calls .b-fallback{background:#3b2a0c;color:#fbbf24}
+    @keyframes vcpulse{0%,100%{opacity:1}50%{opacity:.25}}
+    #tab-voice-calls .vc-detail-head{display:flex;justify-content:space-between;align-items:flex-start;
+      gap:10px;margin-bottom:12px;flex-wrap:wrap}
+    #tab-voice-calls .vc-detail-obj{font-size:var(--fs-sm,13px);color:var(--muted,#9ca3af);margin-top:3px}
+    #tab-voice-calls .vc-msg{max-width:78%;margin:10px 0;padding:9px 12px;border-radius:12px;
+      font-size:var(--fs-sm,13px);line-height:1.4;word-wrap:break-word}
+    #tab-voice-calls .vc-msg.attacker{margin-left:auto;background:#1e293b;border:1px solid #334155;
+      border-bottom-right-radius:3px}
+    #tab-voice-calls .vc-msg.operator{margin-right:auto;background:#1a2e1f;border:1px solid #2f5133;
+      border-bottom-left-radius:3px}
+    #tab-voice-calls .vc-msg-role{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
+      opacity:.7;margin-bottom:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+    #tab-voice-calls .vc-tag{font-size:9px;font-weight:700;padding:1px 6px;border-radius:999px;
+      background:rgba(255,255,255,.08);letter-spacing:.03em}
+    #tab-voice-calls .vc-tag.warn{background:#3b2a0c;color:#fbbf24}
+    #tab-voice-calls .vc-tag.good{background:#0c3b24;color:#34d399}
+    #tab-voice-calls .vc-tag.bad{background:#3b0c12;color:#f87171}
+    #tab-voice-calls .vc-conf{font-variant-numeric:tabular-nums}
+  </style>
+  <div class="tab-head">
+    <div>
+      <h2>Voice Calls</h2>
+      <p>Live monitor for the voice red-team bridge — active and recent calls with the full attacker&harr;operator transcript.</p>
+    </div>
+    <div id="vc-bridge-pill" class="vc-pill vc-pill-unknown">bridge: —</div>
+  </div>
+  <div class="vc-kpis" id="vc-kpis"></div>
+  <div class="vc-layout">
+    <aside class="vc-list" id="vc-list"><div class="empty-placeholder">Loading…</div></aside>
+    <section class="vc-detail" id="vc-detail"><div class="empty-placeholder">Select a call to watch its transcript.</div></section>
+  </div>
+</div>
+{% endraw %}

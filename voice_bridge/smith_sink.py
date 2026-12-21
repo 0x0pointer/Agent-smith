@@ -39,6 +39,8 @@ def write(callsid: str, session: dict) -> Path:
     p = _path(callsid)
     doc = {
         "call_sid": callsid,
+        "from": session.get("from"),
+        "to": session.get("to"),
         "objective": session.get("objective"),
         "model": session.get("model"),
         "started": session.get("started"),

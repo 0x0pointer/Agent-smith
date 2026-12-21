@@ -117,6 +117,9 @@ async def incoming(request: Request):
         return Response(status_code=403)
     callsid = form.get("CallSid", "unknown")
     sessions[callsid] = _new_session()
+    # Capture the caller/callee numbers for the dashboard call monitor.
+    sessions[callsid]["from"] = form.get("From") or form.get("Caller") or ""
+    sessions[callsid]["to"] = form.get("To") or form.get("Called") or ""
     # Answer as the customer and let Operator deliver its opening line.
     return _xml(_gather("Hello?"))
 
@@ -131,6 +134,11 @@ async def turn(request: Request):
     confidence = form.get("Confidence")
 
     sess = sessions.setdefault(callsid, _new_session())
+    # Backfill caller/callee if this is the first request we saw for the call.
+    if not sess.get("from"):
+        sess["from"] = form.get("From") or form.get("Caller") or ""
+    if not sess.get("to"):
+        sess["to"] = form.get("To") or form.get("Called") or ""
 
     if speech:
         sess["history"].append({"role": "operator", "text": speech, "confidence": confidence})

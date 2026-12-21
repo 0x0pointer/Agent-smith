@@ -37,6 +37,7 @@ from . import scheduler_routes  # noqa: E402,F401
 from . import knowledge_routes  # noqa: E402,F401
 from . import fs_routes  # noqa: E402,F401
 from . import settings_routes  # noqa: E402,F401
+from . import voice_calls_routes  # noqa: E402,F401
 
 # Re-export handler functions for consumers/tests that import them by name.
 from .dashboard_routes import (  # noqa: E402,F401

@@ -94,6 +94,8 @@
   setInterval(() => { if (_activeTab === 'overview') pollOverview(); }, POLL_MS);
   setInterval(() => { if (_activeTab === 'activity') pollToolResults(); }, POLL_MS);
   setInterval(() => { if (_activeTab === 'world-model') pollWorldModel(); }, POLL_MS);
+  // Voice Calls monitor: refresh fast while the tab is open for a live feel.
+  setInterval(() => { if (_activeTab === 'voice-calls' && typeof pollVoiceCalls === 'function') pollVoiceCalls(); }, 2500);
 
   // Request browser notification permission on load
   _requestNotifPermission();
