@@ -90,6 +90,19 @@ _MAX_PER_RUN = _int_env("SMITH_SUPERVISOR_MAX_RESTARTS", 12)
 # Total recoveries of the SAME run before pausing for operator review, even when
 # marginal output progress keeps resetting the consecutive-futile counter.
 _MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", _MAX_PER_RUN)
+# How many times the TOTAL cap may be EXTENDED for a run that is still productive and
+# has coverage left to drain. A weak local model can need many respawns to work through
+# a large matrix (1865 cells on the live run), and hard-stopping it at the total ceiling
+# with 80% still pending throws the partial matrix away. Each extension grants another
+# _MAX_TOTAL_RESTARTS block, but ONLY while the run keeps making real output progress
+# (restarts low — the consecutive-futile counter resets on new findings/closed cells)
+# and pending cells remain; a wedged or fully-drained run still caps. Bounded, so nothing
+# is ever truly unlimited: effective ceiling = (extensions+1) * _MAX_TOTAL_RESTARTS.
+_MAX_TOTAL_EXTENSIONS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_EXTENSIONS", 3)
+# A run is "still productive" for the extension decision when its CONSECUTIVE-futile
+# count sits below this — real output progress (a closed cell / new finding) resets
+# `restarts` to 0, so a low value means it advanced in the recent cycle(s).
+_PRODUCTIVE_RESTARTS = _int_env("SMITH_SUPERVISOR_PRODUCTIVE_RESTARTS", max(1, _MAX_PER_RUN // 2))
 # How many times to re-prompt a REFUSED run with firmer framing before giving up on it.
 _MAX_REFUSAL_REPROMPTS = _int_env("SMITH_SUPERVISOR_MAX_REFUSAL_REPROMPTS", 1)
 # A run only counts as REFUSED when it exited having done almost nothing (it declined
@@ -464,7 +477,7 @@ def _save_state(repo, run_id: str, state: dict) -> None:
 # resume isn't throttled; progress-tracking keys are left so stall detection
 # keeps its baseline.
 _RECOVERY_RESET_KEYS = (
-    "restarts", "total_restarts", "refusal_reprompts",
+    "restarts", "total_restarts", "total_extensions", "refusal_reprompts",
     "last_action", "last_recovery_cap_ts", "last_restart_ts", "cap_out_sig",
 )
 
@@ -688,24 +701,60 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
         _save_state(repo, run_id, state)
         return None
 
-    return _recover(repo, run_id, state, label, alive, now)
+    return _recover(repo, run_id, state, label, alive, now, workdir)
+
+
+def _extend_total_budget(repo, run_id: str, state: dict, restarts: int, workdir: str) -> bool:
+    """Grant another total-recovery budget block to a run still draining its matrix.
+
+    Returns True when extended — the caller resets its LOCAL ``total_restarts`` to 0 and
+    continues recovering (the successful-resume path recomputes total_restarts from that
+    local, so leaving it at the ceiling would re-trip the cap and burn an extension every
+    tick). Returns False when the run should hard-stop at the total cap: a wedged run
+    (``restarts`` high — the consecutive counter only stays low while real output advances),
+    one with no pending coverage left to drain, or one that has used up its extensions.
+    Bounded by ``_MAX_TOTAL_EXTENSIONS`` so nothing recovers forever.
+    """
+    extensions = _state_int(state, "total_extensions")
+    pending = _pending_cell_count(workdir) if workdir else 0
+    if not (restarts < _PRODUCTIVE_RESTARTS and extensions < _MAX_TOTAL_EXTENSIONS and pending > 0):
+        return False
+    state["total_restarts"] = 0
+    state["total_extensions"] = extensions + 1
+    _save_state(repo, run_id, state)
+    _log.info(
+        "supervisor: %s total-recovery budget extended (%d/%d) — productive (restarts=%d) "
+        "with %d cells still pending; not hard-stopping.",
+        run_id, extensions + 1, _MAX_TOTAL_EXTENSIONS, restarts, pending,
+    )
+    return True
 
 
 def _recover(repo, run_id: str, state: dict, label: str,
-             alive: bool, now: float) -> dict | None:
+             alive: bool, now: float, workdir: str = "") -> dict | None:
     """Act on a non-WORKING classification, under the anti-thrash / cap guards."""
     restarts = _state_int(state, "restarts")
     total_restarts = _state_int(state, "total_restarts")
     if restarts >= _MAX_PER_RUN:
+        # Consecutive-futile cap: _MAX_PER_RUN recoveries in a row with NO output
+        # progress between them is a genuine wedge — hard-stop regardless of pending
+        # matrix (extending would only thrash). This stays a hard cap.
         return _pause_recovery_capped(
             repo, run_id, state, label, alive, now,
             cap_kind="consecutive", count=restarts, ceiling=_MAX_PER_RUN,
         )
     if total_restarts >= _MAX_TOTAL_RESTARTS:
-        return _pause_recovery_capped(
-            repo, run_id, state, label, alive, now,
-            cap_kind="total", count=total_restarts, ceiling=_MAX_TOTAL_RESTARTS,
-        )
+        # Total cap: don't throw away a run that is STILL productive and has matrix left
+        # to drain (the live run-40ceb65d bug — killed at the ceiling with 80% of 1865
+        # cells pending). Extend a bounded number of times while it keeps progressing;
+        # a wedged or fully-drained run still caps.
+        if _extend_total_budget(repo, run_id, state, restarts, workdir):
+            total_restarts = 0                  # fresh block; keep the local in step (see below)
+        else:
+            return _pause_recovery_capped(
+                repo, run_id, state, label, alive, now,
+                cap_kind="total", count=total_restarts, ceiling=_MAX_TOTAL_RESTARTS,
+            )
 
     if now - float(state.get("last_restart_ts") or 0) < _MIN_GAP_SECONDS:
         _save_state(repo, run_id, state)

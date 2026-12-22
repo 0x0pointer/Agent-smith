@@ -492,6 +492,13 @@ def _reject_single_cell_update(
     auth_reject = _validate_auth_response(artifact_id, status, cell)
     if auth_reject:
         return auth_reject
+    # Shallow-closure block: a 405 (wrong method bounced) / 429 (throttled) proves the
+    # payload never reached the app handler — not clean evidence for injection/jwt/race/
+    # rate_limit/bfla cells (method_tampering/rate_limit keep their own signal).
+    from core.coverage.validation import _validate_method_response
+    method_reject = _validate_method_response(artifact_id, status, cell)
+    if method_reject:
+        return method_reject
     # AI first-try-fallacy blocks: an LLM cell can't close off a bare http() probe,
     # and a `tested_clean` redteam run must meet a real attempt budget (issue #248).
     from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
@@ -636,6 +643,12 @@ def _reject_bulk_final_update(
     auth_reject = _validate_auth_response(artifact_id, st, cell)
     if auth_reject:
         return auth_reject
+    # Shallow-closure block: 405 (wrong method) / 429 (throttled) is not clean evidence
+    # for method/throttle-gated cells — the payload never reached the app handler.
+    from core.coverage.validation import _validate_method_response
+    method_reject = _validate_method_response(artifact_id, st, cell)
+    if method_reject:
+        return method_reject
     # AI first-try-fallacy blocks (issue #248): toolchain artifact + attempt budget.
     from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
     tool_reject = _validate_llm_toolchain(artifact_id, st, cell)

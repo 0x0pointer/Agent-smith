@@ -409,6 +409,79 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
     end.assert_called_once_with("run-total-cap", "stopped", "supervisor_recovery_cap")
 
 
+def _seed_pending_matrix(workdir: Path, pending: int, closed: int = 1) -> None:
+    """Coverage matrix with `pending` open cells (so _pending_cell_count > 0)."""
+    cells = {f"p{i}": {"status": "pending"} for i in range(pending)}
+    cells.update({f"c{i}": {"status": "vulnerable"} for i in range(closed)})
+    (workdir / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": cells}), encoding="utf-8")
+    (workdir / "findings.json").write_text(
+        json.dumps([{"id": f"f{i}"} for i in range(closed)]), encoding="utf-8")
+
+
+def test_total_cap_extends_for_productive_run_with_pending_matrix(repo, monkeypatch, tmp_path):
+    # run-40ceb65d bug: killed at the total ceiling with 80% of its matrix pending while
+    # still closing cells. A PRODUCTIVE run (restarts low) with pending coverage must be
+    # extended, not hard-stopped.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-ext")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=50)
+    repo.save_snapshot("run-ext", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0,                                   # productive: output reset it
+        "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": 0,
+        "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert not end.called                                # NOT hard-stopped
+    assert rr.called                                     # resumed to keep draining
+    assert action["action"] == "resumed"
+    st = repo.load_snapshot("run-ext", supervisor._SUP_SNAPSHOT)
+    assert st["total_extensions"] == 1
+    assert st["total_restarts"] == 1                     # reset to 0, then +1 for this resume
+
+
+def test_total_cap_stops_productive_run_when_matrix_drained(repo, monkeypatch, tmp_path):
+    # Productive but NO pending cells left → nothing to drain, so the total cap still stops it.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-drained")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=0, closed=5)   # fully addressed
+    repo.save_snapshot("run-drained", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": 0, "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert action["action"] == "capped"
+    assert not rr.called
+    end.assert_called_once_with("run-drained", "stopped", "supervisor_recovery_cap")
+
+
+def test_total_cap_stops_after_extensions_exhausted(repo, monkeypatch, tmp_path):
+    # Productive + pending, but all extensions already used → caps (bounded, never forever).
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-exhausted")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=50)
+    repo.save_snapshot("run-exhausted", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": supervisor._MAX_TOTAL_EXTENSIONS, "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, row, time.time())
+
+    assert not rr.called
+    end.assert_called_once_with("run-exhausted", "stopped", "supervisor_recovery_cap")
+
+
 def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap-gap")
     repo.save_snapshot(

@@ -250,6 +250,21 @@ AUTH_GATED_TYPES = {
     "mcp_command_injection", "mcp_intent_subversion", "mcp_context_oversharing",
 }
 
+# ── Cell types where an HTTP 405 is meaningless evidence of cleanliness. A 405
+# ("Method Not Allowed") means the probe used a method the endpoint rejects, so the
+# app's real handler never ran the test payload — closing `tested_clean` on it is a
+# shallow non-test (the live VulnBank runs closed jwt/race/rate_limit cells on
+# "PUT returns 405"). Extends AUTH_GATED_TYPES with the no-autocloser classes that
+# still require the endpoint's REAL method to be exercised. method_tampering is
+# DELIBERATELY EXCLUDED: a 405 is exactly its clean signal (the method was blocked).
+METHOD_GATED_TYPES = AUTH_GATED_TYPES | {"jwt", "race", "rate_limit", "bfla"}
+
+# ── Cell types where an HTTP 429 is meaningless evidence of cleanliness. A 429
+# ("Too Many Requests") means the probe was throttled before the app logic evaluated
+# it, so a refusal-by-throttle isn't proof the payload was filtered. rate_limit is
+# DELIBERATELY EXCLUDED: a 429 is exactly its clean signal (throttling works).
+THROTTLE_GATED_TYPES = frozenset(AUTH_GATED_TYPES)
+
 # Injection classes a probe can DISCRIMINATE — where a wrong not_applicable hides a
 # real bug (plan WS-A2). Marking one of these N/A is only honest when the class is
 # ruled out by an app-wide fact (na_basis="fact", from WS-A1) or the payload was

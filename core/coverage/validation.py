@@ -534,3 +534,69 @@ def _validate_auth_response(
         f"  4. THEN mark the cell based on the AUTHENTICATED response (2xx/4xx/5xx that is NOT 401/403).\n"
         f"Cell status remains in_progress."
     )
+
+
+# Cell types where a 405 (wrong method) / 429 (throttled) proves the test payload was
+# never evaluated by the app — see core.taxonomy. method_tampering(405) and
+# rate_limit(429) are the signal for those classes, so each is excluded from its set.
+_METHOD_GATED_TYPES = _tax.METHOD_GATED_TYPES
+_THROTTLE_GATED_TYPES = _tax.THROTTLE_GATED_TYPES
+
+
+def _validate_method_response(
+    artifact_id: str, status: str, cell: dict | None,
+) -> str:
+    """Reject tested_clean when the artifact's HTTP status proves the payload never ran.
+
+    Two shallow-closure patterns seen on the live VulnBank runs, both the transport
+    bouncing the request before the app's handler evaluated the test:
+
+    * **405 Method Not Allowed** — the probe used a method the endpoint rejects (e.g.
+      ``PUT /login`` → 405), so nothing was tested. jwt/race/rate_limit/bfla and every
+      injection class need the endpoint's REAL method exercised. ``method_tampering`` is
+      exempt — a 405 is exactly its clean signal.
+    * **429 Too Many Requests** — the probe was throttled before the app logic ran it, so
+      a "refusal" is the gateway's, not the app's. Injection/LLM classes need a real
+      (un-throttled) response. ``rate_limit`` is exempt — a 429 is exactly its signal.
+
+    Mirrors ``_validate_auth_response`` (the 401/403 case); same http_request-artifact
+    guard and fail-open-on-unreadable behaviour.
+    """
+    if status != "tested_clean" or not cell:
+        return ""
+    inj_type = cell.get("injection_type", "")
+    if inj_type not in _METHOD_GATED_TYPES and inj_type not in _THROTTLE_GATED_TYPES:
+        return ""
+    if not artifact_id.startswith("http_request_"):
+        return ""  # only http_request artifacts carry a comparable status
+    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
+    if not artifact_file.exists():
+        return ""  # _validate_artifact already handled a missing artifact
+    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+    try:
+        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
+            return ""
+        data = json.loads(artifact_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    rs = data.get("status")
+    if rs == 405 and inj_type in _METHOD_GATED_TYPES:
+        return (
+            f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "
+            f"artifact {artifact_id} shows HTTP 405 (Method Not Allowed). The probe used a "
+            f"method the endpoint rejects, so the app's handler NEVER ran your test — a 405 is "
+            f"not evidence the {inj_type} class is clean. Re-test with the method the endpoint "
+            f"actually accepts (the method it was registered with) and a payload specific to "
+            f"this cell, then close on THAT response. (A 405 only legitimately closes a "
+            f"method_tampering cell.) Cell stays in_progress."
+        )
+    if rs == 429 and inj_type in _THROTTLE_GATED_TYPES:
+        return (
+            f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "
+            f"artifact {artifact_id} shows HTTP 429 (Too Many Requests). The request was "
+            f"throttled before the app evaluated it, so this is the gateway refusing, not the "
+            f"app filtering your payload. Re-send under a request-rate throttle (or after the "
+            f"window resets) and close on a real (non-429) response. (A 429 only legitimately "
+            f"closes a rate_limit cell.) Cell stays in_progress."
+        )
+    return ""
