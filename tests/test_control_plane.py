@@ -1133,6 +1133,27 @@ def test_validate_agent_accepts_known_defaults_and_rejects_unknown():
         orchestrator._validate_agent({"model": "x" * 500})
 
 
+def test_validate_operator_gated():
+    assert orchestrator._validate_operator_gated({"operator_gated": True}) is True
+    assert orchestrator._validate_operator_gated({"operator_gated": False}) is False
+    assert orchestrator._validate_operator_gated({}) is False
+    assert orchestrator._validate_operator_gated("nope") is False
+
+
+def test_create_run_stores_operator_gated(monkeypatch, tmp_path):
+    _configure_db(monkeypatch, tmp_path)
+    with patch("subprocess.Popen", return_value=MagicMock(pid=4322)):
+        gated = orchestrator.create_run({
+            "target": "https://g.example", "depth": "recon", "operator_gated": True,
+        })
+        plain = orchestrator.create_run({
+            "target": "https://p.example", "depth": "recon",
+        })
+    repo = orchestrator._db.get_repository()
+    assert repo.load_snapshot(gated["run_id"], "session")["operator_gated"] is True
+    assert repo.load_snapshot(plain["run_id"], "session")["operator_gated"] is False
+
+
 def test_create_run_stores_and_surfaces_client_and_model(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):

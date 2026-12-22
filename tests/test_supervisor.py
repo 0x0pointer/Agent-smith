@@ -81,7 +81,7 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
 
     seed = seed_session_doc("run-adopt", "http://t.example", "danger",
                             client="opencode", model="prov/mdl", workdir=str(tmp_path),
-                            status="running",
+                            status="running", operator_gated=True,
                             source_instance={"name": "team-kb", "url": "http://127.0.0.1:8900"})
     seed["known_assets"]["endpoints"] = [{"path": "/admin"}]
     seed_id = seed["id"]
@@ -95,6 +95,7 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
     assert out["id"] == seed_id                                # kept the seed's identity
     assert out["known_assets"]["endpoints"] == [{"path": "/admin"}]
     assert out["client"] == "opencode" and out["model"] == "prov/mdl"
+    assert out["operator_gated"] is True                       # wizard phase-gating survives start()
     assert out["source_instance"] == {"name": "team-kb", "url": "http://127.0.0.1:8900"}
     assert "control_plane_seed" not in out                     # adopted → now a live doc
     assert out["limits"] == {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}

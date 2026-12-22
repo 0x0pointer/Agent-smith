@@ -419,7 +419,7 @@ def set_step(step: str) -> dict | None:
     return _sess._current
 
 
-def _phases_operator_gated() -> bool:
+def _phases_operator_gated(session: dict | None = None) -> bool:
     """Phases AUTO-ADVANCE A→B→C on GENUINE saturation by default — and this is the behavior PROVEN
     to drive these local models to full matrix coverage (the Dec-2026 runs that reached 100% matrix
     all advanced ``(auto/saturation)``; the operator-gated default that briefly shipped trapped
@@ -434,13 +434,18 @@ def _phases_operator_gated() -> bool:
     was a WEAKER predicate, since fixed) AND the Phase-B sweep that drains the matrix to ~100%.
 
     Operator control is preserved: the dashboard 'Advance phase' button / typed steer still advances
-    EARLY anytime (``advance_phase``). To HOLD a run in Phase A past saturation (an interactive
-    engagement where the human wants to keep hunting), set ``SMITH_OPERATOR_GATED_PHASES=1`` —
-    ``maybe_advance_phase()`` then becomes an advisory no-op and only the operator advances.
-    ``SMITH_AUTO_ADVANCE_PHASES`` is still honoured (now redundant with the default)."""
+    EARLY anytime (``advance_phase``). To HOLD a run past saturation (an interactive engagement where
+    the human wants to keep hunting), gate it in EITHER of two ways, checked here in order:
+      1. PER-SCAN: the New-scan wizard's "Operator-controlled phases" checkbox sets
+         ``session["operator_gated"]`` — gates just this run, threaded by the orchestrator;
+      2. GLOBAL: ``SMITH_OPERATOR_GATED_PHASES=1`` in the environment gates every run on the process.
+    When either holds, ``maybe_advance_phase()`` becomes an advisory no-op and only the operator
+    advances. ``SMITH_AUTO_ADVANCE_PHASES`` is still honoured (now redundant with the default)."""
+    if isinstance(session, dict) and session.get("operator_gated"):
+        return True   # per-scan opt-in (wizard) — hold this run until the human advances
     import os
     if os.environ.get("SMITH_OPERATOR_GATED_PHASES", "").strip().lower() in ("1", "true", "yes", "on"):
-        return True   # opt-in: purely operator-driven — hold Phase A until the human advances
+        return True   # global opt-in: purely operator-driven — hold every run until the human advances
     return False  # DEFAULT: auto-advance on the STRICT depth_saturated / coverage_saturated signal
 
 
@@ -484,7 +489,7 @@ def maybe_advance_phase() -> str | None:
         advice = _phases.next_phase(cur, _sess._current, _findings._load(), _cov.get_matrix())
     except Exception:
         advice = None
-    if advice and not _phases_operator_gated():
+    if advice and not _phases_operator_gated(_sess._current):
         _apply_phase_transition(cur, advice, actor="auto/saturation")
         return advice
     # Operator-gated (opt-out) or nothing saturated: record the advisory hint only.

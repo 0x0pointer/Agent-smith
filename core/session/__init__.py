@@ -186,7 +186,8 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
                      *, limits: dict | None = None, scan_mode: str = "pentest",
                      client: str = "", model: str = "", workdir: str = "",
                      status: str = "starting", started: str | None = None,
-                     source_instance: dict | None = None) -> dict:
+                     source_instance: dict | None = None,
+                     operator_gated: bool = False) -> dict:
     """A COMPLETE session document for a control-plane run, seeded BEFORE the worker
     calls ``session(action="start")``.
 
@@ -254,6 +255,11 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
         "workdir": workdir,
         "client":  client,
         "model":   model,
+        # Per-scan phase control (New-scan wizard "Operator-controlled phases"): when True,
+        # gates._phases_operator_gated holds this run at each A→B→C boundary until the operator
+        # advances (instead of auto-advancing on saturation). Carried across session(start) +
+        # resume via _adopt_seed_into_current. Default False = auto-advance on strict saturation.
+        "operator_gated": bool(operator_gated),
         # Marks this as a control-plane SEED written before the worker called
         # session(action="start"). lifecycle.start ADOPTS a seed (keeps its id +
         # accumulated known_assets/skill_history/tools_called) instead of building a

@@ -1225,6 +1225,26 @@ def test_maybe_advance_phase_operator_gated_with_flag(monkeypatch):
     assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
 
 
+def test_maybe_advance_phase_operator_gated_per_scan_flag(monkeypatch):
+    # PER-SCAN (New-scan wizard "Operator-controlled phases"): the session's own operator_gated
+    # field holds the run independent of the env var. Even when saturated, no auto-advance — only
+    # the advisory hint is recorded, and the operator advances via advance_phase().
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.get()["operator_gated"] = True   # as threaded from the wizard via the seed doc
+    from core.session import phases as ph
+    monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
+    assert core.session.maybe_advance_phase() is None
+    assert core.session.get()["scan_phase"] == "exploit"             # held — per-scan operator-gated
+    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+
+
+def test_seed_session_doc_carries_operator_gated():
+    from core.session import seed_session_doc
+    assert seed_session_doc("run-x", "http://t", "danger", operator_gated=True)["operator_gated"] is True
+    assert seed_session_doc("run-y", "http://t")["operator_gated"] is False
+
+
 # ---------------------------------------------------------------------------
 # SMITH_LHOST → known_assets.attacker_host (operator reverse-shell listener)
 # ---------------------------------------------------------------------------
