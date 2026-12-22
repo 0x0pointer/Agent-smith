@@ -193,6 +193,69 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
         pass
 
 
+# Tools whose output can carry a leaked config / .env / stack-trace body worth parsing for
+# backend creds + hosts. http_request fetches /.env etc.; kali covers `cat`/`curl` of a config file.
+_CONFIG_LEAK_TOOLS = ("http_request", "kali", "kali_sqlmap")
+_CONFIG_LEAK_MAX = 200_000
+
+
+def _leak_body(raw: str) -> str:
+    """The text to scan for a config leak: the HTTP response ``body`` field when the output is our
+    JSON envelope (http_request serialises ``{status, headers, body}``), else the raw text.
+    JSON-encoding escapes the .env's newlines to ``\\n``; returning the decoded ``body`` (or
+    unescaping as a fallback) keeps KEY=VALUE boundaries intact so the parser still matches."""
+    s = raw or ""
+    if s.lstrip().startswith("{"):
+        try:
+            import json as _json
+            obj = _json.loads(s)
+            if isinstance(obj, dict) and isinstance(obj.get("body"), str):
+                return obj["body"]
+        except Exception:
+            pass
+    return s.replace("\\n", "\n").replace("\\r", "\n").replace("\\t", " ")
+
+
+def _fmt_backend_service(e: dict) -> str:
+    """A leaked backend endpoint as a flat ``scheme://host:port`` inventory string."""
+    scheme = f"{e['scheme']}://" if e.get("scheme") else ""
+    port = f":{e['port']}" if e.get("port") else ""
+    return f"{scheme}{e.get('host', '')}{port}"
+
+
+def _persist_config_leak(creds: list, secrets: list, endpoints: list) -> None:
+    """Persist the parsed config-leak assets into known_assets (credentials / secrets /
+    backend_services). Secrets + backend services ride scalar buckets, so a standalone key never
+    trips the distinct-username BOLA gate that keys on credentials."""
+    from core import session as _sess
+    if creds:
+        _sess.update_known_assets("credentials", creds)
+    if secrets:
+        _sess.update_known_assets("secrets", secrets)
+    if endpoints:
+        _sess.update_known_assets("backend_services", [_fmt_backend_service(e) for e in endpoints])
+
+
+def _config_leak_assets(tool: str, raw_output: str, artifact_raw) -> None:
+    """Capture reusable creds, standalone secrets, and backend host:port leaked in a config/.env/
+    stack-trace body into known_assets — the seeds the credential-pivot chain (a DB/Redis login
+    behind the app) needs, which the login-POST-only credential extractor never produced from an
+    env-file leak. NON-BLOCKING, fail-soft, and NOT deep-pivot-gated (leaked creds are useful in
+    every run; internal backend HOSTS still ride the deep-pivot promoter)."""
+    try:
+        if tool not in _CONFIG_LEAK_TOOLS:
+            return
+        body = _leak_body((artifact_raw if artifact_raw is not None else raw_output))[:_CONFIG_LEAK_MAX]
+        from core import secretleak
+        creds = secretleak.extract_credentials(body)
+        secrets = secretleak.extract_secrets(body)
+        endpoints = secretleak.extract_backend_endpoints(body)
+        if creds or secrets or endpoints:
+            _persist_config_leak(creds, secrets, endpoints)
+    except Exception:
+        pass
+
+
 def wrap(tool: str, raw_output: str, context: dict | None = None,
          artifact_raw: str | None = None) -> str:
     """Central entry point: raw tool output in, canonical envelope JSON out.
@@ -264,6 +327,10 @@ def wrap(tool: str, raw_output: str, context: dict | None = None,
     # 2d. Deep-pivot (danger/benchmark): promote internal hosts from ANY tool output and
     # credit reached-host scans to the host-unit skills regardless of active skill.
     _deep_pivot_host_tracking(tool, result, ctx, raw_output)
+
+    # 2d-bis. Config / secret-leak capture: parse a leaked .env/config/stack-trace body for backend
+    # creds + hosts into known_assets so the credential-pivot chain has seeds. Fail-soft, non-blocking.
+    _config_leak_assets(tool, raw_output, artifact_raw)
 
     # 2e. Checkpoint the engagement digest to Source, so a scan that dies before
     # complete() does not take what it learned with it. Spaced out, non-blocking, fail-soft.

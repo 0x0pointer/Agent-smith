@@ -48,6 +48,44 @@ _SCANNER_INFRA_NAMES = frozenset({
 # containerized MCP process can register its own via resolve_and_register_local_ips().
 _SCANNER_OWN_IPS: set[str] = set()
 
+# A self-referential IP field a target echoes back in a RESPONSE to the scanner's OWN request —
+# "your IP", client_ip, remote_addr, an X-Forwarded-For reflection, … The value is the scanner's
+# OWN egress address, which behind NAT / inside a K8s pod differs from the local-interface IP that
+# resolve_and_register_local_ips() catches (field: the pod egress 10.110.0.4, surfaced in a
+# rate-limit body's client_ip, was wrongly ingested as a pivot TARGET and wasted the pivot).
+# Bare `ip` / `ip_address` are deliberately OMITTED — they collide with audit-log listings of OTHER
+# hosts (genuine pivot targets); only strongly-self-referential keys qualify. The value capture
+# tolerates JSON/header/kv forms and takes the FIRST dotted-quad (XFF's left-most = original client).
+_SELF_IP_FIELD_RE = re.compile(
+    r"(?:your[\s_-]?ip|client[\s_-]?ip|remote[\s_-]?addr|source[\s_-]?ip|origin[\s_-]?ip|"
+    r"requester[\s_-]?ip|caller[\s_-]?ip|real[\s_-]?ip|x-real-ip|x-forwarded-for)"
+    r"['\"]?\s*[:=]\s*['\"\[\s]*"
+    r"((?:\d{1,3}\.){3}\d{1,3})",
+    re.IGNORECASE)
+
+
+def register_self_ips_from_response(text: str) -> frozenset[str]:
+    """Detect the scanner's OWN egress IP echoed in a self-referential field (client_ip / your_ip /
+    remote_addr / x-forwarded-for …) of a response to the scanner's own request, and register it
+    scanner-own so it is NEVER promoted as a pivot target.
+
+    A response that reports "your IP is X" to the requester is reporting the scanner's egress
+    address. Behind NAT or inside a K8s pod that differs from the local interface address
+    ``resolve_and_register_local_ips`` resolves (field: egress 10.110.0.4 reflected in a rate-limit
+    body, wrongly ingested as a target). Only INTERNAL egress IPs are registered — a public echo is
+    never promoted anyway. Returns the newly-registered set. Pure, fail-soft."""
+    found: set[str] = set()
+    try:
+        for m in _SELF_IP_FIELD_RE.finditer(text or ""):
+            ip = m.group(1)
+            if internal_ip(ip):
+                found.add(ip)
+    except Exception:
+        pass
+    if found:
+        register_scanner_own_ips(found)
+    return frozenset(found)
+
 
 def register_scanner_own_ips(ips) -> None:
     """Record exact scanner-own addresses (bare dotted-quads) to exclude from promotion.

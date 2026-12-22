@@ -256,6 +256,40 @@ def test_registered_scanner_own_ip_excluded_but_real_10x_promoted(danger_session
         netextract.clear_scanner_own_ips()
 
 
+def test_register_self_ips_from_response_variants():
+    """Fix B unit: a self-referential IP field (your_ip / remote_addr / XFF) registers the echoed
+    INTERNAL egress IP as scanner-own; a public echo is ignored (never promoted anyway); a backend
+    *_HOST value (a real target, not the scanner) is NOT captured."""
+    try:
+        netextract.clear_scanner_own_ips()
+        got = netextract.register_self_ips_from_response(
+            'your IP: 10.0.0.9\n"remote_addr":"172.16.0.5"\nX-Forwarded-For: 10.0.0.9, 8.8.8.8')
+        assert got == frozenset({"10.0.0.9", "172.16.0.5"})   # internal self-echoes only
+        netextract.clear_scanner_own_ips()
+        assert netextract.register_self_ips_from_response('client_ip: 203.0.113.9') == frozenset()
+        netextract.clear_scanner_own_ips()
+        assert netextract.register_self_ips_from_response('db_host=10.5.5.5') == frozenset()
+    finally:
+        netextract.clear_scanner_own_ips()
+
+
+def test_self_egress_ip_not_promoted_as_pivot_target(danger_session):
+    """Fix B integration: the scanner's OWN egress IP, echoed back in a rate-limit body's client_ip,
+    is excluded from promotion via handle_internal_host_discovery — while a genuinely different
+    internal host in the same body is still promoted."""
+    try:
+        netextract.clear_scanner_own_ips()
+        text = ('{"error":"rate limit exceeded","client_ip":"10.110.0.4"} '
+                'and an internal db reachable at 10.151.0.200')
+        pivot.handle_internal_host_discovery(text, source="http_request")
+        ips = scan_session.get()["known_assets"].get("ips", [])
+        assert "10.110.0.4" not in ips                         # our own egress — never a target
+        assert "10.151.0.200" in ips                           # a real internal host — promoted
+        assert "10.110.0.4" in netextract.scanner_own_ips()
+    finally:
+        netextract.clear_scanner_own_ips()
+
+
 def test_k8s_dns_variants_collapse_across_calls(danger_session):
     """Fix 2: a K8s service short-name and its FQDN are ONE host, not several."""
     first = pivot.promote_internal_hosts("reached kubernetes.default")
@@ -324,12 +358,17 @@ def test_resume_restores_surface_coverage(danger_session):
     assert ledger.host_scan_pending() == ["10.20.20.2"]        # obligation restored (1 still owed)
 
 
-def test_host_scanned_reached_covers_all_host_skills(danger_session):
+def test_host_scanned_reached_covers_network_assess_only(danger_session):
+    """Host-coverage honesty gate: a bare port-scan REACH credits network-assess (recon done) but
+    NOT post-exploit / lateral-movement / reverse-shell — a port-scan is not a shell/pivot/cred-reuse,
+    so those stay pending for real exploitation. The completion blocker keys on network-assess only,
+    so crediting only it never stalls (host_scan_pending still drains)."""
     pivot.promote_internal_hosts("pod 10.1.1.1 and pod 10.2.2.2")
     assert set(ledger.host_scan_pending()) == {"10.1.1.1", "10.2.2.2"}
     ledger.record_host_scanned("10.1.1.1", reached=True)
-    for sk in ledger.HOST_UNIT_SKILLS:           # credited across ALL host-unit skills (mis-attribution fix)
-        assert "10.1.1.1" not in ledger.pending(sk)
+    assert "10.1.1.1" not in ledger.pending("network-assess")        # recon credited on reach
+    for sk in ("post-exploit", "lateral-movement", "reverse-shell"):
+        assert "10.1.1.1" in ledger.pending(sk)                      # NOT auto-covered by a port-scan
     assert ledger.host_scan_pending() == ["10.2.2.2"]
 
 

@@ -202,11 +202,21 @@ HOST_UNIT_SKILLS = ("network-assess", "post-exploit", "lateral-movement", "rever
 
 
 def _credit_host_reached(sc: dict, host: str) -> None:
-    """Mark `host` covered for every host-unit skill that discovered it (clears any unreachable)."""
-    for sk in HOST_UNIT_SKILLS:
-        e = sc.get(sk)
-        if isinstance(e, dict) and host in e.get("discovered", []):
-            record_covered(sk, host)      # also clears unreachable (mutual exclusivity)
+    """A reached host means network-assess (recon / port-scan) REACHED it — so mark it covered for
+    ``network-assess`` ONLY (which also clears network-assess's unreachable mark).
+
+    A bare reach is NOT post-exploit / lateral-movement / reverse-shell coverage: a port-scan is
+    not a shell, a pivot, or a credential reuse. Those stay PENDING until their own skill-work
+    credits them (``attribute_covered`` when that skill fires a tool at the host) or a finding is
+    filed — so the advisory keeps honestly nudging for real exploitation of a reached host instead
+    of silently claiming it 'covered' on a port-scan (the host-coverage honesty gate, mirror of the
+    405/429 closure gate). This never stalls: the deep-pivot completion blocker keys on
+    network-assess only (see ``host_scan_pending``); the exploitation skills are advisory. A stale
+    ``unreachable`` mark on those skills (host was once unreachable, now reachable) is cleared by the
+    proven-improvement reopen path in ``record_host_scanned``, keeping covered/unreachable disjoint."""
+    na = sc.get("network-assess")
+    if isinstance(na, dict) and host in na.get("discovered", []):
+        record_covered("network-assess", host)      # also clears network-assess's unreachable
 
 
 def _mark_host_unreachable(sc: dict, host: str) -> bool:
@@ -256,8 +266,11 @@ def record_host_scanned(host: str, reached: bool) -> None:
     /container-k8s-security or /cloud-security never credited network-assess's ``host`` unit
     (so the skills looked under-run while the scans actually happened).
 
-    ``reached=True``  → mark the host COVERED for every host-unit skill that discovered it
-                        (and clear any prior unreachable mark — a confirmed reach wins).
+    ``reached=True``  → mark the host COVERED for ``network-assess`` (recon / port-scan reached it),
+                        clearing its unreachable mark. The exploitation skills (post-exploit /
+                        lateral-movement / reverse-shell) are NOT auto-covered by a bare reach — a
+                        port-scan is not a shell/pivot/cred-reuse — so they stay PENDING until their
+                        own skill-work or a finding credits them (see ``_credit_host_reached``).
     ``reached=False`` → record it attempted-but-UNREACHABLE for every host-unit skill that
                         discovered it (a documented network dead-end for ALL of them — you can't
                         post-exploit / pivot / shell a host you can't reach), so it stops blocking

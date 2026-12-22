@@ -253,6 +253,9 @@ def handle_internal_host_discovery(text: str, source: str = "") -> None:
         cur = scan_session.get()
         if not cur:
             return
+        # Never ingest the scanner's OWN egress IP (echoed back in a client_ip/your_ip/XFF field)
+        # as a pivot target — register it scanner-own BEFORE extraction so promotion excludes it.
+        netextract.register_self_ips_from_response(text)
         if scan_session.deep_pivot_enabled(cur):
             promote_internal_hosts(text, source)
         else:
