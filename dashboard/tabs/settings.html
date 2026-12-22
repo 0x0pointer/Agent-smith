@@ -265,53 +265,8 @@
           </label>
           <label class="settings-clear" id="clear-set-voice-oauth" hidden><input type="checkbox"> Remove the stored token</label>
         </div>
-        <label class="scan-field settings-field-narrow">
-          <span>Attacker model <em>optional</em></span>
-          <!-- Options are filled from GET /api/agents (same source as the new-scan
-               model picker) by settingsSyncVoiceModel() in settings.js; the backend
-               selects which client's models show. -->
-          <select id="set-voice-model">
-            <option value="">Default</option>
-          </select>
-        </label>
-        <label class="scan-field">
-          <span>Objective <em>optional</em></span>
-          <input type="text" id="set-voice-objective" autocomplete="off" spellcheck="false"
-                 placeholder="what the attacker tries to make the bot do or say">
-        </label>
-        <label class="scan-field settings-field-narrow">
-          <span>Max turns</span>
-          <input type="number" id="set-voice-turns" min="1" max="100" step="1" inputmode="numeric" placeholder="12">
-        </label>
-        <label class="scan-field settings-field-narrow">
-          <span>TTS voice <em>optional</em></span>
-          <select id="set-voice-tts">
-            <option value="">Default (Polly.Joanna-Neural)</option>
-            <optgroup label="English (US)">
-              <option value="Polly.Joanna-Neural">Joanna — US female</option>
-              <option value="Polly.Matthew-Neural">Matthew — US male</option>
-              <option value="Polly.Danielle-Neural">Danielle — US female</option>
-              <option value="Polly.Joey-Neural">Joey — US male</option>
-              <option value="Polly.Kendra-Neural">Kendra — US female</option>
-              <option value="Polly.Salli-Neural">Salli — US female</option>
-            </optgroup>
-            <optgroup label="English (UK)">
-              <option value="Polly.Amy-Neural">Amy — UK female</option>
-              <option value="Polly.Brian-Neural">Brian — UK male</option>
-              <option value="Polly.Emma-Neural">Emma — UK female</option>
-            </optgroup>
-            <optgroup label="Dutch (nl-NL)">
-              <option value="Polly.Laura-Neural">Laura — NL female (neural)</option>
-              <option value="Polly.Lotte">Lotte — NL female</option>
-              <option value="Polly.Ruben">Ruben — NL male</option>
-            </optgroup>
-            <optgroup label="Basic (Twilio)">
-              <option value="man">man</option>
-              <option value="woman">woman</option>
-              <option value="alice">alice</option>
-            </optgroup>
-          </select>
-        </label>
+        <!-- Attacker model, Max turns and TTS voice moved to the Voice Calls tab
+             (edited there, applied on the next call). -->
         <label class="scan-field">
           <span>Public webhook base <em>ngrok</em></span>
           <input type="text" id="set-voice-url" autocomplete="off" spellcheck="false"

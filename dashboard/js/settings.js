@@ -34,7 +34,6 @@
     'voice.auth_token': 'set-voice-token',
     'voice.oauth_token': 'set-voice-oauth',
     'voice.model': 'set-voice-model',
-    'voice.objective': 'set-voice-objective',
     'voice.max_turns': 'set-voice-turns',
     'voice.public_base_url': 'set-voice-url'
   };
@@ -141,7 +140,6 @@
     _applySecret('set-voice-oauth', vo.oauth_token);
     // Repopulate the model list for this backend's provider, then select vo.model.
     settingsSyncVoiceModel(vo.model || '');
-    if ($('set-voice-objective')) $('set-voice-objective').value = vo.objective || '';
     if ($('set-voice-turns')) $('set-voice-turns').value = (vo.max_turns == null) ? '' : vo.max_turns;
     if ($('set-voice-tts')) $('set-voice-tts').value = vo.tts_voice || '';
     if ($('set-voice-url')) $('set-voice-url').value = vo.public_base_url || '';
@@ -360,10 +358,6 @@
         account_sid: _val('set-voice-sid'),
         auth_token: _val('set-voice-token'),
         oauth_token: _val('set-voice-oauth'),
-        model: _val('set-voice-model'),
-        objective: _val('set-voice-objective'),
-        max_turns: _val('set-voice-turns'),
-        tts_voice: _val('set-voice-tts'),
         public_base_url: _val('set-voice-url'),
         clear: voiceClear
       }

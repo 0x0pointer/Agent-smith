@@ -18,9 +18,10 @@ import logging
 from pathlib import Path
 
 from fastapi import Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 import core.voice_bridge as bridge_svc
+from core import env_file
 
 from ._common import router
 
@@ -28,6 +29,7 @@ _LOG = logging.getLogger(__name__)
 
 # transcripts/ lives next to core/voice_bridge.py's _REPO root (repo/voice_bridge/).
 _TRANSCRIPTS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "transcripts"
+_RECORDINGS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "recordings"
 
 
 def _is_operator(request: Request) -> bool:
@@ -132,3 +134,156 @@ async def api_voice_call_detail(request: Request, sid: str) -> JSONResponse:
         return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
     except Exception:
         return JSONResponse({"error": "unreadable"}, status_code=500)
+
+
+# Per-call attack settings the operator tunes from the Voice Calls tab. The
+# bridge re-reads these from .env at the start of each call, so a change takes
+# effect on the NEXT call with no restart. objective is required; model and
+# tts_voice are optional (blank = use the default); max_turns is 1..100.
+_VOICE_CFG = {
+    "objective": "VOICE_OBJECTIVE",
+    "model": "VOICE_ATTACKER_MODEL",
+    "max_turns": "VOICE_MAX_TURNS",
+    "tts_voice": "VOICE_TTS_VOICE",
+    "speech_language": "VOICE_SPEECH_LANGUAGE",
+    "speech_hints": "VOICE_SPEECH_HINTS",
+    "record_calls": "VOICE_RECORD_CALLS",
+}
+
+
+def _voice_cfg_view(env: dict) -> dict:
+    return {field: env.get(key, "") for field, key in _VOICE_CFG.items()}
+
+
+@router.get("/api/voice/config")
+async def api_voice_get_config(request: Request) -> JSONResponse:
+    """Current per-call attack settings (from .env). Operator-only."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    env = env_file.read_env()
+    out = _voice_cfg_view(env)
+    out["backend"] = env.get("VOICE_ATTACKER_BACKEND", "") or "api"  # tells the UI which models to list
+    return JSONResponse(out)
+
+
+@router.post("/api/voice/config")
+async def api_voice_set_config(request: Request) -> JSONResponse:
+    """Update any of objective / model / max_turns / tts_voice (written to .env).
+    Operator-only. Only the fields present in the body are changed."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    body = body or {}
+    set_map: dict = {}
+    clear: list = []
+
+    if "objective" in body:
+        obj = str(body.get("objective") or "").strip()
+        if not obj:
+            return JSONResponse({"error": "objective cannot be empty"}, status_code=400)
+        if len(obj) > 2000:
+            return JSONResponse({"error": "objective too long (max 2000 chars)"}, status_code=400)
+        set_map["VOICE_OBJECTIVE"] = obj
+
+    for field in ("model", "tts_voice", "speech_language", "speech_hints"):  # optional — blank clears to the default
+        if field in body:
+            val = str(body.get(field) or "").strip()
+            if val:
+                set_map[_VOICE_CFG[field]] = val
+            else:
+                clear.append(_VOICE_CFG[field])
+
+    if "max_turns" in body:
+        raw = body.get("max_turns")
+        raw = ("" if raw is None else str(raw)).strip()
+        if raw == "":
+            clear.append("VOICE_MAX_TURNS")
+        else:
+            try:
+                n = int(raw)
+            except ValueError:
+                return JSONResponse({"error": "max turns must be a whole number"}, status_code=400)
+            if n < 1 or n > 1000:
+                return JSONResponse({"error": "max turns must be between 1 and 1000"}, status_code=400)
+            set_map["VOICE_MAX_TURNS"] = str(n)
+
+    if "record_calls" in body:
+        v = body.get("record_calls")
+        on = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+        set_map["VOICE_RECORD_CALLS"] = "1" if on else "0"
+
+    if not set_map and not clear:
+        return JSONResponse({"error": "nothing to update"}, status_code=400)
+    try:
+        env_file.update_env(set_map, clear)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+    out = _voice_cfg_view(env_file.read_env())
+    out["saved"] = True
+    return JSONResponse(out)
+
+
+@router.get("/api/voice/calls/{sid}/recording")
+async def api_voice_call_recording(request: Request, sid: str):
+    """Serve the call's locally-captured WAV (from Twilio Media Streams). Operator-only.
+    Returns 404 if recording was off or the stream captured nothing."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    safe = _safe_sid(sid)
+    if not safe:
+        return JSONResponse({"error": "bad sid"}, status_code=400)
+    p = _RECORDINGS / f"{safe}.wav"
+    if not p.exists():
+        return JSONResponse({"error": "no recording for this call"}, status_code=404)
+    try:
+        audio = p.read_bytes()
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+    return Response(content=audio, media_type="audio/wav",
+                    headers={"Content-Disposition": f'inline; filename="{safe}.wav"'})
+
+
+@router.get("/api/voice/calls/{sid}/whisper")
+async def api_voice_call_whisper(request: Request, sid: str) -> JSONResponse:
+    """Whisper-transcribe the call's captured audio (accurate, local). Operator-only;
+    proxied to the bridge's /transcribe (which holds the WAV + the Whisper model).
+    Can take tens of seconds on CPU."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    safe = _safe_sid(sid)
+    if not safe:
+        return JSONResponse({"error": "bad sid"}, status_code=400)
+    import urllib.parse
+    import urllib.request
+    port = bridge_svc._port()
+    data = urllib.parse.urlencode({"CallSid": safe}).encode()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/transcribe", data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=240) as resp:
+            return JSONResponse(json.loads(resp.read().decode("utf-8")))
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
+
+
+@router.post("/api/voice/calls/{sid}/hangup")
+async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
+    """Operator-initiated hang-up — proxied to the bridge's local /hangup, which
+    ends the real Twilio call and finalizes the transcript."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    safe = _safe_sid(sid)
+    if not safe:
+        return JSONResponse({"error": "bad sid"}, status_code=400)
+    import urllib.parse
+    import urllib.request
+    port = bridge_svc._port()
+    data = urllib.parse.urlencode({"CallSid": safe}).encode()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/hangup", data=data, method="POST")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return JSONResponse(json.loads(resp.read().decode("utf-8")))
+    except Exception as e:
+        return JSONResponse({"stopped": False, "error": str(e)}, status_code=502)

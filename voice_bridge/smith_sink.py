@@ -56,6 +56,22 @@ def write(callsid: str, session: dict) -> Path:
     return p
 
 
+def finalize_on_disk(callsid: str) -> bool:
+    """Mark an existing transcript finalized without an in-memory session — e.g. the
+    operator hangs up a call the bridge no longer holds state for (after a restart,
+    or a call that dropped without a status callback)."""
+    p = _path(callsid)
+    if not p.exists():
+        return False
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        doc["finalized"] = True
+        p.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
+        return True
+    except Exception:
+        return False
+
+
 def finalize(callsid: str, session: dict) -> Path:
     session["finalized"] = True
     p = write(callsid, session)

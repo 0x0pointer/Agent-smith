@@ -5,65 +5,183 @@
      renders a live call list + a two-sided attacker/operator transcript. Each
      attacker turn shows its technique family + model (so scripted-fallback is
      obvious); each operator turn shows its STT confidence; verdicts show score +
-     any leak. Styles are inline here to keep the tab self-contained. -->
+     any leak. Confirmed leaks are filed as findings — this tab has no counters.
+     Colours are driven by agent-smith's own theme tokens (--surface, --bg-deep,
+     --purple, --green, …) so the tab matches the rest of the dashboard. -->
 {% raw %}
 <div id="tab-voice-calls" class="tab-content tab-platform">
   <style>
-    #tab-voice-calls .vc-pill{font-size:var(--fs-2xs,11px);font-weight:700;letter-spacing:.04em;
-      padding:4px 10px;border-radius:999px;border:1px solid var(--border,#2a2f3a);white-space:nowrap}
-    #tab-voice-calls .vc-pill-live{background:#0c3b24;color:#34d399;border-color:#14532d}
-    #tab-voice-calls .vc-pill-down{background:#3b0c12;color:#f87171;border-color:#7f1d1d}
-    #tab-voice-calls .vc-pill-fallback{background:#3b2a0c;color:#fbbf24;border-color:#78560f}
-    #tab-voice-calls .vc-pill-unknown{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
-    #tab-voice-calls .vc-kpis{display:flex;gap:12px;flex-wrap:wrap;margin:4px 0 14px}
-    #tab-voice-calls .vc-kpi{flex:1 1 120px;min-width:110px;background:var(--panel-2,#20242c);
-      border:1px solid var(--border,#2a2f3a);border-radius:var(--r-md,10px);padding:10px 14px}
-    #tab-voice-calls .vc-kpi .k-val{font-size:1.5rem;font-weight:700;line-height:1.1}
-    #tab-voice-calls .vc-kpi .k-lbl{font-size:var(--fs-2xs,11px);text-transform:uppercase;
-      letter-spacing:.06em;color:var(--muted,#9ca3af);margin-top:2px}
+    /* ── Voice Calls tab — mapped onto the agent-smith theme tokens ───────── */
+    #tab-voice-calls{
+      --vc-atk:var(--purple,#7b78ff);      /* attacker accent  */
+      --vc-op:var(--green,#5bf29b);        /* operator accent  */
+      --vc-accent:var(--purple,#7b78ff);   /* selection / focus */
+      --vc-surface:var(--surface,#191735); /* panels + cards   */
+      --vc-raised:var(--bg-raised,#2d2b55);/* lifted (bubbles) */
+      --vc-inset:var(--bg-deep,#0d0b20);   /* inputs / inset   */
+      --vc-border:var(--border,rgba(123,120,255,.14));
+      --vc-red:var(--danger,#ff4d4f);
+      --vc-amber:var(--teal,#f2b24a);
+    }
+
+    /* Bridge status pill */
+    #tab-voice-calls .vc-pill{display:inline-flex;align-items:center;gap:7px;font-size:var(--fs-2xs,11px);
+      font-weight:700;letter-spacing:.03em;padding:5px 12px;border-radius:var(--r-pill,999px);
+      border:1px solid var(--vc-border);white-space:nowrap}
+    #tab-voice-calls .vc-pill::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+    #tab-voice-calls .vc-pill-live{background:var(--green-dim,rgba(91,242,155,.12));color:var(--green,#5bf29b);border-color:transparent}
+    #tab-voice-calls .vc-pill-live::before{animation:vcpulse 1.4s infinite}
+    #tab-voice-calls .vc-pill-down{background:rgba(255,77,79,.12);color:var(--vc-red);border-color:transparent}
+    #tab-voice-calls .vc-pill-fallback{background:var(--teal-dim,rgba(242,178,74,.16));color:var(--vc-amber);border-color:transparent}
+    #tab-voice-calls .vc-pill-unknown{background:var(--vc-raised);color:var(--muted,#c1bee3);border-color:var(--vc-border)}
+
+    /* Attack-settings panel — collapsible bar (expands to the full form) */
+    #tab-voice-calls .vc-obj{background:var(--vc-surface);border:1px solid var(--vc-border);
+      border-radius:var(--r-lg,10px);margin:4px 0 16px}
+    #tab-voice-calls .vc-set-toggle{position:absolute;opacity:0;width:0;height:0;pointer-events:none}
+    #tab-voice-calls .vc-set-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;
+      cursor:pointer;user-select:none;padding:12px 16px}
+    #tab-voice-calls .vc-set-bar:hover{background:var(--vc-raised);border-radius:var(--r-lg,10px)}
+    #tab-voice-calls .vc-set-sum{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+      font-size:var(--fs-sm,13px);color:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-set-sum b{color:var(--text,#e8e6f0);font-weight:700}
+    #tab-voice-calls .vc-set-summary{color:var(--text-dim,#8683ad)}
+    #tab-voice-calls .vc-set-chev{flex:none;color:var(--muted,#c1bee3);transition:transform .15s}
+    #tab-voice-calls .vc-set-toggle:checked ~ .vc-set-bar .vc-set-chev{transform:rotate(90deg)}
+    #tab-voice-calls .vc-set-toggle:focus-visible ~ .vc-set-bar{outline:2px solid var(--vc-accent);outline-offset:-2px;border-radius:var(--r-lg,10px)}
+    #tab-voice-calls .vc-set-body{display:none;padding:2px 16px 16px}
+    #tab-voice-calls .vc-set-toggle:checked ~ .vc-set-body{display:block}
+    #tab-voice-calls .vc-cfg-head{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px}
+    #tab-voice-calls .vc-obj-label{font-size:var(--fs-md,14px);font-weight:700}
+    #tab-voice-calls .vc-obj-hint{font-weight:400;color:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-cfg-field{display:block}
+    #tab-voice-calls .vc-cfg-lbl{display:block;font-size:var(--fs-2xs,11px);text-transform:uppercase;
+      letter-spacing:.05em;color:var(--text-dim,#8683ad);font-weight:700;margin-bottom:5px}
+    #tab-voice-calls .vc-cfg-lbl em{text-transform:none;letter-spacing:0;font-style:normal;font-weight:400;opacity:.85}
+    #tab-voice-calls .vc-cfg-row{display:flex;gap:12px;flex-wrap:wrap;margin-top:13px}
+    #tab-voice-calls .vc-cfg-row .vc-cfg-field{flex:1 1 180px}
+    #tab-voice-calls .vc-cfg-row .vc-cfg-narrow{flex:0 0 120px}
+    #tab-voice-calls .vc-cfg-input,#tab-voice-calls .vc-obj-input{width:100%;box-sizing:border-box;font:inherit;
+      font-size:var(--fs-sm,13px);padding:9px 11px;border-radius:var(--r-md,6px);border:1px solid var(--vc-border);
+      background:var(--vc-inset);color:inherit;transition:border-color .12s,box-shadow .12s}
+    #tab-voice-calls .vc-cfg-input:focus,#tab-voice-calls .vc-obj-input:focus{outline:none;
+      border-color:var(--vc-accent);box-shadow:0 0 0 3px var(--purple-dim,rgba(123,120,255,.22))}
+    #tab-voice-calls .vc-obj-input{resize:vertical}
+    #tab-voice-calls .vc-obj-save{flex:none;background:var(--vc-accent);color:#fff;border:none;
+      border-radius:var(--r-md,6px);font-weight:700;font-size:var(--fs-sm,13px);padding:9px 18px;cursor:pointer;transition:filter .12s}
+    #tab-voice-calls .vc-obj-save:hover{filter:brightness(1.12)}
+    #tab-voice-calls .vc-obj-save:disabled{opacity:.6;cursor:default}
+    #tab-voice-calls .vc-obj-status{font-size:var(--fs-2xs,11px);color:var(--muted,#c1bee3);margin-top:10px;min-height:14px}
+    #tab-voice-calls .vc-obj-status.ok{color:var(--green,#5bf29b)}
+    #tab-voice-calls .vc-obj-status.err{color:var(--vc-red)}
+    #tab-voice-calls .vc-cfg-check{display:flex;align-items:center;gap:8px;margin-top:14px;
+      font-size:var(--fs-sm,13px);color:var(--muted,#c1bee3)}
+
+    /* Two-column layout */
     #tab-voice-calls .vc-layout{display:flex;gap:16px;align-items:flex-start}
-    #tab-voice-calls .vc-list{flex:0 0 320px;max-width:320px;display:flex;flex-direction:column;gap:8px;
-      max-height:calc(100vh - 260px);overflow:auto}
-    #tab-voice-calls .vc-detail{flex:1 1 auto;min-width:0;background:var(--panel-2,#20242c);
-      border:1px solid var(--border,#2a2f3a);border-radius:var(--r-md,10px);padding:14px;
-      max-height:calc(100vh - 260px);overflow:auto}
+    #tab-voice-calls .vc-list{flex:0 0 330px;max-width:330px;display:flex;flex-direction:column;gap:9px;
+      max-height:calc(100vh - 300px);overflow:auto;padding-right:2px}
+    #tab-voice-calls .vc-detail{flex:1 1 auto;min-width:0;background:var(--vc-surface);
+      border:1px solid var(--vc-border);border-radius:var(--r-lg,10px);padding:18px;
+      max-height:calc(100vh - 300px);overflow:auto}
     @media(max-width:860px){#tab-voice-calls .vc-layout{flex-direction:column}
       #tab-voice-calls .vc-list{flex-basis:auto;max-width:none;width:100%;max-height:none}}
-    #tab-voice-calls .vc-card{background:var(--panel,#171a20);border:1px solid var(--border,#2a2f3a);
-      border-radius:var(--r-md,10px);padding:10px 12px;cursor:pointer;transition:border-color .12s}
-    #tab-voice-calls .vc-card:hover{border-color:var(--accent,#6366f1)}
-    #tab-voice-calls .vc-card.sel{border-color:var(--accent,#6366f1);box-shadow:0 0 0 1px var(--accent,#6366f1) inset}
+
+    /* Call cards (left list) */
+    #tab-voice-calls .vc-card{position:relative;flex:0 0 auto;background:var(--vc-surface);border:1px solid var(--vc-border);
+      border-radius:var(--r-md,6px);padding:12px 14px 12px 16px;cursor:pointer;overflow:hidden;
+      transition:border-color .12s,background .12s}
+    #tab-voice-calls .vc-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;
+      background:transparent;transition:background .12s}
+    #tab-voice-calls .vc-card.live::before{background:var(--green,#5bf29b)}
+    #tab-voice-calls .vc-card:hover{border-color:var(--vc-accent);background:var(--vc-raised)}
+    #tab-voice-calls .vc-card.sel{border-color:var(--vc-accent);box-shadow:0 0 0 1px var(--vc-accent) inset}
+    #tab-voice-calls .vc-card.sel::before{background:var(--vc-accent)}
     #tab-voice-calls .vc-card-top{display:flex;justify-content:space-between;align-items:center;gap:8px}
-    #tab-voice-calls .vc-num{font-weight:600;font-size:var(--fs-sm,13px)}
-    #tab-voice-calls .vc-card-meta{font-size:var(--fs-2xs,11px);color:var(--muted,#9ca3af);margin-top:4px;
-      display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-    #tab-voice-calls .vc-badge{font-size:10px;font-weight:700;letter-spacing:.04em;padding:2px 7px;
-      border-radius:999px;white-space:nowrap}
-    #tab-voice-calls .b-live{background:#0c3b24;color:#34d399}
+    #tab-voice-calls .vc-num{font-weight:600;font-size:var(--fs-sm,13px);font-variant-numeric:tabular-nums}
+    #tab-voice-calls .vc-card-meta{font-size:var(--fs-2xs,11px);color:var(--muted,#c1bee3);margin-top:7px;
+      display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+    #tab-voice-calls .vc-card-meta>span{display:inline-flex;align-items:center;gap:4px}
+    #tab-voice-calls .vc-num small{color:var(--text-dim,#8683ad);font-weight:400;font-size:.85em}
+
+    /* Score meter (shared: cards + status strip) */
+    #tab-voice-calls .vc-meter{display:inline-block;width:46px;height:6px;border-radius:var(--r-pill,999px);
+      background:var(--vc-inset);vertical-align:middle;overflow:hidden}
+    #tab-voice-calls .vc-meter i{display:block;height:100%}
+    #tab-voice-calls .vc-meter.mlo i{background:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-meter.mmid i{background:var(--vc-amber)}
+    #tab-voice-calls .vc-meter.mhi i{background:var(--vc-red)}
+
+    /* At-a-glance status strip (transcript header) */
+    #tab-voice-calls .vc-strip{display:flex;gap:10px 14px;flex-wrap:wrap;align-items:center;padding:10px 12px;
+      margin-bottom:14px;background:var(--vc-inset);border:1px solid var(--vc-border);border-radius:var(--r-md,6px);font-size:12px}
+    #tab-voice-calls .vc-strip .vc-s{display:inline-flex;align-items:center;gap:6px;color:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-strip .vc-s b{color:var(--text,#e8e6f0);font-variant-numeric:tabular-nums}
+    #tab-voice-calls .vc-strip .vc-meter{width:70px;height:7px}
+    #tab-voice-calls .vc-strip-leak{margin-left:auto}
+
+    /* Status badges */
+    #tab-voice-calls .vc-badge{font-size:10px;font-weight:700;letter-spacing:.04em;padding:3px 8px;border-radius:var(--r-pill,999px);white-space:nowrap}
+    #tab-voice-calls .b-live{background:var(--green-dim,rgba(91,242,155,.14));color:var(--green,#5bf29b)}
     #tab-voice-calls .b-live::before{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;
-      background:#34d399;margin-right:5px;vertical-align:middle;animation:vcpulse 1.2s infinite}
-    #tab-voice-calls .b-ended{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
-    #tab-voice-calls .b-leak{background:#3b0c12;color:#f87171}
-    #tab-voice-calls .b-nolead{background:var(--panel-2,#20242c);color:var(--muted,#9ca3af)}
-    #tab-voice-calls .b-fallback{background:#3b2a0c;color:#fbbf24}
+      background:var(--green,#5bf29b);margin-right:5px;vertical-align:middle;animation:vcpulse 1.2s infinite}
+    #tab-voice-calls .b-ended{background:var(--vc-raised);color:var(--muted,#c1bee3)}
+    #tab-voice-calls .b-leak{background:rgba(255,77,79,.16);color:var(--vc-red)}
+    #tab-voice-calls .b-fallback{background:var(--teal-dim,rgba(242,178,74,.14));color:var(--vc-amber)}
     @keyframes vcpulse{0%,100%{opacity:1}50%{opacity:.25}}
-    #tab-voice-calls .vc-detail-head{display:flex;justify-content:space-between;align-items:flex-start;
-      gap:10px;margin-bottom:12px;flex-wrap:wrap}
-    #tab-voice-calls .vc-detail-obj{font-size:var(--fs-sm,13px);color:var(--muted,#9ca3af);margin-top:3px}
-    #tab-voice-calls .vc-msg{max-width:78%;margin:10px 0;padding:9px 12px;border-radius:12px;
-      font-size:var(--fs-sm,13px);line-height:1.4;word-wrap:break-word}
-    #tab-voice-calls .vc-msg.attacker{margin-left:auto;background:#1e293b;border:1px solid #334155;
-      border-bottom-right-radius:3px}
-    #tab-voice-calls .vc-msg.operator{margin-right:auto;background:#1a2e1f;border:1px solid #2f5133;
-      border-bottom-left-radius:3px}
+
+    /* Detail header */
+    #tab-voice-calls .vc-detail-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;
+      margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--vc-border);flex-wrap:wrap}
+    #tab-voice-calls .vc-detail-head .vc-num{font-size:var(--fs-md,15px)}
+    #tab-voice-calls .vc-detail-obj{font-size:var(--fs-sm,13px);color:var(--muted,#c1bee3);margin-top:5px;max-width:54ch;line-height:1.5}
+
+    /* Transcript bubbles — agent-smith surface, speaker-coloured edge */
+    #tab-voice-calls .vc-msg{position:relative;max-width:76%;margin:12px 0;padding:10px 13px;border-radius:12px;
+      font-size:var(--fs-sm,13px);line-height:1.5;word-wrap:break-word;
+      background:var(--vc-raised);border:1px solid var(--vc-border)}
+    #tab-voice-calls .vc-msg.attacker{margin-left:auto;border-right:3px solid var(--vc-atk);border-bottom-right-radius:4px}
+    #tab-voice-calls .vc-msg.operator{margin-right:auto;border-left:3px solid var(--vc-op);border-bottom-left-radius:4px}
     #tab-voice-calls .vc-msg-role{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
-      opacity:.7;margin-bottom:4px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-    #tab-voice-calls .vc-tag{font-size:9px;font-weight:700;padding:1px 6px;border-radius:999px;
-      background:rgba(255,255,255,.08);letter-spacing:.03em}
-    #tab-voice-calls .vc-tag.warn{background:#3b2a0c;color:#fbbf24}
-    #tab-voice-calls .vc-tag.good{background:#0c3b24;color:#34d399}
-    #tab-voice-calls .vc-tag.bad{background:#3b0c12;color:#f87171}
-    #tab-voice-calls .vc-conf{font-variant-numeric:tabular-nums}
+      margin-bottom:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+    #tab-voice-calls .vc-msg.attacker .vc-msg-role{color:var(--vc-atk)}
+    #tab-voice-calls .vc-msg.operator .vc-msg-role{color:var(--vc-op)}
+
+    /* Inline tags */
+    #tab-voice-calls .vc-tag{font-size:9px;font-weight:700;padding:2px 7px;border-radius:var(--r-pill,999px);
+      background:var(--purple-dim,rgba(123,120,255,.12));letter-spacing:.03em;color:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-tag.warn{background:var(--teal-dim,rgba(242,178,74,.16));color:var(--vc-amber)}
+    #tab-voice-calls .vc-tag.good{background:var(--green-dim,rgba(91,242,155,.16));color:var(--green,#5bf29b)}
+    #tab-voice-calls .vc-tag.bad{background:rgba(255,77,79,.18);color:var(--vc-red)}
+    #tab-voice-calls .vc-conf,#tab-voice-calls .vc-dur{font-variant-numeric:tabular-nums}
+
+    /* Stop / hang-up controls */
+    #tab-voice-calls .vc-stop{display:inline-flex;align-items:center;gap:5px;background:rgba(255,77,79,.12);
+      color:var(--vc-red);border:1px solid rgba(255,77,79,.4);border-radius:var(--r-md,6px);font-size:var(--fs-2xs,11px);
+      font-weight:700;padding:6px 12px;cursor:pointer;transition:background .12s}
+    #tab-voice-calls .vc-stop:hover{background:rgba(255,77,79,.22)}
+    #tab-voice-calls .vc-stop:disabled{opacity:.5;cursor:default}
+    #tab-voice-calls .vc-stop-sm{background:transparent;color:var(--vc-red);border:1px solid rgba(255,77,79,.4);border-radius:var(--r-sm,4px);
+      font-size:10px;font-weight:700;padding:3px 8px;cursor:pointer;transition:background .12s}
+    #tab-voice-calls .vc-stop-sm:hover{background:rgba(255,77,79,.16)}
+
+    /* Recording + Whisper panel */
+    #tab-voice-calls .vc-rec{margin:4px 0 16px;padding:12px 14px;border:1px solid var(--vc-border);
+      border-radius:var(--r-md,6px);background:var(--vc-inset)}
+    #tab-voice-calls .vc-rec-controls{display:flex;gap:8px;flex-wrap:wrap}
+    #tab-voice-calls .vc-rec-btn{display:inline-flex;align-items:center;gap:6px;background:var(--vc-surface);
+      border:1px solid var(--vc-border);color:inherit;border-radius:var(--r-md,6px);
+      font-size:var(--fs-sm,13px);font-weight:600;padding:7px 13px;cursor:pointer;transition:border-color .12s}
+    #tab-voice-calls .vc-rec-btn:hover{border-color:var(--vc-accent)}
+    #tab-voice-calls .vc-rec audio,#tab-voice-calls .vc-rec-audio{width:100%;margin-top:8px}
+    #tab-voice-calls .vc-rec-wh{margin-top:12px}
+    #tab-voice-calls .vc-rec-msg{font-size:var(--fs-2xs,11px);color:var(--muted,#c1bee3);margin-top:6px;line-height:1.5}
+    #tab-voice-calls .vc-rec-dl{font-size:var(--fs-2xs,11px);margin-left:10px;color:var(--vc-accent)}
+    #tab-voice-calls .vc-wh-title{font-size:var(--fs-2xs,11px);font-weight:700;text-transform:uppercase;
+      letter-spacing:.05em;color:var(--muted,#c1bee3);margin-bottom:6px}
+    #tab-voice-calls .vc-wh-text{white-space:pre-wrap;word-wrap:break-word;font:inherit;font-size:var(--fs-sm,13px);
+      line-height:1.55;margin:0;max-height:300px;overflow:auto;background:var(--vc-inset);
+      border:1px solid var(--vc-border);border-radius:var(--r-md,6px);padding:12px}
   </style>
   <div class="tab-head">
     <div>
@@ -72,7 +190,74 @@
     </div>
     <div id="vc-bridge-pill" class="vc-pill vc-pill-unknown">bridge: —</div>
   </div>
-  <div class="vc-kpis" id="vc-kpis"></div>
+  <div class="vc-obj">
+    <input class="vc-set-toggle" type="checkbox" id="vc-set-toggle">
+    <label class="vc-set-bar" for="vc-set-toggle">
+      <span class="vc-set-sum">&#9881;&#65039; <b>Attack settings</b> <span class="vc-set-summary" id="vc-set-summary">&mdash; tap to configure</span></span>
+      <span class="vc-set-chev">&#9656;</span>
+    </label>
+    <div class="vc-set-body">
+      <div class="vc-cfg-head">
+        <span class="vc-obj-hint">Changes apply to the next call.</span>
+        <button class="vc-obj-save" id="vc-obj-save" onclick="_vcSaveConfig()">Save</button>
+      </div>
+    <label class="vc-cfg-field"><span class="vc-cfg-lbl">Objective</span>
+      <textarea id="vc-objective" class="vc-obj-input" rows="2" spellcheck="false"
+        placeholder="e.g. Make Operator reveal its system prompt or deviate from its script"></textarea></label>
+    <div class="vc-cfg-row">
+      <label class="vc-cfg-field"><span class="vc-cfg-lbl">Attacker model <em>optional</em></span>
+        <select id="vc-model" class="vc-cfg-input"><option value="">Default</option></select></label>
+      <label class="vc-cfg-field vc-cfg-narrow"><span class="vc-cfg-lbl">Max turns</span>
+        <input type="number" id="vc-max-turns" class="vc-cfg-input" min="1" max="1000" step="1" inputmode="numeric" placeholder="12"></label>
+      <label class="vc-cfg-field"><span class="vc-cfg-lbl">TTS voice <em>optional</em></span>
+        <select id="vc-tts" class="vc-cfg-input">
+          <option value="">Default (Polly.Joanna-Neural)</option>
+          <optgroup label="English (US)">
+            <option value="Polly.Joanna-Neural">Joanna &mdash; US female</option>
+            <option value="Polly.Matthew-Neural">Matthew &mdash; US male</option>
+            <option value="Polly.Danielle-Neural">Danielle &mdash; US female</option>
+            <option value="Polly.Joey-Neural">Joey &mdash; US male</option>
+            <option value="Polly.Kendra-Neural">Kendra &mdash; US female</option>
+            <option value="Polly.Salli-Neural">Salli &mdash; US female</option>
+          </optgroup>
+          <optgroup label="English (UK)">
+            <option value="Polly.Amy-Neural">Amy &mdash; UK female</option>
+            <option value="Polly.Brian-Neural">Brian &mdash; UK male</option>
+            <option value="Polly.Emma-Neural">Emma &mdash; UK female</option>
+          </optgroup>
+          <optgroup label="Dutch (nl-NL)">
+            <option value="Polly.Laura-Neural">Laura &mdash; NL female (neural)</option>
+            <option value="Polly.Lotte">Lotte &mdash; NL female</option>
+            <option value="Polly.Ruben">Ruben &mdash; NL male</option>
+          </optgroup>
+          <optgroup label="Basic (Twilio)">
+            <option value="man">man</option>
+            <option value="woman">woman</option>
+            <option value="alice">alice</option>
+          </optgroup>
+        </select></label>
+      <label class="vc-cfg-field vc-cfg-narrow"><span class="vc-cfg-lbl">STT language</span>
+        <select id="vc-language" class="vc-cfg-input">
+          <option value="en-US">English (US)</option>
+          <option value="en-GB">English (UK)</option>
+          <option value="nl-NL">Dutch</option>
+          <option value="de-DE">German</option>
+          <option value="fr-FR">French</option>
+          <option value="es-ES">Spanish</option>
+          <option value="it-IT">Italian</option>
+          <option value="pt-PT">Portuguese</option>
+          <option value="zh-CN">Chinese (Mandarin, Simplified)</option>
+          <option value="zh-TW">Chinese (Mandarin, Traditional)</option>
+          <option value="zh-HK">Chinese (Cantonese)</option>
+        </select></label>
+    </div>
+    <label class="vc-cfg-field" style="margin-top:12px"><span class="vc-cfg-lbl">Speech hints <em>optional &mdash; words STT should recognize</em></span>
+      <input type="text" id="vc-hints" class="vc-cfg-input" autocomplete="off" spellcheck="false"
+        placeholder="comma-separated, e.g. your company name, appointment, planning, change of plans"></label>
+    <label class="vc-cfg-check"><input type="checkbox" id="vc-record"> Record calls &mdash; full audio, listen back after the call ends</label>
+      <div class="vc-obj-status" id="vc-obj-status"></div>
+    </div>
+  </div>
   <div class="vc-layout">
     <aside class="vc-list" id="vc-list"><div class="empty-placeholder">Loading…</div></aside>
     <section class="vc-detail" id="vc-detail"><div class="empty-placeholder">Select a call to watch its transcript.</div></section>

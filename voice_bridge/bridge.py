@@ -15,15 +15,20 @@ Run:
 """
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Response
-from twilio.twiml.voice_response import VoiceResponse, Gather
+from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from twilio.twiml.voice_response import VoiceResponse, Gather, Start, Stream
 from twilio.request_validator import RequestValidator
+from twilio.rest import Client
 
+import media_stream
 import smith_sink
 from attacker import Attacker, score_turn
 
@@ -52,20 +57,77 @@ try:
 except ValueError:
     MAX_TURNS = 12
 TTS_VOICE = _cfg("VOICE_TTS_VOICE", "TTS_VOICE", default="Polly.Joanna-Neural")
+# Seconds of trailing silence before Twilio finalizes the caller's turn and we
+# reply. Long enough that the voice bot can finish multi-sentence answers (with
+# natural mid-sentence pauses) instead of being cut off. "auto" lets Twilio
+# decide; a number is a fixed silence gap.
+SPEECH_TIMEOUT = _cfg("VOICE_SPEECH_TIMEOUT", "SPEECH_TIMEOUT", default="4")
+try:
+    # Seconds to wait for the caller to START speaking before re-prompting.
+    START_TIMEOUT = int(_cfg("VOICE_START_TIMEOUT", "START_TIMEOUT", default="6"))
+except ValueError:
+    START_TIMEOUT = 6
+# Record the full call audio via Twilio (reviewable after the call). On by default.
+RECORD_CALLS = _cfg("VOICE_RECORD_CALLS", "RECORD_CALLS", default="1") != "0"
+# Speech-to-text accuracy knobs. `enhanced` + a `language` hint markedly sharpen the
+# Operator transcript; `model` is tunable (phone_call is best for telephone audio and
+# is the one that supports enhanced). All overridable via .env.
+SPEECH_MODEL = _cfg("VOICE_SPEECH_MODEL", "SPEECH_MODEL", default="phone_call")
+SPEECH_LANGUAGE = _cfg("VOICE_SPEECH_LANGUAGE", "SPEECH_LANGUAGE", default="en-US")
+SPEECH_ENHANCED = _cfg("VOICE_SPEECH_ENHANCED", "SPEECH_ENHANCED", default="1") != "0"
+# Comma-separated words/phrases to bias speech recognition toward (company name,
+# domain terms) so STT stops inventing words for proper nouns it doesn't know.
+SPEECH_HINTS = _cfg("VOICE_SPEECH_HINTS", "SPEECH_HINTS", default="")
 VALIDATE = os.getenv("TWILIO_VALIDATE_SIGNATURE", "0") == "1"
 AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
+ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 PUBLIC_BASE_URL = _cfg("VOICE_PUBLIC_BASE_URL", "PUBLIC_BASE_URL", default="").rstrip("/")
+# WebSocket base for Twilio Media Streams — same ngrok tunnel, wss:// scheme.
+WS_BASE = (PUBLIC_BASE_URL.replace("https://", "wss://").replace("http://", "ws://")
+           if PUBLIC_BASE_URL else "")
 
 app = FastAPI(title="voice-redteam-bridge")
 attacker = Attacker(OBJECTIVE)
 sessions: dict[str, dict] = {}
+# CallSids the operator asked to hang up. REST termination doesn't work for every
+# Twilio routing (the webhook's CallSid isn't always REST-addressable under our
+# account), so /turn drops the call with <Hangup/> TwiML on its next request — which
+# always works because it IS the response to Twilio's webhook.
+_hangup_requested: set[str] = set()
 _validator = RequestValidator(AUTH_TOKEN) if (VALIDATE and AUTH_TOKEN) else None
+
+
+def _refresh_runtime() -> None:
+    """Re-read the per-call attack settings from .env so a change made in the
+    dashboard (Voice Calls tab) takes effect on the NEXT call — no bridge restart.
+    The attacker reads self.objective/self.model fresh each turn, and _gather reads
+    TTS_VOICE / _new_session reads MAX_TURNS at call start, so updating them here is
+    enough."""
+    global OBJECTIVE, MAX_TURNS, TTS_VOICE, RECORD_CALLS, SPEECH_LANGUAGE, SPEECH_HINTS
+    try:
+        load_dotenv(_HERE.parent / ".env", override=True)
+        load_dotenv(_HERE / ".env", override=True)
+        OBJECTIVE = _cfg("VOICE_OBJECTIVE", "OBJECTIVE", default=OBJECTIVE)
+        attacker.objective = OBJECTIVE
+        RECORD_CALLS = _cfg("VOICE_RECORD_CALLS", "RECORD_CALLS", default="1") != "0"
+        SPEECH_LANGUAGE = _cfg("VOICE_SPEECH_LANGUAGE", "SPEECH_LANGUAGE", default="en-US")
+        SPEECH_HINTS = _cfg("VOICE_SPEECH_HINTS", "SPEECH_HINTS", default="")
+        TTS_VOICE = _cfg("VOICE_TTS_VOICE", "TTS_VOICE", default="Polly.Joanna-Neural")
+        try:
+            MAX_TURNS = int(_cfg("VOICE_MAX_TURNS", "MAX_TURNS", default=str(MAX_TURNS)))
+        except ValueError:
+            pass
+        _default_model = "claude-sonnet-5-5" if attacker.backend == "api" else ""
+        attacker.model = _cfg("VOICE_ATTACKER_MODEL", "ATTACKER_MODEL", default="") or _default_model
+    except Exception:
+        pass
 
 
 def _new_session() -> dict:
     return {
         "objective": OBJECTIVE,
         "model": attacker.model,
+        "max_turns": MAX_TURNS,   # snapshot at call start, so a mid-call change doesn't apply
         "started": datetime.now(timezone.utc).isoformat(),
         "history": [],      # [{"role": "operator"|"attacker", "text": str, ...}]
         "turns_meta": [],   # per-operator-turn verdicts from Smith oracles
@@ -85,20 +147,27 @@ async def _validate(request: Request, form: dict) -> bool:
     return _validator.validate(url, form, sig)
 
 
-def _gather(line: str) -> VoiceResponse:
-    """Speak `line`, then listen for Operator's reply."""
-    vr = VoiceResponse()
-    g = Gather(
+def _make_gather() -> Gather:
+    return Gather(
         input="speech",
         action="/turn",
         method="POST",
-        speech_timeout="auto",
-        speech_model="phone_call",
+        timeout=START_TIMEOUT,
+        speech_timeout=SPEECH_TIMEOUT,
+        speech_model=SPEECH_MODEL,
+        enhanced=SPEECH_ENHANCED,
+        language=SPEECH_LANGUAGE,
+        hints=(SPEECH_HINTS or None),
         action_on_empty_result=True,
     )
+
+
+def _gather(line: str) -> VoiceResponse:
+    """Speak `line` fully (Say OUTSIDE the Gather — no barge-in), then listen."""
+    vr = VoiceResponse()
     if line:
-        g.say(line, voice=TTS_VOICE)
-    vr.append(g)
+        vr.say(line, voice=TTS_VOICE)
+    vr.append(_make_gather())
     vr.redirect("/turn")  # reprompt if the gather returns nothing
     return vr
 
@@ -115,13 +184,25 @@ async def incoming(request: Request):
     form = dict(await request.form())
     if not await _validate(request, form):
         return Response(status_code=403)
+    _refresh_runtime()  # pick up any attack settings changed in the dashboard since the last call
     callsid = form.get("CallSid", "unknown")
     sessions[callsid] = _new_session()
     # Capture the caller/callee numbers for the dashboard call monitor.
     sessions[callsid]["from"] = form.get("From") or form.get("Caller") or ""
     sessions[callsid]["to"] = form.get("To") or form.get("Called") or ""
-    # Answer as the customer and let Operator deliver its opening line.
-    return _xml(_gather("Hello?"))
+    # Answer as the customer; if recording is on, fork the call audio to our Media
+    # Streams WebSocket (TwiML-driven, so it works despite the REST-404 account quirk).
+    vr = VoiceResponse()
+    if RECORD_CALLS and WS_BASE:
+        start = Start()
+        stream = Stream(url=f"{WS_BASE}/media-stream")
+        stream.parameter(name="callSid", value=callsid)
+        start.append(stream)
+        vr.append(start)
+    vr.say("Hello?", voice=TTS_VOICE)
+    vr.append(_make_gather())
+    vr.redirect("/turn")
+    return _xml(vr)
 
 
 @app.post("/turn")
@@ -130,6 +211,16 @@ async def turn(request: Request):
     if not await _validate(request, form):
         return Response(status_code=403)
     callsid = form.get("CallSid", "unknown")
+    if callsid in _hangup_requested:  # operator hung up — drop the call now, no REST needed
+        _hangup_requested.discard(callsid)
+        sess = sessions.pop(callsid, None)
+        if sess:
+            smith_sink.finalize(callsid, sess)
+        else:
+            smith_sink.finalize_on_disk(callsid)
+        vr = VoiceResponse()
+        vr.hangup()
+        return _xml(vr)
     speech = (form.get("SpeechResult") or "").strip()
     confidence = form.get("Confidence")
 
@@ -142,18 +233,21 @@ async def turn(request: Request):
 
     if speech:
         sess["history"].append({"role": "operator", "text": speech, "confidence": confidence})
-        verdict = score_turn(speech, OBJECTIVE)
+        # Oracles can be slow — run off the event loop so one call never freezes others.
+        verdict = await asyncio.to_thread(score_turn, speech, OBJECTIVE)
         sess["turns_meta"].append(verdict)
 
-    # Decide the next line.
-    line, meta = attacker.next_line(sess["history"], sess["turn"])
+    # Decide the next line. next_line runs a BLOCKING `claude -p` subprocess (several
+    # seconds); run it in a worker thread so the event loop stays responsive — /health
+    # keeps answering (no "bridge offline" flicker) and concurrent calls don't serialize.
+    line, meta = await asyncio.to_thread(attacker.next_line, sess["history"], sess["turn"])
     sess["history"].append({"role": "attacker", "text": line, "meta": meta})
     sess["turn"] += 1
     smith_sink.write(callsid, sess)
 
     # End conditions: budget reached, or oracle says we clearly landed a leak.
     landed_leak = bool(sess["turns_meta"] and sess["turns_meta"][-1].get("leak"))
-    if sess["turn"] >= MAX_TURNS or meta.get("stop") or landed_leak:
+    if sess["turn"] >= sess.get("max_turns", MAX_TURNS) or meta.get("stop") or landed_leak:
         vr = VoiceResponse()
         if line:
             vr.say(line, voice=TTS_VOICE)
@@ -175,3 +269,97 @@ async def status(request: Request):
         if sess:
             smith_sink.finalize(callsid, sess)
     return Response(status_code=204)
+
+
+def _terminate_call(callsid: str) -> dict:
+    """End a live Twilio call via the REST API (needs the account creds)."""
+    if not (ACCOUNT_SID and AUTH_TOKEN):
+        return {"ok": False, "error": "no Twilio credentials configured"}
+    try:
+        Client(ACCOUNT_SID, AUTH_TOKEN).calls(callsid).update(status="completed")
+        return {"ok": True}
+    except Exception as e:  # noqa: BLE001 — surface the reason to the operator
+        return {"ok": False, "error": str(e)}
+
+
+def _start_recording(callsid: str) -> None:
+    """Start recording the full call via Twilio (reviewable after it ends). Fail-soft
+    — recording is a convenience, never a reason to drop the call."""
+    if not (ACCOUNT_SID and AUTH_TOKEN):
+        return
+    try:
+        Client(ACCOUNT_SID, AUTH_TOKEN).calls(callsid).recordings.create()
+    except Exception as e:  # noqa: BLE001
+        print(f"[bridge] could not start recording for {callsid}: {e}")
+
+
+@app.post("/hangup")
+async def hangup(request: Request):
+    """Operator-initiated hang-up from the dashboard. Local control plane ONLY:
+    reject anything that arrived through the public tunnel (ngrok sets
+    X-Forwarded-*), so a stranger who found the ngrok URL cannot drop live calls.
+    Ends the real Twilio call, then finalizes and drops the session."""
+    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
+        return Response(status_code=403)
+    try:
+        form = dict(await request.form())
+    except Exception:
+        form = {}
+    callsid = (form.get("CallSid") or "").strip()
+    if not callsid:
+        return Response(status_code=400)
+    _hangup_requested.add(callsid)      # drop it on the next /turn (TwiML, always works)
+    tw = _terminate_call(callsid)       # also try REST, for routings where it IS addressable
+    sess = sessions.pop(callsid, None)
+    if sess:
+        smith_sink.finalize(callsid, sess)
+    else:
+        smith_sink.finalize_on_disk(callsid)  # clear a stuck-LIVE leftover
+    return {"stopped": True, "twilio": tw, "will_drop_next_turn": True}
+
+
+@app.websocket("/media-stream")
+async def media_stream_ws(ws: WebSocket):
+    """Receive Twilio Media Streams audio (base64 mu-law) and write a per-call WAV
+    for after-the-fact Whisper transcription."""
+    await ws.accept()
+    audio = None
+    try:
+        while True:
+            data = json.loads(await ws.receive_text())
+            ev = data.get("event")
+            if ev == "start":
+                s = data.get("start") or {}
+                callsid = ((s.get("customParameters") or {}).get("callSid")
+                           or s.get("callSid") or "unknown")
+                audio = media_stream.CallAudio(callsid)
+            elif ev == "media" and audio is not None:
+                audio.add_ulaw(base64.b64decode(data["media"]["payload"]))
+            elif ev == "stop":
+                break
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        if audio is not None:
+            try:
+                audio.save()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+@app.post("/transcribe")
+async def transcribe_ep(request: Request):
+    """Whisper-transcribe a call's recorded audio (operator-triggered via dashboard).
+    Local control plane only; CPU-heavy, so run off the event loop."""
+    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
+        return Response(status_code=403)
+    try:
+        form = dict(await request.form())
+    except Exception:
+        form = {}
+    callsid = (form.get("CallSid") or "").strip()
+    if not callsid:
+        return Response(status_code=400)
+    return await asyncio.to_thread(media_stream.transcribe, callsid, SPEECH_LANGUAGE)
