@@ -48,18 +48,17 @@ def _cluster_base(host: str) -> str | None:
     return "kubernetes.default" if hl.startswith("kubernetes.default") else None
 
 
-def _new_internal_hosts(text: str, cur: dict, reached_via_pivot: bool = False) -> list[str]:
+def _new_internal_hosts(text: str, cur: dict) -> list[str]:
     """Internal host keys named in `text` that aren't already known/out-of-scope. Collapses K8s
-    service short-name/FQDN variants so one service isn't promoted as several hosts. When
-    ``reached_via_pivot`` the target's loopback (SSRF/RCE-reached localhost services) is admitted
-    too — see ``netextract.extract_internal_hosts``."""
+    service short-name/FQDN variants so one service isn't promoted as several hosts. Loopback
+    (127/8) is never promoted — see ``netextract.extract_internal_hosts``."""
     from core.session import surface_ledger as _ledger
     known = _known_hosts(cur)
     known_bases = {b for b in (_cluster_base(k) for k in known) if b}
     new: list[str] = []
     seen: set[str] = set()
     seen_bases: set[str] = set()
-    for h in netextract.extract_internal_hosts(text or "", reached_via_pivot=reached_via_pivot):
+    for h in netextract.extract_internal_hosts(text or ""):
         hk = _ledger.host_key(h)
         if not hk or hk in known or hk in seen:
             continue
@@ -139,7 +138,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
         cur = scan_session.get()
         if not scan_session.deep_pivot_enabled(cur):
             return []
-        new = _new_internal_hosts(text, cur, reached_via_pivot=netextract.reached_via_pivot(text))
+        new = _new_internal_hosts(text, cur)
         if not new:
             return []
         ips = [h for h in new if netextract.looks_like_ip(h)]
@@ -229,7 +228,7 @@ def request_pivot_scope(text: str, source: str = "") -> list[str]:
         cur = scan_session.get()
         if not cur or scan_session.deep_pivot_enabled(cur):
             return []
-        new = _new_internal_hosts(text, cur, reached_via_pivot=netextract.reached_via_pivot(text))
+        new = _new_internal_hosts(text, cur)
         if not new:
             return []
         from core.wishlist import wishlist_queue
