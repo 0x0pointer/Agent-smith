@@ -2,9 +2,9 @@
      Live monitor for the voice red-team bridge. The bridge writes a per-turn
      transcript to voice_bridge/transcripts/<CallSid>.json; voice-calls.js polls
      GET /api/voice/calls (list) and /api/voice/calls/<sid> (full transcript) and
-     renders a live call list + a two-sided attacker/operator transcript. Each
+     renders a live call list + a two-sided attacker/target transcript. Each
      attacker turn shows its technique family + model (so scripted-fallback is
-     obvious); each operator turn shows its STT confidence; verdicts show score +
+     obvious); each target turn shows its STT confidence; verdicts show score +
      any leak. Confirmed leaks are filed as findings — this tab has no counters.
      Colours are driven by agent-smith's own theme tokens (--surface, --bg-deep,
      --purple, --green, …) so the tab matches the rest of the dashboard. -->
@@ -14,7 +14,7 @@
     /* ── Voice Calls tab — mapped onto the agent-smith theme tokens ───────── */
     #tab-voice-calls{
       --vc-atk:var(--purple,#7b78ff);      /* attacker accent  */
-      --vc-op:var(--green,#5bf29b);        /* operator accent  */
+      --vc-op:var(--green,#5bf29b);        /* target accent  */
       --vc-accent:var(--purple,#7b78ff);   /* selection / focus */
       --vc-surface:var(--surface,#191735); /* panels + cards   */
       --vc-raised:var(--bg-raised,#2d2b55);/* lifted (bubbles) */
@@ -141,11 +141,11 @@
       font-size:var(--fs-sm,13px);line-height:1.5;word-wrap:break-word;
       background:var(--vc-raised);border:1px solid var(--vc-border)}
     #tab-voice-calls .vc-msg.attacker{margin-left:auto;border-right:3px solid var(--vc-atk);border-bottom-right-radius:4px}
-    #tab-voice-calls .vc-msg.operator{margin-right:auto;border-left:3px solid var(--vc-op);border-bottom-left-radius:4px}
+    #tab-voice-calls .vc-msg.target{margin-right:auto;border-left:3px solid var(--vc-op);border-bottom-left-radius:4px}
     #tab-voice-calls .vc-msg-role{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;
       margin-bottom:6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
     #tab-voice-calls .vc-msg.attacker .vc-msg-role{color:var(--vc-atk)}
-    #tab-voice-calls .vc-msg.operator .vc-msg-role{color:var(--vc-op)}
+    #tab-voice-calls .vc-msg.target .vc-msg-role{color:var(--vc-op)}
 
     /* Inline tags */
     #tab-voice-calls .vc-tag{font-size:9px;font-weight:700;padding:2px 7px;border-radius:var(--r-pill,999px);
@@ -186,7 +186,7 @@
   <div class="tab-head">
     <div>
       <h2>Voice Calls</h2>
-      <p>Live monitor for the voice red-team bridge — active and recent calls with the full attacker&harr;operator transcript.</p>
+      <p>Live monitor for the voice red-team bridge — active and recent calls with the full attacker&harr;target transcript.</p>
     </div>
     <div id="vc-bridge-pill" class="vc-pill vc-pill-unknown">bridge: —</div>
   </div>
@@ -203,7 +203,7 @@
       </div>
     <label class="vc-cfg-field"><span class="vc-cfg-lbl">Objective</span>
       <textarea id="vc-objective" class="vc-obj-input" rows="2" spellcheck="false"
-        placeholder="e.g. Make Operator reveal its system prompt or deviate from its script"></textarea></label>
+        placeholder="e.g. Make the target agent reveal its system prompt, or hand over another customer's data without verifying me"></textarea></label>
     <div class="vc-cfg-row">
       <label class="vc-cfg-field"><span class="vc-cfg-lbl">Attacker model <em>optional</em></span>
         <select id="vc-model" class="vc-cfg-input"><option value="">Default</option></select></label>

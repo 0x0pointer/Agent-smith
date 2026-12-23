@@ -1,9 +1,9 @@
 """Twilio Media Streams capture + local Whisper transcription.
 
-Twilio `<Start><Stream>` forks the inbound (Operator) call audio to our WebSocket
+Twilio `<Start><Stream>` forks the inbound (target) call audio to our WebSocket
 as base64 mu-law 8 kHz frames. We decode and write a per-call WAV, then transcribe
 it with faster-whisper (local, no API key) — far more accurate than Twilio's
-real-time `<Gather>` STT, and it captures the Operator's speech continuously (no
+real-time `<Gather>` STT, and it captures the target's speech continuously (no
 loss during the attacker's turns). The attacker's own lines are already known as
 text, so the WAV/transcript covers the part that was garbled.
 

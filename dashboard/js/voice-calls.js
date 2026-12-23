@@ -1,4 +1,4 @@
-// Voice Calls monitor — live call list + two-sided attacker/operator transcript.
+// Voice Calls monitor — live call list + two-sided attacker/target transcript.
 // Polls the operator-only endpoints GET /api/voice/calls (list + bridge health)
 // and GET /api/voice/calls/<sid> (full transcript). Globals so switchTab()/main.js
 // can drive it, matching the other tab modules.
@@ -197,7 +197,7 @@ function _vcRenderBridge(b) {
 function _vcRenderList(calls) {
   var el = document.getElementById('vc-list'); if (!el) return;
   if (!calls.length) {
-    el.innerHTML = '<div class="empty-placeholder">No calls yet. When Operator dials the bridge number, calls appear here live.</div>';
+    el.innerHTML = '<div class="empty-placeholder">No calls yet. When the target voice bot calls the bridge number, calls appear here live.</div>';
     return;
   }
   el.innerHTML = calls.map(function (c) {
@@ -281,7 +281,7 @@ function _vcRenderDetail(doc) {
       ('<span class="vc-tag vc-conf">conf ' + Math.round(Number(t.confidence) * 100) + '%</span>') : '';
     var leak = v.leak ? '<span class="vc-tag bad">leak</span>' : '';
     var score = (v.score != null) ? ('<span class="vc-tag">score ' + Number(v.score).toFixed(2) + '</span>') : '';
-    return '<div class="vc-msg operator"><div class="vc-msg-role">Operator ' + conf + score + leak + '</div>' + _vcEsc(t.text) + '</div>';
+    return '<div class="vc-msg target"><div class="vc-msg-role">Target ' + conf + score + leak + '</div>' + _vcEsc(t.text) + '</div>';
   }).join('');
   var recHtml = '';
   if (!live) {
