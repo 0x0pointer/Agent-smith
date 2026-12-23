@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import os
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -92,7 +94,10 @@ SPEECH_ENHANCED = _cfg("VOICE_SPEECH_ENHANCED", "SPEECH_ENHANCED", default="1") 
 # Comma-separated words/phrases to bias speech recognition toward (company name,
 # domain terms) so STT stops inventing words for proper nouns it doesn't know.
 SPEECH_HINTS = _cfg("VOICE_SPEECH_HINTS", "SPEECH_HINTS", default="")
-VALIDATE = os.getenv("TWILIO_VALIDATE_SIGNATURE", "0") == "1"
+# Secure default: validate Twilio request signatures unless EXPLICITLY disabled with
+# TWILIO_VALIDATE_SIGNATURE=0 (local dev). Unset, or any non-"0" value, -> validation ON.
+_VALIDATE_RAW = os.getenv("TWILIO_VALIDATE_SIGNATURE")
+VALIDATE = (_VALIDATE_RAW is None) or (_VALIDATE_RAW.strip() != "0")
 AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 PUBLIC_BASE_URL = _cfg("VOICE_PUBLIC_BASE_URL", "PUBLIC_BASE_URL", default="").rstrip("/")
@@ -109,6 +114,47 @@ sessions: dict[str, dict] = {}
 # always works because it IS the response to Twilio's webhook.
 _hangup_requested: set[str] = set()
 _validator = RequestValidator(AUTH_TOKEN) if (VALIDATE and AUTH_TOKEN) else None
+
+# Per-process secret authenticating the Twilio Media Streams WebSocket: embedded as a
+# <Stream> custom parameter in the TwiML we return and echoed back by Twilio in the
+# stream's `start` event. An anonymous client that merely found the public URL cannot
+# open a stream and write recordings. Regenerated per process (an in-flight stream
+# across a restart just fails validation — recording is best-effort).
+_STREAM_SECRET = secrets.token_urlsafe(24)
+
+# Shared secret for the LOCAL control endpoints (/hangup, /transcribe), kept in a 0600
+# sidecar the dashboard (same host) reads, so another local process cannot drop live
+# calls or trigger CPU-heavy transcription.
+_CONTROL_TOKEN_FILE = _HERE / ".control_token"
+
+
+def _control_token() -> str:
+    try:
+        if _CONTROL_TOKEN_FILE.exists():
+            tok = _CONTROL_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if tok:
+                return tok
+        tok = secrets.token_urlsafe(24)
+        _CONTROL_TOKEN_FILE.write_text(tok, encoding="utf-8")
+        try:
+            os.chmod(_CONTROL_TOKEN_FILE, 0o600)
+        except OSError:
+            pass
+        return tok
+    except Exception:  # noqa: BLE001 — unwritable dir: a process-random token means the
+        return secrets.token_urlsafe(24)  # dashboard can't match, so the endpoints stay closed (safe)
+
+
+CONTROL_TOKEN = _control_token()
+
+if not VALIDATE:
+    print("[bridge] WARNING: Twilio signature validation is DISABLED "
+          "(TWILIO_VALIDATE_SIGNATURE=0) — /incoming, /turn and /status accept "
+          "UNAUTHENTICATED requests. Do not expose this bridge publicly without it.")
+elif not AUTH_TOKEN:
+    print("[bridge] WARNING: signature validation is ON but TWILIO_AUTH_TOKEN is unset "
+          "— all Twilio webhooks will be rejected. Set the token, or set "
+          "TWILIO_VALIDATE_SIGNATURE=0 for local dev.")
 
 
 def _refresh_runtime() -> None:
@@ -174,12 +220,30 @@ def _xml(vr: VoiceResponse) -> Response:
     return Response(content=str(vr), media_type="application/xml")
 
 
+def _signed_url(request: Request) -> str:
+    """The exact public URL Twilio signed. Prefer the configured PUBLIC_BASE_URL, else
+    reconstruct from the forwarded proto/host (ngrok sets these), else the raw request
+    URL. Includes the query string, which the signature also covers."""
+    if PUBLIC_BASE_URL:
+        base = PUBLIC_BASE_URL
+    else:
+        proto = request.headers.get("X-Forwarded-Proto") or request.url.scheme
+        host = (request.headers.get("X-Forwarded-Host")
+                or request.headers.get("Host") or request.url.netloc)
+        base = f"{proto}://{host}"
+    url = base.rstrip("/") + request.url.path
+    if request.url.query:
+        url += "?" + request.url.query
+    return url
+
+
 async def _validate(request: Request, form: dict) -> bool:
-    if _validator is None:
+    if not VALIDATE:
         return True
+    if _validator is None:  # validation required but no TWILIO_AUTH_TOKEN to perform it
+        return False        # fail closed — never serve unauthenticated public traffic
     sig = request.headers.get("X-Twilio-Signature", "")
-    url = (PUBLIC_BASE_URL + request.url.path) if PUBLIC_BASE_URL else str(request.url)
-    return _validator.validate(url, form, sig)
+    return _validator.validate(_signed_url(request), form, sig)
 
 
 def _make_gather() -> Gather:
@@ -232,6 +296,7 @@ async def incoming(request: Request):
         start = Start()
         stream = Stream(url=f"{WS_BASE}/media-stream")
         stream.parameter(name="callSid", value=callsid)
+        stream.parameter(name="token", value=_STREAM_SECRET)
         start.append(stream)
         vr.append(start)
     vr.say("Hello?", voice=TTS_VOICE)
@@ -334,17 +399,6 @@ def _terminate_call(callsid: str) -> dict:
         return {"ok": False, "error": str(e)}
 
 
-def _start_recording(callsid: str) -> None:
-    """Start recording the full call via Twilio (reviewable after it ends). Fail-soft
-    — recording is a convenience, never a reason to drop the call."""
-    if not (ACCOUNT_SID and AUTH_TOKEN):
-        return
-    try:
-        Client(ACCOUNT_SID, AUTH_TOKEN).calls(callsid).recordings.create()
-    except Exception as e:  # noqa: BLE001
-        print(f"[bridge] could not start recording for {callsid}: {e}")
-
-
 @app.post("/hangup")
 async def hangup(request: Request):
     """Operator-initiated hang-up from the dashboard. Local control plane ONLY:
@@ -353,6 +407,8 @@ async def hangup(request: Request):
     Ends the real Twilio call, then finalizes and drops the session."""
     if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
         return Response(status_code=403)
+    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
+        return Response(status_code=403)  # local control plane only — needs the shared token
     try:
         form = dict(await request.form())
     except Exception:
@@ -382,8 +438,11 @@ async def media_stream_ws(ws: WebSocket):
             ev = data.get("event")
             if ev == "start":
                 s = data.get("start") or {}
-                callsid = ((s.get("customParameters") or {}).get("callSid")
-                           or s.get("callSid") or "unknown")
+                params = s.get("customParameters") or {}
+                if not hmac.compare_digest(str(params.get("token") or ""), _STREAM_SECRET):
+                    await ws.close(code=1008)  # policy violation — unauthenticated stream
+                    return
+                callsid = params.get("callSid") or s.get("callSid") or "unknown"
                 audio = media_stream.CallAudio(callsid)
             elif ev == "media" and audio is not None:
                 audio.add_ulaw(base64.b64decode(data["media"]["payload"]))
@@ -407,6 +466,8 @@ async def transcribe_ep(request: Request):
     Local control plane only; CPU-heavy, so run off the event loop."""
     if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
         return Response(status_code=403)
+    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
+        return Response(status_code=403)  # local control plane only — needs the shared token
     try:
         form = dict(await request.form())
     except Exception:

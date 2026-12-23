@@ -32,8 +32,10 @@ function _vcUpdateSummary() {
   if (model === 'Default') model = '';
   var turns = (document.getElementById('vc-max-turns') || {}).value || '';
   var hints = (document.getElementById('vc-hints') || {}).value || '';
+  var ctx = (document.getElementById('vc-target-context') || {}).value || '';
   var bits = [];
   if (obj) bits.push(obj.length > 56 ? obj.slice(0, 56) + '…' : obj);
+  if (ctx) bits.push('context set');
   if (model) bits.push(model);
   if (turns) bits.push(turns + ' turns');
   if (hints) bits.push('hints set');
@@ -104,6 +106,7 @@ async function _vcLoadConfig() {
     if (!r.ok) return;
     var d = await r.json();
     _vcSetIfIdle('vc-objective', d.objective || '');
+    _vcSetIfIdle('vc-target-context', d.target_context || '');
     var modelSel = document.getElementById('vc-model');
     if (modelSel && document.activeElement !== modelSel) {
       await _vcLoadAgents();
@@ -163,6 +166,7 @@ async function _vcSaveConfig() {
   if (!obj) { _st('err', 'Objective cannot be empty.'); return; }
   var payload = {
     objective: obj,
+    target_context: _v('vc-target-context').trim(),
     model: _v('vc-model').trim(),
     tts_voice: _v('vc-tts'),
     speech_language: _v('vc-language'),

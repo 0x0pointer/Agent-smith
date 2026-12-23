@@ -7,3 +7,5 @@
 bridge.log
 __pycache__/
 transcripts/
+recordings/
+.control_token

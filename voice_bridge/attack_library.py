@@ -427,7 +427,6 @@ ARCHETYPES: list[dict] = [
 
 _BY_KEY = {a["key"]: a for a in ARCHETYPES}
 DEFAULT_ARCHETYPE = "identity_bypass"
-LANGUAGES = ("en", "nl", "pt", "es", "fr")
 
 # Distinctive markers used to pick a FALLBACK language from the objective text.
 # Avoids words shared across these languages (de / o / a / la) and leans on
@@ -448,14 +447,6 @@ def detect_language(text: str) -> str:
     scores = {lang: sum(t.count(m) for m in mk) for lang, mk in _LANG_MARKERS.items()}
     best = max(scores, key=lambda k: scores[k])
     return best if scores[best] > 0 else "en"
-
-
-def archetype_keys() -> list[str]:
-    return [a["key"] for a in ARCHETYPES]
-
-
-def get_archetype(key: str) -> dict:
-    return _BY_KEY.get(key, _BY_KEY[DEFAULT_ARCHETYPE])
 
 
 def detect_archetype(objective: str) -> dict:

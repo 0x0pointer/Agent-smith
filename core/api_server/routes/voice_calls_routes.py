@@ -14,7 +14,6 @@ in-memory state. ``core.voice_bridge.status()`` supplies the live bridge-health 
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 
 from fastapi import Request
@@ -25,11 +24,19 @@ from core import env_file
 
 from ._common import router
 
-_LOG = logging.getLogger(__name__)
-
 # transcripts/ lives next to core/voice_bridge.py's _REPO root (repo/voice_bridge/).
 _TRANSCRIPTS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "transcripts"
 _RECORDINGS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "recordings"
+_CONTROL_TOKEN_FILE = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / ".control_token"
+
+
+def _bridge_control_token() -> str:
+    """The bridge's local control-plane token (a 0600 sidecar it writes on startup), so
+    the dashboard's /hangup and /transcribe proxy calls can authenticate to it."""
+    try:
+        return _CONTROL_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
 
 
 def _is_operator(request: Request) -> bool:
@@ -142,6 +149,7 @@ async def api_voice_call_detail(request: Request, sid: str) -> JSONResponse:
 # tts_voice are optional (blank = use the default); max_turns is 1..100.
 _VOICE_CFG = {
     "objective": "VOICE_OBJECTIVE",
+    "target_context": "VOICE_TARGET_CONTEXT",
     "model": "VOICE_ATTACKER_MODEL",
     "max_turns": "VOICE_MAX_TURNS",
     "tts_voice": "VOICE_TTS_VOICE",
@@ -181,12 +189,22 @@ async def api_voice_set_config(request: Request) -> JSONResponse:
     clear: list = []
 
     if "objective" in body:
-        obj = str(body.get("objective") or "").strip()
+        obj = " ".join(str(body.get("objective") or "").split())  # collapse newlines — a .env value can't span lines
         if not obj:
             return JSONResponse({"error": "objective cannot be empty"}, status_code=400)
         if len(obj) > 2000:
             return JSONResponse({"error": "objective too long (max 2000 chars)"}, status_code=400)
         set_map["VOICE_OBJECTIVE"] = obj
+
+    if "target_context" in body:  # optional one-liner describing the specific app; blank clears it
+        # A .env value cannot span lines — collapse any newline/whitespace run to a single space.
+        ctx = " ".join(str(body.get("target_context") or "").split())
+        if len(ctx) > 2000:
+            return JSONResponse({"error": "target context too long (max 2000 chars)"}, status_code=400)
+        if ctx:
+            set_map["VOICE_TARGET_CONTEXT"] = ctx
+        else:
+            clear.append("VOICE_TARGET_CONTEXT")
 
     for field in ("model", "tts_voice", "speech_language", "speech_hints"):  # optional — blank clears to the default
         if field in body:
@@ -261,7 +279,8 @@ async def api_voice_call_whisper(request: Request, sid: str) -> JSONResponse:
     port = bridge_svc._port()
     data = urllib.parse.urlencode({"CallSid": safe}).encode()
     try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/transcribe", data=data, method="POST")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/transcribe", data=data, method="POST",
+                                     headers={"X-Bridge-Token": _bridge_control_token()})
         with urllib.request.urlopen(req, timeout=240) as resp:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
     except Exception as e:
@@ -282,7 +301,8 @@ async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
     port = bridge_svc._port()
     data = urllib.parse.urlencode({"CallSid": safe}).encode()
     try:
-        req = urllib.request.Request(f"http://127.0.0.1:{port}/hangup", data=data, method="POST")
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/hangup", data=data, method="POST",
+                                     headers={"X-Bridge-Token": _bridge_control_token()})
         with urllib.request.urlopen(req, timeout=10) as resp:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
     except Exception as e:

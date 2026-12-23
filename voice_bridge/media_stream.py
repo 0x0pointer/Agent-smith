@@ -20,6 +20,14 @@ from pathlib import Path
 REC_DIR = Path(__file__).resolve().parent / "recordings"
 REC_DIR.mkdir(exist_ok=True)
 
+# Cap total captured audio per call so a flood of frames (e.g. an unauthenticated WS
+# client, or a very long call) cannot fill the disk. 8 kHz * 2 bytes = 16 KB/s, so the
+# ~28 MB default is ~30 min of audio. Set VOICE_MAX_RECORDING_BYTES=0 to disable.
+try:
+    _MAX_PCM_BYTES = int(os.getenv("VOICE_MAX_RECORDING_BYTES", str(30 * 60 * 16000)))
+except ValueError:
+    _MAX_PCM_BYTES = 30 * 60 * 16000
+
 
 def _safe(s: str) -> str:
     return "".join(c for c in (s or "") if c.isalnum() or c in "-_") or "unknown"
@@ -42,6 +50,8 @@ class CallAudio:
 
     def add_ulaw(self, ulaw: bytes) -> None:
         # mu-law (G.711) -> 16-bit linear PCM
+        if _MAX_PCM_BYTES and len(self._pcm) >= _MAX_PCM_BYTES:
+            return  # cap reached — stop accumulating (recording is best-effort)
         self._pcm += audioop.ulaw2lin(ulaw, 2)
 
     def save(self) -> Path | None:

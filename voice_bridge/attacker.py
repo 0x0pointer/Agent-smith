@@ -208,6 +208,10 @@ class Attacker:
         if self.model:  # blank model (optional) → let the CLI use its own default
             cmd += ["--model", self.model]
         cmd += os.getenv("CLAUDE_EXTRA_ARGS", "").split()
+        # Deny all built-in tools: the attacker only returns a line of text, so
+        # prompt-injected target speech can't drive file/Bash/web tools. Appended last
+        # so a trailing CLAUDE_EXTRA_ARGS token isn't swallowed by this flag's arg list.
+        cmd += ["--tools", ""]
         with tempfile.TemporaryDirectory() as empty:
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env,
                                   cwd=empty, timeout=int(os.getenv("CLAUDE_TIMEOUT", "120")))
