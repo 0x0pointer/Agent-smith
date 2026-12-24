@@ -307,3 +307,31 @@ async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
     except Exception as e:
         return JSONResponse({"stopped": False, "error": str(e)}, status_code=502)
+
+
+@router.post("/api/voice/calls/{sid}/adjudicate")
+async def api_voice_call_adjudicate(request: Request, sid: str) -> JSONResponse:
+    """Objective-aware LLM adjudication of a finished call — proxied to the bridge's
+    local /adjudicate. Operator-only. Optional JSON body {source: 'live'|'whisper'}
+    (whisper judges the accurate transcript but is slower)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    safe = _safe_sid(sid)
+    if not safe:
+        return JSONResponse({"error": "bad sid"}, status_code=400)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    source = "whisper" if str((body or {}).get("source") or "live") == "whisper" else "live"
+    import urllib.parse
+    import urllib.request
+    port = bridge_svc._port()
+    data = urllib.parse.urlencode({"CallSid": safe, "source": source}).encode()
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/adjudicate", data=data, method="POST",
+                                     headers={"X-Bridge-Token": _bridge_control_token()})
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return JSONResponse(json.loads(resp.read().decode("utf-8")))
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)

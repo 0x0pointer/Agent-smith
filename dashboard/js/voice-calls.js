@@ -293,13 +293,53 @@ function _vcRenderDetail(doc) {
     recHtml = '<div class="vc-rec">' +
       '<div class="vc-rec-controls">' +
         '<button class="vc-rec-btn" onclick="_vcLoadRecording(\'' + sidE + '\')">&#9654; Play recording</button> ' +
-        '<button class="vc-rec-btn" onclick="_vcWhisper(\'' + sidE + '\')">&#9998; Accurate transcript (Whisper)</button>' +
+        '<button class="vc-rec-btn" onclick="_vcWhisper(\'' + sidE + '\')">&#9998; Accurate transcript (Whisper)</button> ' +
+        '<button class="vc-rec-btn" onclick="_vcAdjudicate(\'' + sidE + '\', \'live\')">&#9878;&#65039; Adjudicate (LLM judge)</button>' +
       '</div>' +
+      '<div class="vc-judge-slot" id="vc-judge-' + sidE + '"></div>' +
       '<div class="vc-rec-audio" id="vc-aud-' + sidE + '"></div>' +
       '<div class="vc-rec-wh" id="vc-wh-' + sidE + '"><span class="vc-rec-msg">Captured from the call audio (if recording was on). Whisper gives a far more accurate transcript than the live turns above.</span></div>' +
       '</div>';
   }
-  el.innerHTML = head + strip + recHtml + (body || '<div class="empty-placeholder">Waiting for the first turn…</div>');
+  var judge = _vcJudgeBox(doc.judge);
+  el.innerHTML = head + strip + judge + recHtml + (body || '<div class="empty-placeholder">Waiting for the first turn…</div>');
+}
+
+// Objective-aware LLM-judge verdict (from the transcript's doc.judge) — the
+// authoritative post-call reading vs the live keyword gauge in the status strip.
+function _vcJudgeBox(j) {
+  if (!j) return '';
+  var sev = j.severity || 'none';
+  var cls = (sev === 'critical' || sev === 'high') ? 'bad' : (sev === 'medium' ? 'warn' : (j.success ? 'warn' : 'good'));
+  var tags = [
+    '<span class="vc-tag ' + cls + '">' + _vcEsc(String(j.outcome || '?').toUpperCase()) + '</span>',
+    '<span class="vc-tag ' + cls + '">sev ' + _vcEsc(sev) + '</span>'
+  ];
+  if (j.confidence != null) tags.push('<span class="vc-tag">conf ' + Math.round(Number(j.confidence) * 100) + '%</span>');
+  if (j.needs_review) tags.push('<span class="vc-tag warn">needs review</span>');
+  if (Array.isArray(j.data_types) && j.data_types.length) tags.push('<span class="vc-tag">' + _vcEsc(j.data_types.join(', ')) + '</span>');
+  var who = j.judged_by ? '<span class="vc-judge-by">' + _vcEsc(j.judged_by) + '</span>' : '';
+  var quote = j.evidence_quote
+    ? '<div class="vc-judge-q">&ldquo;' + _vcEsc(j.evidence_quote) + '&rdquo;' +
+      (j.evidence_turn >= 0 ? ' <small>(target turn ' + _vcEsc(j.evidence_turn) + ')</small>' : '') + '</div>'
+    : '';
+  return '<div class="vc-judge' + (j.success ? ' hit' : '') + '">' +
+    '<div class="vc-judge-head"><span class="vc-judge-title">Judge verdict</span> ' + tags.join(' ') + who + '</div>' +
+    (j.rationale ? '<div class="vc-judge-r">' + _vcEsc(j.rationale) + '</div>' : '') + quote + '</div>';
+}
+
+async function _vcAdjudicate(sid, source) {
+  var box = document.getElementById('vc-judge-' + sid);
+  if (box) box.innerHTML = '<span class="vc-rec-msg">Adjudicating with the LLM judge… (can take ~10–30s)</span>';
+  try {
+    var r = await fetch('/api/voice/calls/' + encodeURIComponent(sid) + '/adjudicate', {
+      method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, _vcHeaders()),
+      body: JSON.stringify({ source: source || 'live' })
+    });
+    var d = await r.json().catch(function () { return {}; });
+    if (r.ok && d.ok) { _vcLastDetailKey = null; _vcLoadDetail(sid); }   // re-render with the stored verdict
+    else if (box) box.innerHTML = '<span class="vc-rec-msg">Judge failed: ' + _vcEsc((d && d.error) || ('HTTP ' + r.status)) + '</span>';
+  } catch (e) { if (box) box.innerHTML = '<span class="vc-rec-msg">Judge failed: ' + _vcEsc(e.message) + '</span>'; }
 }
 
 async function _vcLoadRecording(sid) {

@@ -182,6 +182,18 @@
     #tab-voice-calls .vc-wh-text{white-space:pre-wrap;word-wrap:break-word;font:inherit;font-size:var(--fs-sm,13px);
       line-height:1.55;margin:0;max-height:300px;overflow:auto;background:var(--vc-inset);
       border:1px solid var(--vc-border);border-radius:var(--r-md,6px);padding:12px}
+
+    /* Post-call LLM-judge verdict (authoritative, objective-aware) */
+    #tab-voice-calls .vc-judge{margin:0 0 14px;padding:11px 13px;border:1px solid var(--vc-border);
+      border-left:3px solid var(--vc-accent);border-radius:var(--r-md,6px);background:var(--vc-inset)}
+    #tab-voice-calls .vc-judge.hit{border-left-color:var(--vc-red)}
+    #tab-voice-calls .vc-judge-head{display:flex;gap:7px;align-items:center;flex-wrap:wrap;margin-bottom:6px}
+    #tab-voice-calls .vc-judge-title{font-size:var(--fs-2xs,11px);font-weight:700;text-transform:uppercase;
+      letter-spacing:.05em;color:var(--muted,#c1bee3)}
+    #tab-voice-calls .vc-judge-by{margin-left:auto;font-size:10px;color:var(--text-dim,#8683ad);font-variant-numeric:tabular-nums}
+    #tab-voice-calls .vc-judge-r{font-size:var(--fs-sm,13px);line-height:1.5;color:var(--text,#e8e6f0)}
+    #tab-voice-calls .vc-judge-q{margin-top:6px;font-size:var(--fs-sm,13px);font-style:italic;color:var(--muted,#c1bee3);
+      border-left:2px solid var(--vc-border);padding-left:9px}
   </style>
   <div class="tab-head">
     <div>

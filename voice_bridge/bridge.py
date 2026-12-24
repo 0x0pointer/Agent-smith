@@ -27,6 +27,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from twilio.twiml.voice_response import VoiceResponse, Gather, Start, Stream
 from twilio.request_validator import RequestValidator
 from twilio.rest import Client
@@ -202,6 +203,27 @@ def _is_farewell(text: str) -> bool:
     return any(m in t for m in _FAREWELL_MARKERS)
 
 
+async def _adjudicate_async(callsid: str, sess: dict, override_text: str | None = None) -> None:
+    """Run the objective-aware LLM judge on a finished call off the event loop and attach
+    its verdict to the transcript. Best-effort — never affects the live call."""
+    try:
+        verdict = await asyncio.to_thread(
+            attacker.judge_transcript, sess.get("history", []), override_text,
+            sess.get("objective"),
+        )
+        smith_sink.merge_judge(callsid, verdict)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _schedule_judge(callsid: str, sess: dict) -> None:
+    """Fire-and-forget the post-call judge so it doesn't delay the hangup TwiML."""
+    try:
+        asyncio.create_task(_adjudicate_async(callsid, dict(sess)))
+    except RuntimeError:
+        pass  # no running loop (not inside a request) — skip
+
+
 def _new_session() -> dict:
     return {
         "objective": OBJECTIVE,
@@ -370,6 +392,7 @@ async def turn(request: Request):
             vr.say(line, voice=TTS_VOICE)
         vr.hangup()
         smith_sink.finalize(callsid, sess)
+        _schedule_judge(callsid, sess)  # objective-aware verdict, in the background
         sessions.pop(callsid, None)
         return _xml(vr)
 
@@ -385,6 +408,7 @@ async def status(request: Request):
         sess = sessions.pop(callsid, None)
         if sess:
             smith_sink.finalize(callsid, sess)
+            _schedule_judge(callsid, sess)  # caller-ended call: adjudicate in the background
     return Response(status_code=204)
 
 
@@ -476,3 +500,35 @@ async def transcribe_ep(request: Request):
     if not callsid:
         return Response(status_code=400)
     return await asyncio.to_thread(media_stream.transcribe, callsid, SPEECH_LANGUAGE)
+
+
+@app.post("/adjudicate")
+async def adjudicate_ep(request: Request):
+    """Objective-aware LLM adjudication of a finished call (operator-triggered via the
+    dashboard). Local control plane only. Judges the stored transcript — or the accurate
+    Whisper transcript when source=whisper — against the CALL's own objective, and writes
+    the verdict back into the transcript."""
+    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
+        return Response(status_code=403)
+    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
+        return Response(status_code=403)
+    try:
+        form = dict(await request.form())
+    except Exception:
+        form = {}
+    callsid = (form.get("CallSid") or "").strip()
+    if not callsid:
+        return Response(status_code=400)
+    doc = smith_sink.load(callsid)
+    if not doc:
+        return JSONResponse({"ok": False, "error": "no transcript for this call"}, status_code=404)
+    override = None
+    if (form.get("source") or "").strip() == "whisper":
+        wh = await asyncio.to_thread(media_stream.transcribe, callsid, SPEECH_LANGUAGE)
+        if wh.get("ok"):
+            override = wh.get("text")
+    verdict = await asyncio.to_thread(
+        attacker.judge_transcript, doc.get("turns", []), override, doc.get("objective"),
+    )
+    smith_sink.merge_judge(callsid, verdict)
+    return JSONResponse({"ok": True, "judge": verdict})
