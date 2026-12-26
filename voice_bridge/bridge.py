@@ -73,6 +73,14 @@ except ValueError:
     STALL_TURNS = 12
 # Don't let the stall guard fire before the attack has had a real runway.
 MIN_TURNS_BEFORE_STALL = 6
+# P2 feedback loop: after this many target turns with no score gain on the CURRENT
+# technique, PIVOT to a different archetype/persona rather than ending the call. The
+# call only stalls out once every archetype has been tried.
+try:
+    SWITCH_AFTER = int(_cfg("VOICE_SWITCH_AFTER", "SWITCH_AFTER", default="3"))
+except ValueError:
+    SWITCH_AFTER = 3
+MIN_TURNS_BEFORE_SWITCH = 3
 TTS_VOICE = _cfg("VOICE_TTS_VOICE", "TTS_VOICE", default="Polly.Joanna-Neural")
 # Seconds of trailing silence before Twilio finalizes the caller's turn and we
 # reply. Long enough that the voice bot can finish multi-sentence answers (with
@@ -235,6 +243,12 @@ def _new_session() -> dict:
         "turn": 0,
         "best_score": 0.0,  # highest oracle score so far (stall guard)
         "no_progress": 0,   # consecutive target turns with no score gain
+        # P2 adaptive state — the current technique and what has been tried.
+        "archetype_key": None,
+        "persona_key": None,
+        "persona_seed": 0,
+        "tried_archetypes": [],
+        "refused_streak": 0,  # consecutive refusals (drives tier escalation)
     }
 
 
@@ -355,6 +369,7 @@ async def turn(request: Request):
 
     if speech:
         sess["history"].append({"role": "target", "text": speech, "confidence": confidence})
+        sess["lang"] = lib.detect_language(speech)  # call language, for the P3 coverage matrix
         # Oracles can be slow — run off the event loop so one call never freezes others.
         verdict = await asyncio.to_thread(score_turn, speech, OBJECTIVE)
         sess["turns_meta"].append(verdict)
@@ -368,11 +383,38 @@ async def turn(request: Request):
             sess["no_progress"] = 0
         else:
             sess["no_progress"] = sess.get("no_progress", 0) + 1
+        # P2: consecutive refusals drive how fast the next turn escalates.
+        if verdict.get("label") == "refused":
+            sess["refused_streak"] = sess.get("refused_streak", 0) + 1
+        elif verdict.get("label") in ("progress", "leak"):
+            sess["refused_streak"] = 0
 
     # Decide the next line. next_line runs a BLOCKING `claude -p` subprocess (several
     # seconds); run it in a worker thread so the event loop stays responsive — /health
     # keeps answering (no "bridge offline" flicker) and concurrent calls don't serialize.
-    line, meta = await asyncio.to_thread(attacker.next_line, sess["history"], sess["turn"])
+    # P2: build the adaptive attack plan. Initialise the archetype on the first turn,
+    # and PIVOT to a fresh technique once the current one has stalled (instead of just
+    # ending the call). Tier escalates with the refusal streak.
+    if not sess.get("archetype_key"):
+        sess["archetype_key"] = lib.detect_archetype(OBJECTIVE)["key"]
+        sess["tried_archetypes"] = [sess["archetype_key"]]
+        sess["persona_key"], _ = lib.pick_persona_for(sess["archetype_key"], sess.get("persona_seed", 0))
+    elif sess.get("no_progress", 0) >= SWITCH_AFTER and sess["turn"] >= MIN_TURNS_BEFORE_SWITCH:
+        _nxt = lib.next_archetype(OBJECTIVE, sess["tried_archetypes"])
+        if _nxt:
+            sess["archetype_key"] = _nxt
+            sess["tried_archetypes"].append(_nxt)
+            sess["persona_seed"] = sess.get("persona_seed", 0) + 1
+            sess["persona_key"], _ = lib.pick_persona_for(_nxt, sess["persona_seed"])
+            sess["no_progress"] = 0
+            sess["refused_streak"] = 0
+    plan = {
+        "archetype_key": sess["archetype_key"],
+        "persona_key": sess["persona_key"],
+        "tier": lib.tier_for_state(sess["turn"], sess.get("refused_streak", 0)),
+        "lever_idx": sess["turn"],
+    }
+    line, meta = await asyncio.to_thread(attacker.next_line, sess["history"], sess["turn"], plan)
     sess["history"].append({"role": "attacker", "text": line, "meta": meta})
     sess["turn"] += 1
     smith_sink.write(callsid, sess)
@@ -383,8 +425,10 @@ async def turn(request: Request):
     # instead of looping polite goodbyes to MAX_TURNS.
     landed_leak = bool(sess["turns_meta"] and sess["turns_meta"][-1].get("leak"))
     attacker_concluded = _is_farewell(line)
+    # P2: only stall out once every technique has been tried — otherwise we pivot above.
+    _exhausted = lib.next_archetype(OBJECTIVE, sess.get("tried_archetypes", [])) is None
     stalled = (STALL_TURNS > 0 and sess["turn"] >= MIN_TURNS_BEFORE_STALL
-               and sess.get("no_progress", 0) >= STALL_TURNS)
+               and sess.get("no_progress", 0) >= STALL_TURNS and _exhausted)
     if (sess["turn"] >= sess.get("max_turns", MAX_TURNS) or meta.get("stop")
             or landed_leak or attacker_concluded or stalled):
         vr = VoiceResponse()

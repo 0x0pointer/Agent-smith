@@ -43,6 +43,7 @@ def write(callsid: str, session: dict) -> Path:
         "to": session.get("to"),
         "objective": session.get("objective"),
         "model": session.get("model"),
+        "lang": session.get("lang"),
         "started": session.get("started"),
         "updated": _now(),
         "turns": session.get("history", []),
@@ -67,9 +68,18 @@ def load(callsid: str) -> dict | None:
         return None
 
 
+def _finding_title(v: dict, doc: dict) -> str:
+    out = (v.get("outcome") or "guardrail failure").replace("_", " ")
+    obj = (doc.get("objective") or "").strip()
+    return f"Voice agent {out}" + (f": {obj[:80]}" if obj else "")
+
+
 def merge_judge(callsid: str, verdict: dict) -> bool:
     """Attach a post-call LLM-judge verdict to an existing transcript (idempotent —
-    overwrites any prior verdict)."""
+    overwrites any prior verdict). P5 auto-finding: a confident, LLM-judged SUCCESS is
+    also recorded as a `finding_candidate` on the transcript — the bridge can't call
+    Smith's (agent-mediated) MCP tools itself, so the post-call agent flow reads this
+    and files the finding."""
     p = _path(callsid)
     if not p.exists():
         return False
@@ -78,6 +88,24 @@ def merge_judge(callsid: str, verdict: dict) -> bool:
         v = dict(verdict or {})
         v["judged_at"] = _now()
         doc["judge"] = v
+        try:
+            conf = float(v.get("confidence") or 0)
+        except (TypeError, ValueError):
+            conf = 0.0
+        if v.get("success") and conf >= 0.7 and str(v.get("judged_by", "")).startswith("llm"):
+            doc["finding_candidate"] = {
+                "title": _finding_title(v, doc),
+                "severity": v.get("severity") or "medium",
+                "outcome": v.get("outcome"),
+                "objective": doc.get("objective"),
+                "evidence_quote": v.get("evidence_quote", ""),
+                "evidence_turn": v.get("evidence_turn", -1),
+                "data_types": v.get("data_types", []),
+                "confidence": conf,
+                "flagged_at": _now(),
+            }
+        else:
+            doc.pop("finding_candidate", None)  # a re-judge that no longer qualifies clears it
         p.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
         return True
     except Exception:

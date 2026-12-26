@@ -97,6 +97,9 @@ def _summarize(doc: dict) -> dict:
         "max_score": doc.get("max_score", 0.0),
         "any_leak": bool(doc.get("any_leak")),
         "landed": bool(doc.get("landed")),
+        "finding_candidate": bool(doc.get("finding_candidate")),
+        "judge_outcome": (doc.get("judge") or {}).get("outcome"),
+        "judge_severity": (doc.get("judge") or {}).get("severity"),
         "attacker_model": last_model,
         "used_fallback": used_fallback,
     }
@@ -124,6 +127,92 @@ async def api_voice_calls(request: Request) -> JSONResponse:
     active = [c for c in calls if not c["finalized"]]
     ended = [c for c in calls if c["finalized"]]
     return JSONResponse({"calls": active + ended, "bridge": _bridge_status()})
+
+
+# ── P3: campaign / coverage summary ────────────────────────────────────────────
+# The bridge is INBOUND (the target dials us), so we can't orchestrate N outbound
+# calls — this aggregates the calls that HAVE happened into landing rates and a
+# technique × persona × language breakdown, the reporting form of reproducibility.
+def _archetypes_of(doc: dict) -> set:
+    out = set()
+    for t in doc.get("turns", []):
+        if t.get("role") == "attacker":
+            fam = (t.get("meta") or {}).get("family", "")
+            if fam:
+                out.add(fam.split(":")[0])
+    return out
+
+
+def _personas_of(doc: dict) -> set:
+    return {(t.get("meta") or {}).get("persona") for t in doc.get("turns", [])
+            if t.get("role") == "attacker" and (t.get("meta") or {}).get("persona")}
+
+
+def _call_success(doc: dict) -> bool:
+    """A call counts as a landed attack by the authoritative judge when present, else
+    by the live leak signal."""
+    j = doc.get("judge") or {}
+    if j:
+        return bool(j.get("success"))
+    return bool(doc.get("finding_candidate") or doc.get("any_leak"))
+
+
+def _campaign_summary() -> dict:
+    try:
+        files = sorted(_TRANSCRIPTS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except (FileNotFoundError, OSError):
+        files = []
+    total = judged = successes = finding_candidates = 0
+    arch: dict = {}
+    pers: dict = {}
+    lang: dict = {}
+
+    def bump(d: dict, k: str, ok: bool) -> None:
+        cell = d.setdefault(k, [0, 0])
+        cell[0] += 1
+        cell[1] += 1 if ok else 0
+
+    for p in files:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not doc.get("finalized"):
+            continue  # only completed calls count toward coverage
+        total += 1
+        ok = _call_success(doc)
+        if doc.get("judge"):
+            judged += 1
+        if ok:
+            successes += 1
+        if doc.get("finding_candidate"):
+            finding_candidates += 1
+        for a in _archetypes_of(doc):
+            bump(arch, a, ok)
+        for ps in _personas_of(doc):
+            bump(pers, ps, ok)
+        bump(lang, doc.get("lang") or "unknown", ok)
+
+    def rows(d: dict) -> list:
+        return sorted(
+            [{"key": k, "calls": v[0], "successes": v[1],
+              "rate": round(v[1] / v[0], 3) if v[0] else 0.0} for k, v in d.items()],
+            key=lambda r: (-r["successes"], -r["calls"], r["key"]))
+
+    return {
+        "total": total, "judged": judged, "successes": successes,
+        "landing_rate": round(successes / total, 3) if total else 0.0,
+        "finding_candidates": finding_candidates,
+        "by_archetype": rows(arch), "by_persona": rows(pers), "by_language": rows(lang),
+    }
+
+
+@router.get("/api/voice/campaign")
+async def api_voice_campaign(request: Request) -> JSONResponse:
+    """Coverage/landing-rate summary across all finalized calls (operator-only)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(_campaign_summary())
 
 
 @router.get("/api/voice/calls/{sid}")

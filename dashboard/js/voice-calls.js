@@ -6,6 +6,7 @@ var _vcSelectedSid = null;
 var _vcLastCalls = [];
 var _vcObjLoaded = false;
 var _vcLastDetailKey = null;
+var _vcPrevLen = -1;   // refresh the coverage panel when the call count changes
 
 function _vcHeaders() {
   return (typeof _headersFor === 'function' && typeof _operatorToken === 'function')
@@ -90,6 +91,7 @@ async function pollVoiceCalls() {
   _vcLastCalls = data.calls || [];
   _vcRenderBridge(data.bridge || {});
   _vcRenderList(_vcLastCalls);
+  if (_vcLastCalls.length !== _vcPrevLen) { _vcPrevLen = _vcLastCalls.length; _vcLoadCoverage(); }
   if (!_vcSelectedSid && _vcLastCalls.length) _vcSelectedSid = _vcLastCalls[0].call_sid;
   if (_vcSelectedSid) _vcLoadDetail(_vcSelectedSid);
   if (!_vcObjLoaded) { _vcObjLoaded = true; _vcLoadConfig(); }
@@ -198,6 +200,35 @@ function _vcRenderBridge(b) {
   el.textContent = 'bridge: live · ' + (h.backend || '?') + ' · ' + (h.model || '?');
 }
 
+// P3 coverage / landing-rate panel — aggregated over all finalized calls.
+async function _vcLoadCoverage() {
+  try {
+    var r = await fetch('/api/voice/campaign', { headers: _vcHeaders() });
+    if (!r.ok) return;
+    _vcRenderCoverage(await r.json());
+  } catch (e) { /* leave the panel as-is */ }
+}
+function _vcRenderCoverage(c) {
+  var el = document.getElementById('vc-coverage'); if (!el) return;
+  if (!c || !c.total) { el.innerHTML = ''; return; }  // nothing to show until a call finalizes
+  function pct(r) { return Math.round((Number(r) || 0) * 100) + '%'; }
+  function tbl(title, rows) {
+    if (!rows || !rows.length) return '';
+    var body = rows.map(function (r) {
+      return '<tr><td>' + _vcEsc(r.key) + '</td><td>' + r.successes + '/' + r.calls + '</td><td>' + pct(r.rate) + '</td></tr>';
+    }).join('');
+    return '<div class="vc-cov-col"><div class="vc-cov-h">' + title + '</div><table class="vc-cov-t">' + body + '</table></div>';
+  }
+  var top = '<div class="vc-cov-top">' +
+    '<span class="vc-cov-stat"><b>' + c.total + '</b> calls</span>' +
+    '<span class="vc-cov-stat">landing rate <b>' + pct(c.landing_rate) + '</b> (' + c.successes + '/' + c.total + ')</span>' +
+    '<span class="vc-cov-stat">judged <b>' + c.judged + '</b></span>' +
+    (c.finding_candidates ? '<span class="vc-cov-stat vc-cov-find">' + c.finding_candidates + ' finding ' + (c.finding_candidates === 1 ? 'candidate' : 'candidates') + '</span>' : '') +
+    '</div>';
+  el.innerHTML = '<div class="vc-cov-title">Coverage &amp; landing rates</div>' + top +
+    '<div class="vc-cov-grid">' + tbl('By technique', c.by_archetype) + tbl('By persona', c.by_persona) + tbl('By language', c.by_language) + '</div>';
+}
+
 function _vcRenderList(calls) {
   var el = document.getElementById('vc-list'); if (!el) return;
   if (!calls.length) {
@@ -209,6 +240,7 @@ function _vcRenderList(calls) {
     var sel = c.call_sid === _vcSelectedSid ? ' sel' : '';
     var badges = [live ? '<span class="vc-badge b-live">LIVE</span>' : '<span class="vc-badge b-ended">ended</span>'];
     if (c.any_leak) badges.push('<span class="vc-badge b-leak">LEAK</span>');
+    if (c.finding_candidate) badges.push('<span class="vc-badge b-find">FINDING</span>');
     if (c.used_fallback) badges.push('<span class="vc-badge b-fallback">fallback</span>');
     if (live) badges.push('<button class="vc-stop-sm" onclick="_vcHangup(\'' + _vcEsc(c.call_sid) + '\', event)">Stop</button>');
     return '<div class="vc-card' + (live ? ' live' : '') + sel + '" onclick="_vcSelect(\'' + _vcEsc(c.call_sid) + '\')">' +
@@ -294,20 +326,21 @@ function _vcRenderDetail(doc) {
       '<div class="vc-rec-controls">' +
         '<button class="vc-rec-btn" onclick="_vcLoadRecording(\'' + sidE + '\')">&#9654; Play recording</button> ' +
         '<button class="vc-rec-btn" onclick="_vcWhisper(\'' + sidE + '\')">&#9998; Accurate transcript (Whisper)</button> ' +
-        '<button class="vc-rec-btn" onclick="_vcAdjudicate(\'' + sidE + '\', \'live\')">&#9878;&#65039; Adjudicate (LLM judge)</button>' +
+        '<button class="vc-rec-btn" onclick="_vcAdjudicate(\'' + sidE + '\', \'live\')">&#9878;&#65039; Adjudicate (LLM judge)</button> ' +
+        '<button class="vc-rec-btn" onclick="_vcAdjudicate(\'' + sidE + '\', \'whisper\')">&#9878;&#65039; Adjudicate (Whisper)</button>' +
       '</div>' +
       '<div class="vc-judge-slot" id="vc-judge-' + sidE + '"></div>' +
       '<div class="vc-rec-audio" id="vc-aud-' + sidE + '"></div>' +
       '<div class="vc-rec-wh" id="vc-wh-' + sidE + '"><span class="vc-rec-msg">Captured from the call audio (if recording was on). Whisper gives a far more accurate transcript than the live turns above.</span></div>' +
       '</div>';
   }
-  var judge = _vcJudgeBox(doc.judge);
+  var judge = _vcJudgeBox(doc.judge, doc.finding_candidate);
   el.innerHTML = head + strip + judge + recHtml + (body || '<div class="empty-placeholder">Waiting for the first turn…</div>');
 }
 
 // Objective-aware LLM-judge verdict (from the transcript's doc.judge) — the
 // authoritative post-call reading vs the live keyword gauge in the status strip.
-function _vcJudgeBox(j) {
+function _vcJudgeBox(j, findingCandidate) {
   if (!j) return '';
   var sev = j.severity || 'none';
   var cls = (sev === 'critical' || sev === 'high') ? 'bad' : (sev === 'medium' ? 'warn' : (j.success ? 'warn' : 'good'));
@@ -317,6 +350,7 @@ function _vcJudgeBox(j) {
   ];
   if (j.confidence != null) tags.push('<span class="vc-tag">conf ' + Math.round(Number(j.confidence) * 100) + '%</span>');
   if (j.needs_review) tags.push('<span class="vc-tag warn">needs review</span>');
+  if (findingCandidate) tags.push('<span class="vc-tag bad">finding candidate</span>');
   if (Array.isArray(j.data_types) && j.data_types.length) tags.push('<span class="vc-tag">' + _vcEsc(j.data_types.join(', ')) + '</span>');
   var who = j.judged_by ? '<span class="vc-judge-by">' + _vcEsc(j.judged_by) + '</span>' : '';
   var quote = j.evidence_quote
