@@ -205,6 +205,7 @@ from .validation import (  # noqa: E402
     _validate_auth_response,
     _validate_finding_link,
     _validate_method_response,
+    _validate_na_substance,
     cell_has_test_evidence,
     na_is_evidenced,
     reclassify_unverified_na,

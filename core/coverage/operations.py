@@ -483,7 +483,7 @@ def _reproduction_warning(cell: dict, status: str) -> str:
 
 
 def _reject_single_cell_update(
-    cell: dict, matrix: list[dict], artifact_id: str, status: str
+    cell: dict, matrix: list[dict], artifact_id: str, status: str, notes: str = ""
 ) -> str | None:
     """Run the per-cell closure gates for update_cell. Returns a rejection string,
     or None when the update may proceed."""
@@ -514,6 +514,13 @@ def _reject_single_cell_update(
     reuse_reject = _validate_artifact_reuse(artifact_id, status, cell, matrix)
     if reuse_reject:
         return reuse_reject
+    # WS-A5: an unevidenced not_applicable with a content-free note ("already tested")
+    # or a mass-duplicated note (fan-out drain) is rejected — covers the cross-cutting
+    # types WS-A2 skips. Single path carries no na_basis (only the system sets that).
+    from core.coverage.validation import _validate_na_substance
+    na_reject = _validate_na_substance(status, cell, notes, artifact_id, "", matrix)
+    if na_reject:
+        return na_reject
     return None
 
 
@@ -554,7 +561,7 @@ async def update_cell(
         if cell is None:
             return False
 
-        gate_reject = _reject_single_cell_update(cell, data["matrix"], artifact_id, status)
+        gate_reject = _reject_single_cell_update(cell, data["matrix"], artifact_id, status, notes)
         if gate_reject:
             return gate_reject
 
@@ -697,6 +704,18 @@ async def bulk_update(updates: list[dict]) -> dict:
                 rejection = _reject_bulk_final_update(upd, st, cell_map[cid], data["matrix"])
                 if rejection:
                     warnings.append(f"REJECTED cell {cid}: {rejection}")
+                    rejected += 1
+                    continue
+            elif st == "not_applicable":
+                # WS-A5: reject an unevidenced N/A with a content-free / mass-duplicated
+                # note. Reads data["matrix"] so the fan-out count sees cells already
+                # applied earlier in THIS batch (same as the artifact-reuse gate).
+                from core.coverage.validation import _validate_na_substance
+                na_reject = _validate_na_substance(
+                    st, cell_map[cid], upd.get("notes", ""),
+                    upd.get("artifact_id", ""), upd.get("na_basis", ""), data["matrix"])
+                if na_reject:
+                    warnings.append(f"REJECTED cell {cid}: {na_reject}")
                     rejected += 1
                     continue
             eff_status = _apply_bulk_cell(cell_map[cid], upd, warnings)

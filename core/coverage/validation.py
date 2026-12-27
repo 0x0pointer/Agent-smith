@@ -214,6 +214,119 @@ def unverified_na_warning(cell_id: str, inj_type: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# WS-A5 — write-time N/A honesty gate for ALL injection types (incl. cross-cutting).
+#
+# WS-A2 (reclassify_unverified_na) only covers the PROBEABLE *injection* types, which
+# left the cross-cutting cells (rate_limit / jwt / race / bfla / method_tampering /
+# cache / …) with NO write-time N/A gate. A model drained them by stamping hundreds
+# of cells not_applicable with a content-free note ("already tested") or by reusing
+# one note across dozens of cells. This gate rejects exactly those two gaming
+# signatures — which honest reasoning never produces — while an EVIDENCED N/A
+# (a probe artifact that exists, or a substantive na_basis) or a varied, per-cell
+# reason always passes. So it does not impede a bigger / frontier model that marks
+# N/A honestly; it only blocks the drain.
+# ---------------------------------------------------------------------------
+
+# Content-free "reasons" that are drains, never part of a genuine N/A justification.
+# Matched as SUBSTRINGS — none of these ever appears inside a real cell-specific reason
+# (so e.g. "rate limit not applicable to safe GET" is NOT caught here; "not applicable"
+# is handled as a whole-note bare non-answer below, not as a substring).
+_NA_DRAIN_SUBSTRINGS = (
+    "already tested", "already covered", "already done", "already checked",
+    "endpoint-level check", "endpoint level check",
+    "see above", "see previous", "same as above", "covered elsewhere",
+    "tested elsewhere", "covered previously", "nothing to test", "no need to test",
+)
+# Bare non-answers — rejected ONLY as the whole note (after normalization), so a
+# substantive note that merely contains one of these words is unaffected.
+_NA_BARE_NONANSWERS = {
+    "", "-", "n/a", "na", "n/a.", "none", "not applicable", "not applicable.",
+    "tested", "ok", "safe", "pass", "clean", "done", "skip", "skipped",
+}
+# Max times the SAME unevidenced-N/A note may repeat before it reads as a mechanical
+# fan-out drain. An app-wide rule belongs in na_basis (recorded once, counts as
+# evidenced), not as the identical free-text note on dozens of cells.
+_NA_NOTE_FANOUT_CAP = 8
+
+
+def _normalize_na_note(notes: str) -> str:
+    """Lowercase + whitespace-collapsed note, for drain/bare/fan-out comparison."""
+    return " ".join((notes or "").strip().lower().split())
+
+
+def _na_basis_is_substantive(na_basis: str) -> bool:
+    """True if na_basis is real evidence, not a drain phrase smuggled out of notes.
+
+    Without this, a gamer could bypass the gate by moving "already tested" from
+    ``notes`` into ``na_basis`` (which ``na_is_evidenced`` would otherwise accept).
+    """
+    b = _normalize_na_note(na_basis)
+    return bool(b) and b not in _NA_BARE_NONANSWERS and not any(
+        s in b for s in _NA_DRAIN_SUBSTRINGS
+    )
+
+
+def _validate_na_substance(
+    status: str,
+    cell: dict,
+    notes: str,
+    artifact_id: str,
+    na_basis: str,
+    matrix: list[dict],
+) -> str:
+    """Reject an unevidenced not_applicable whose justification is a gaming signature.
+
+    Returns a rejection string, or "" when the closure may proceed. Passes (returns "")
+    when the N/A is EVIDENCED — an ``artifact_id`` that exists on disk (same proof bar
+    as tested_clean/vulnerable) or a substantive ``na_basis`` — or when it carries a
+    substantive, non-repeated per-cell reason. Rejects only:
+      1. an empty / bare-non-answer / drain-phrase note ("already tested"), or
+      2. the same note already stamped across >= ``_NA_NOTE_FANOUT_CAP`` other
+         unevidenced N/A cells (mechanical fan-out — record the fact once as na_basis).
+    Covers ALL injection types, closing the cross-cutting blind spot WS-A2 leaves.
+    """
+    if status != "not_applicable":
+        return ""
+    has_artifact = bool(
+        artifact_id and artifact_id.strip()
+        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+    )
+    if has_artifact or _na_basis_is_substantive(na_basis):
+        return ""  # evidenced → always allowed
+    inj = cell.get("injection_type", "")
+    how = (
+        f"To mark it N/A legitimately, do ONE of: (a) record the app-wide stack fact "
+        f"that rules this class out as na_basis=…; (b) give a cell-specific reason why "
+        f"{inj} cannot apply to THIS endpoint; (c) actually probe it and close with the "
+        f"artifact_id from the tool response."
+    )
+    body = _normalize_na_note(notes)
+    if body in _NA_BARE_NONANSWERS or any(s in body for s in _NA_DRAIN_SUBSTRINGS):
+        return (
+            f"REJECTED: not_applicable on '{inj}' with no evidence and no substantive "
+            f"reason (notes={notes!r}). 'already tested' / 'n/a' / 'endpoint-level check' "
+            f"are not N/A reasons. {how}"
+        )
+    target_id = cell.get("id")
+    same = sum(
+        1 for c in (matrix or [])
+        if c.get("id") != target_id
+        and c.get("status") == "not_applicable"
+        and not (c.get("artifact_id") or c.get("na_basis"))
+        and _normalize_na_note(c.get("notes", "")) == body
+    )
+    if same >= _NA_NOTE_FANOUT_CAP:
+        return (
+            f"REJECTED: the identical N/A note {notes!r} is already on {same} other "
+            f"unevidenced cells — a mechanical fan-out drain, not per-cell testing. If "
+            f"this is an app-wide rule, record it ONCE as na_basis=… (it then counts as "
+            f"evidenced and applies across the matrix); otherwise give a per-cell reason "
+            f"or probe the cell."
+        )
+    return ""
+
+
 def _bare_host(netloc: str) -> str:
     """Lowercased host with a single :port stripped (keeps bare IPv6). '' when empty."""
     netloc = (netloc or "").strip().lower()

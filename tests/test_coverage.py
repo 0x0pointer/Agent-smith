@@ -502,7 +502,10 @@ async def test_meta_counters_accurate(coverage_file, tmp_path, monkeypatch):
     na_cell = next(c for c in cells
                    if c["injection_type"] not in taxonomy.PROBEABLE_INJECTION_TYPES
                    and c["id"] not in (cells[0]["id"], cells[1]["id"]))
-    await core.coverage.update_cell(na_cell["id"], "not_applicable")
+    # WS-A5: an N/A needs a substantive reason (or evidence) — a bare/empty close is rejected.
+    await core.coverage.update_cell(
+        na_cell["id"], "not_applicable",
+        notes="unauthenticated static GET endpoint — this attack class has no surface here")
 
     data = json.loads(coverage_file.read_text())
     assert data["meta"]["tested"] == 2  # tested_clean + vulnerable
@@ -1261,3 +1264,121 @@ def test_na_abuse_excludes_basis_na():
     bare = [{"status": "not_applicable"} for _ in range(20)]
     alert = _check_na_abuse({"matrix": bare + tested})
     assert alert is not None and alert["code"] == "NA_ABUSE"
+
+
+# ---------------------------------------------------------------------------
+# WS-A5 — write-time N/A honesty gate (all types incl. cross-cutting)
+# ---------------------------------------------------------------------------
+
+def _na_cell(inj="jwt", cid="c1"):
+    return {"id": cid, "injection_type": inj, "status": "pending"}
+
+
+def test_validate_na_substance_rejects_drain_phrase():
+    """A cross-cutting N/A stamped 'already tested' (the exact run-30dda768 cheat)
+    with no evidence is rejected — WS-A2 never covered these types."""
+    from core.coverage.validation import _validate_na_substance
+    cell = _na_cell("jwt")
+    r = _validate_na_substance("not_applicable", cell, "already tested", "", "", [cell])
+    assert isinstance(r, str) and r.startswith("REJECTED") and "jwt" in r
+
+    r2 = _validate_na_substance("not_applicable", _na_cell("rate_limit"),
+                                "endpoint-level check", "", "", [])
+    assert r2.startswith("REJECTED")
+
+
+def test_validate_na_substance_rejects_bare_nonanswer():
+    from core.coverage.validation import _validate_na_substance
+    for note in ("", "n/a", "N/A", "none", "  tested  "):
+        r = _validate_na_substance("not_applicable", _na_cell("race"), note, "", "", [])
+        assert r.startswith("REJECTED"), note
+
+
+def test_validate_na_substance_allows_substantive_per_cell_reason():
+    """Frontier-safe: a real, cell-specific reason with no artifact passes untouched.
+    'not applicable' as a substring of a genuine sentence is NOT a bare non-answer."""
+    from core.coverage.validation import _validate_na_substance
+    note = "static GET serving a fixed HTML asset — no Authorization header is parsed, so JWT handling is not applicable here"
+    assert _validate_na_substance("not_applicable", _na_cell("jwt"), note, "", "", []) == ""
+
+
+def test_validate_na_substance_allows_evidenced():
+    """Evidenced N/A always passes: a probe artifact that exists, or a substantive na_basis."""
+    from core.coverage.validation import _validate_na_substance
+    art = _make_artifact("http_request")
+    assert _validate_na_substance("not_applicable", _na_cell("bfla"), "already tested", art, "", []) == ""
+    assert _validate_na_substance("not_applicable", _na_cell("bfla"), "already tested", "", "fact", []) == ""
+
+
+def test_validate_na_substance_na_basis_drain_is_not_evidence():
+    """A gamer can't bypass by moving the drain phrase from notes into na_basis."""
+    from core.coverage.validation import _validate_na_substance
+    r = _validate_na_substance("not_applicable", _na_cell("jwt"), "", "", "already tested", [])
+    assert r.startswith("REJECTED")
+
+
+def test_validate_na_substance_missing_artifact_is_not_evidence():
+    """A cited-but-nonexistent artifact_id does not evidence an N/A (same bar as tested_clean)."""
+    from core.coverage.validation import _validate_na_substance
+    r = _validate_na_substance("not_applicable", _na_cell("jwt"), "already tested",
+                               "http_request_does_not_exist", "", [])
+    assert r.startswith("REJECTED")
+
+
+def test_validate_na_substance_rejects_fanout():
+    """The same (non-drain) unevidenced N/A note across >= cap other cells is a
+    mechanical fan-out drain — rejected; an app-wide rule must be an na_basis."""
+    from core.coverage.validation import _validate_na_substance, _NA_NOTE_FANOUT_CAP
+    note = "GET endpoint with no state change so race condition does not arise"
+    siblings = [
+        {"id": f"s{i}", "injection_type": "race", "status": "not_applicable", "notes": note}
+        for i in range(_NA_NOTE_FANOUT_CAP)
+    ]
+    target = _na_cell("race", "tgt")
+    r = _validate_na_substance("not_applicable", target, note, "", "", siblings + [target])
+    assert r.startswith("REJECTED") and "fan-out" in r
+    # Below the cap it still passes (honest small repetition is fine).
+    r2 = _validate_na_substance("not_applicable", target, note, "", "", siblings[:2] + [target])
+    assert r2 == ""
+
+
+@pytest.mark.asyncio
+async def test_update_cell_rejects_crosscutting_na_drain(coverage_file):
+    """Integration: a cross-cutting cell (not covered by WS-A2) closed N/A with
+    'already tested' is REJECTED at write-time and the cell stays pending."""
+    from core.coverage import get_matrix, update_cell
+    await core.coverage.add_endpoint(
+        path="/pay", method="POST",
+        params=[{"name": "amount", "type": "body_json", "value_hint": "integer"}],
+        discovered_by="test", auth_context="none")
+    jwt_cell = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "jwt")
+    res = await update_cell(jwt_cell["id"], "not_applicable", notes="already tested")
+    assert isinstance(res, str) and res.startswith("REJECTED")
+    got = next(c for c in get_matrix()["matrix"] if c["id"] == jwt_cell["id"])
+    assert got["status"] == "pending"      # not closed
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_rejects_na_drain_and_caps_fanout(coverage_file):
+    """Integration: the run-30dda768 pattern — many cross-cutting cells bulk-closed
+    N/A with a content-free note — is rejected; a repeated non-drain note caps at WS-A5."""
+    from core.coverage import get_matrix
+    from core.coverage.validation import _NA_NOTE_FANOUT_CAP
+    # register enough endpoints to generate many cross-cutting cells
+    for i in range(14):
+        await core.coverage.add_endpoint(
+            path=f"/e{i}", method="GET",
+            params=[{"name": "q", "type": "query", "value_hint": "string"}],
+            discovered_by="test", auth_context="none")
+    cc = [c for c in get_matrix()["matrix"] if c["injection_type"] == "rate_limit"]
+    assert len(cc) >= 12
+    # (a) drain phrase → every one rejected
+    drain = [{"cell_id": c["id"], "status": "not_applicable", "notes": "already tested"} for c in cc]
+    res = await core.coverage.bulk_update(drain)
+    assert res["updated"] == 0 and res["rejected"] == len(cc)
+    # (b) identical NON-drain note → first cap pass, the rest rejected as fan-out
+    note = "static GET with no auth surface so rate limiting is not a tested concern"
+    same = [{"cell_id": c["id"], "status": "not_applicable", "notes": note} for c in cc]
+    res2 = await core.coverage.bulk_update(same)
+    assert res2["updated"] == _NA_NOTE_FANOUT_CAP
+    assert res2["rejected"] == len(cc) - _NA_NOTE_FANOUT_CAP
