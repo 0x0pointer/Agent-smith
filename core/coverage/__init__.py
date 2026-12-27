@@ -203,6 +203,7 @@ from .validation import (  # noqa: E402
     _na_bypass_warning,
     _validate_artifact,
     _validate_auth_response,
+    _validate_crosscutting_closure,
     _validate_finding_link,
     _validate_method_response,
     _validate_na_substance,

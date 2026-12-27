@@ -103,3 +103,45 @@ async def test_clean_page_auto_closes(_patch_io, monkeypatch):
         return 200, "<p>nothing here</p>", "{}"
     _art, v = await _run(monkeypatch, http_fake)
     assert v["verdict"] == "clean"
+
+
+# ── WS-A6 bonus: cross-cutting oracles (method_tampering, rate_limit) ──────────
+
+def test_method_tampering_405_is_clean():
+    """A nonsense verb bounced with 405/501 proves the server rejects verb tampering."""
+    assert S.evaluate_method_tampering(405)["verdict"] == "clean"
+    assert S.evaluate_method_tampering(501)["verdict"] == "clean"
+
+
+def test_method_tampering_2xx_is_candidate():
+    """The server ACCEPTED an unexpected verb — surface it, never auto-close."""
+    assert S.evaluate_method_tampering(200)["verdict"] == "candidate"
+
+
+def test_method_tampering_auth_blocked():
+    assert S.evaluate_method_tampering(403)["verdict"] == "blocked"
+
+
+def test_method_tampering_other_is_inconclusive():
+    assert S.evaluate_method_tampering(500)["verdict"] == "inconclusive"
+
+
+def test_rate_limit_429_is_clean():
+    assert S.evaluate_rate_limit([200, 200, 429], [{}, {}, {}])["verdict"] == "clean"
+
+
+def test_rate_limit_header_is_clean():
+    v = S.evaluate_rate_limit([200, 200], [{}, {"Retry-After": "5"}])
+    assert v["verdict"] == "clean"
+    v2 = S.evaluate_rate_limit([200], [{"X-RateLimit-Remaining": "0"}])
+    assert v2["verdict"] == "clean"
+
+
+def test_rate_limit_no_throttle_is_candidate():
+    """A full burst of 2xx with no throttle signal = no rate limiting (a finding lead)."""
+    assert S.evaluate_rate_limit([200] * 6, [{}] * 6)["verdict"] == "candidate"
+
+
+def test_rate_limit_auth_blocked_and_inconclusive():
+    assert S.evaluate_rate_limit([200, 401], [{}, {}])["verdict"] == "blocked"
+    assert S.evaluate_rate_limit([500, 0], [{}, {}])["verdict"] == "inconclusive"

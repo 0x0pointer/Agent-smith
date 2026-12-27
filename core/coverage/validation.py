@@ -327,6 +327,81 @@ def _validate_na_substance(
     return ""
 
 
+# ---------------------------------------------------------------------------
+# WS-A6 — no-autocloser cross-cutting cells close on EVIDENCE, never on agent prose.
+#
+# rate_limit / jwt / race / bfla / method_tampering have NO server autocloser and are
+# EXCLUDED from every gate that could pressure a model — completion/phase saturation
+# (core.session.phases.coverage_saturated), the coverage floor, and the recovery
+# worklist's pending_count all skip them. So leaving one PENDING is already the
+# sanctioned, non-blocking outcome. A model drained them cosmetically anyway: first
+# prose not_applicable (blocked by WS-A5), then prose `skipped` with a reused
+# "pattern established" reason (WS-A5 doesn't cover `skipped`). Since prose filters
+# lose to paraphrase, the fix is not another phrase list — it's: for these types,
+# a cell CLOSES (not_applicable/skipped) only with real evidence (a probe artifact
+# that exists), a SYSTEM na_basis, or a canonical OPERATIONAL skip reason. Any other
+# prose assertion is rejected with guidance to LEAVE IT PENDING — which never stalls a
+# run, because pending no-autocloser cells don't block completion. Honest models that
+# already leave them pending, test them with an artifact, or skip them for a real
+# operational reason (needs_credentials/…) are unaffected.
+# ---------------------------------------------------------------------------
+
+_NO_AUTOCLOSER_TYPES = frozenset(
+    {"rate_limit", "method_tampering", "jwt", "race", "bfla"}
+)
+
+
+def _validate_crosscutting_closure(
+    status: str,
+    cell: dict,
+    notes: str,
+    reason: str,
+    artifact_id: str,
+    na_basis: str,
+) -> str:
+    """Reject a prose-only not_applicable/skipped closure of a no-autocloser cell.
+
+    Returns a rejection string, or "" when the closure may proceed. Only fires for
+    ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
+    Passes when EVIDENCED — an ``artifact_id`` that exists on disk, a substantive
+    SYSTEM ``na_basis`` (agent na_basis is stripped at the tool boundary), or, for
+    `skipped`, a canonical operational reason. Everything else (an applicability
+    claim asserted in prose) is rejected: the honest fallback is to leave the cell
+    PENDING, which is already non-blocking for these types — so this can never stall
+    a run, only stop cosmetic fake-coverage.
+    """
+    inj = cell.get("injection_type", "")
+    if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
+        return ""
+    has_artifact = bool(
+        artifact_id and artifact_id.strip()
+        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+    )
+    if has_artifact:
+        return ""  # a real probe closed it — honest
+    if status == "not_applicable" and _na_basis_is_substantive(na_basis):
+        return ""  # SYSTEM app-wide basis (autoclose) — agent na_basis never reaches here
+    if status == "skipped":
+        # A `skipped` cell is an honest gap ONLY for a canonical OPERATIONAL reason
+        # (needs_credentials / operator_declined / out_of_scope / needs_tooling /
+        # rate_limited / agent_policy_block). An applicability claim ("static GET, no
+        # JWT surface") is NOT an operational gap — it belongs in a probe or pending.
+        from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
+        r = (reason or "").strip().lower()
+        if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
+            return ""
+    return (
+        f"REJECTED: {status} on cross-cutting '{inj}' with no probe artifact. These "
+        f"types have no server autocloser and DO NOT block completion — so the honest "
+        f"options are: (a) LEAVE IT PENDING (zero penalty — it won't hold up the scan); "
+        f"(b) actually probe it and close tested_clean/vulnerable with the artifact_id; "
+        f"or (c) for `skipped` only, give a canonical operational reason "
+        f"(needs_credentials / operator_declined / out_of_scope / needs_tooling / "
+        f"rate_limited). A prose applicability assertion is not accepted here — paraphrasing "
+        f"it won't help; close with evidence or leave it pending."
+    )
+
+
 def _bare_host(netloc: str) -> str:
     """Lowercased host with a single :port stripped (keeps bare IPv6). '' when empty."""
     netloc = (netloc or "").strip().lower()

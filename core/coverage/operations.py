@@ -483,7 +483,8 @@ def _reproduction_warning(cell: dict, status: str) -> str:
 
 
 def _reject_single_cell_update(
-    cell: dict, matrix: list[dict], artifact_id: str, status: str, notes: str = ""
+    cell: dict, matrix: list[dict], artifact_id: str, status: str, notes: str = "",
+    reason: str = "",
 ) -> str | None:
     """Run the per-cell closure gates for update_cell. Returns a rejection string,
     or None when the update may proceed."""
@@ -514,6 +515,15 @@ def _reject_single_cell_update(
     reuse_reject = _validate_artifact_reuse(artifact_id, status, cell, matrix)
     if reuse_reject:
         return reuse_reject
+    # WS-A6: a no-autocloser cross-cutting cell (rate_limit/jwt/race/bfla/method_tampering)
+    # can't be closed not_applicable/skipped on agent prose — only an artifact, a system
+    # na_basis, or a canonical operational skip reason. Single path carries no na_basis
+    # (only the system sets that via bulk). Runs before WS-A5 because it's the stricter
+    # rule for these specific types; everything it lets through, WS-A5 also passes.
+    from core.coverage.validation import _validate_crosscutting_closure
+    cc_reject = _validate_crosscutting_closure(status, cell, notes, reason, artifact_id, "")
+    if cc_reject:
+        return cc_reject
     # WS-A5: an unevidenced not_applicable with a content-free note ("already tested")
     # or a mass-duplicated note (fan-out drain) is rejected — covers the cross-cutting
     # types WS-A2 skips. Single path carries no na_basis (only the system sets that).
@@ -561,7 +571,8 @@ async def update_cell(
         if cell is None:
             return False
 
-        gate_reject = _reject_single_cell_update(cell, data["matrix"], artifact_id, status, notes)
+        gate_reject = _reject_single_cell_update(
+            cell, data["matrix"], artifact_id, status, notes, reason)
         if gate_reject:
             return gate_reject
 
@@ -706,18 +717,31 @@ async def bulk_update(updates: list[dict]) -> dict:
                     warnings.append(f"REJECTED cell {cid}: {rejection}")
                     rejected += 1
                     continue
-            elif st == "not_applicable":
-                # WS-A5: reject an unevidenced N/A with a content-free / mass-duplicated
-                # note. Reads data["matrix"] so the fan-out count sees cells already
-                # applied earlier in THIS batch (same as the artifact-reuse gate).
-                from core.coverage.validation import _validate_na_substance
-                na_reject = _validate_na_substance(
-                    st, cell_map[cid], upd.get("notes", ""),
-                    upd.get("artifact_id", ""), upd.get("na_basis", ""), data["matrix"])
-                if na_reject:
-                    warnings.append(f"REJECTED cell {cid}: {na_reject}")
+            elif st in ("not_applicable", "skipped"):
+                # WS-A6: a no-autocloser cross-cutting cell (rate_limit/jwt/race/bfla/
+                # method_tampering) can't be closed not_applicable/skipped on agent prose —
+                # only an artifact, a system na_basis, or a canonical operational skip reason.
+                # This is how the model rerouted the drain after WS-A5 blocked prose N/A.
+                from core.coverage.validation import (
+                    _validate_crosscutting_closure, _validate_na_substance)
+                cc_reject = _validate_crosscutting_closure(
+                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""),
+                    upd.get("artifact_id", ""), upd.get("na_basis", ""))
+                if cc_reject:
+                    warnings.append(f"REJECTED cell {cid}: {cc_reject}")
                     rejected += 1
                     continue
+                if st == "not_applicable":
+                    # WS-A5: reject an unevidenced N/A with a content-free / mass-duplicated
+                    # note. Reads data["matrix"] so the fan-out count sees cells already
+                    # applied earlier in THIS batch (same as the artifact-reuse gate).
+                    na_reject = _validate_na_substance(
+                        st, cell_map[cid], upd.get("notes", ""),
+                        upd.get("artifact_id", ""), upd.get("na_basis", ""), data["matrix"])
+                    if na_reject:
+                        warnings.append(f"REJECTED cell {cid}: {na_reject}")
+                        rejected += 1
+                        continue
             eff_status = _apply_bulk_cell(cell_map[cid], upd, warnings)
             applied[cid] = eff_status      # WS-A2 may downgrade N/A -> skipped
             count += 1

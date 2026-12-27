@@ -120,7 +120,18 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
 
 async def _do_coverage_bulk(data: dict, cov: Any) -> str:
     """Handle coverage type='bulk_tested': update multiple cells at once."""
-    result = await cov.bulk_update(data.get("updates", []))
+    # WS-A6: `na_basis` marks an N/A as EVIDENCED by an app-wide fact and is the widest
+    # drain path — an agent that supplies a plausible-but-false na_basis closes a whole
+    # class with no artifact and no fan-out check (na_is_evidenced short-circuits WS-A5).
+    # na_basis is a SYSTEM-derived field (autoclose sets "method"/"fact" via its own
+    # bulk_update call, which doesn't pass through here); it is NOT an agent parameter.
+    # Strip it from every agent-supplied update so only the system can set it.
+    raw = data.get("updates", [])
+    updates = [
+        {k: v for k, v in u.items() if k != "na_basis"} if isinstance(u, dict) else u
+        for u in (raw or [])
+    ]
+    result = await cov.bulk_update(updates)
     await _emit_coverage_event()
     # smith-event: one coverage transition per updated cell — fire-and-forget, fail-soft
     if result.get("updated"):
@@ -760,6 +771,62 @@ async def _run_sweep_probe(c, ep, target):
     return artifact_id, v
 
 
+_RATE_LIMIT_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_METHOD_TAMPER_VERB = "PENTEST"   # nonsense verb: no handler matches → 405/501, never mutates
+
+
+async def _run_crosscutting_probe(c, ep, target):
+    """WS-A6 bonus: deterministic, SIDE-EFFECT-SAFE server probe for a no-autocloser
+    cross-cutting cell, so the server closes it from a real response instead of the
+    model asserting prose.
+
+    * method_tampering — ONE request with a nonsense verb (``PENTEST``). No server
+      handler matches an unknown method, so nothing mutates; a 405/501 is the clean
+      signal (the server rejects verb tampering), a 2xx is a candidate.
+    * rate_limit — a small bounded burst (6) of the endpoint's OWN method, but ONLY
+      when that method is non-mutating (GET/HEAD/OPTIONS) so the burst can't create
+      duplicate state. A 429 / rate-limit header ⇒ clean; none ⇒ candidate.
+
+    Returns (artifact_id, verdict_dict), or None when it couldn't / shouldn't run
+    (the cell then stays pending — always a valid outcome for these types)."""
+    import json as _json
+    from core.coverage import sweep as _sweep
+    from mcp_server.http_tools import http_probe
+    from mcp_server.scan_engine.envelope import store_artifact
+
+    inj = c.get("injection_type")
+    url = f"{target}{ep.get('path', '')}"
+    base_method = (ep.get("method") or "GET").upper()
+    auth = _sweep_auth_headers() or None
+
+    if inj == "method_tampering":
+        try:
+            resp = await http_probe(url, _METHOD_TAMPER_VERB, headers=auth)
+        except Exception as exc:  # fail-soft — a dead/invalid-method probe never aborts the sweep
+            log.note(f"method_tampering probe error on cell {c['id']}: {exc}")
+            return None
+        content = _json.dumps({"probe_method": _METHOD_TAMPER_VERB, **resp})[:20_000]
+        return store_artifact("sweep", content), _sweep.evaluate_method_tampering(resp.get("status", 0))
+
+    if inj == "rate_limit":
+        if base_method not in _RATE_LIMIT_SAFE_METHODS:
+            return None  # never burst a mutating method — leave the cell pending
+        statuses, headers_list, contents = [], [], []
+        for _ in range(6):
+            try:
+                resp = await http_probe(url, base_method, headers=auth)
+            except Exception as exc:
+                log.note(f"rate_limit probe error on cell {c['id']}: {exc}")
+                return None
+            statuses.append(resp.get("status", 0))
+            headers_list.append(resp.get("headers", {}))
+            contents.append(_json.dumps({"status": resp.get("status"), "headers": resp.get("headers")}))
+        artifact_id = store_artifact("sweep", f"rate_limit burst x{len(statuses)}\n" + "\n".join(contents))
+        return artifact_id, _sweep.evaluate_rate_limit(statuses, headers_list)
+
+    return None
+
+
 def _format_sweep_report(cells, applied, candidates, blocked, inconclusive, oob_note) -> str:
     """Render the operator-facing sweep summary + the CANDIDATES to confirm."""
     from core.prompt_fence import fence as _fence
@@ -812,28 +879,36 @@ async def _do_coverage_sweep(data, cov):
 
     m = cov.get_matrix()
     eps = {e["id"]: e for e in m.get("endpoints", [])}
-    cells = [c for c in m.get("matrix", [])
-             if c.get("status") == "pending"
-             and c.get("injection_type") in _sweep.SWEEPABLE
-             and (not ep_filter or c.get("endpoint_id") == ep_filter)][:max_cells]
+
+    def _pending_of(types):
+        return [c for c in m.get("matrix", [])
+                if c.get("status") == "pending"
+                and c.get("injection_type") in types
+                and (not ep_filter or c.get("endpoint_id") == ep_filter)][:max_cells]
+
+    cells = _pending_of(_sweep.SWEEPABLE)
+    # WS-A6 bonus: also probe the deterministic cross-cutting types (method_tampering,
+    # rate_limit) so the SERVER closes them from a real response — removing the surface
+    # the model was gaming with prose N/A/skip. Side-effect-safe (see _run_crosscutting_probe).
+    cc_cells = _pending_of(_sweep.CROSSCUTTING_SWEEPABLE)
     struct_note = (f" Pre-closed {struct['applied']} stack-impossible cell(s) N/A (fact basis): "
                    f"{', '.join(sorted(struct.get('ruled_out', {})))}."
                    if struct.get("applied") else "")
-    if not cells:
-        return ("Sweep: no pending server-side-sweepable injection cells "
-                "(ssti/xss/cmdi/traversal/sqli). Other types need OOB/diffing/judgment — "
-                "test those manually." + struct_note)
+    if not cells and not cc_cells:
+        return ("Sweep: no pending server-side-sweepable cells (injection "
+                "ssti/xss/cmdi/traversal/sqli, or cross-cutting method_tampering/rate_limit). "
+                "Other types need OOB/diffing/judgment, or just linger pending (they don't "
+                "block completion) — test those manually." + struct_note)
 
     closures: list[dict] = []
     candidates: list[dict] = []
     blocked = inconclusive = 0
 
-    for c in cells:
-        ep = eps.get(c["endpoint_id"], {})
-        outcome = await _run_sweep_probe(c, ep, target)
+    async def _consume(c, outcome):
+        nonlocal blocked, inconclusive
         if outcome is None:
             inconclusive += 1
-            continue
+            return
         artifact_id, v = outcome
         verdict = v["verdict"]
         if verdict == "clean":
@@ -841,14 +916,21 @@ async def _do_coverage_sweep(data, cov):
                              "artifact_id": artifact_id, "notes": f"sweep: {v['basis']}"})
         elif verdict == "candidate":
             candidates.append({"cell_id": c["id"], "injection": c["injection_type"],
-                               "endpoint": ep.get("path", ""), "param": c.get("param", ""),
+                               "endpoint": eps.get(c["endpoint_id"], {}).get("path", ""),
+                               "param": c.get("param", ""),
                                "artifact_id": artifact_id, "basis": v["basis"]})
         elif verdict == "blocked":
             blocked += 1
         else:
             inconclusive += 1
 
+    for c in cells:
+        await _consume(c, await _run_sweep_probe(c, eps.get(c["endpoint_id"], {}), target))
+    for c in cc_cells:
+        await _consume(c, await _run_crosscutting_probe(c, eps.get(c["endpoint_id"], {}), target))
+
     applied = await cov.bulk_update(closures) if closures else {"updated": 0}
+    cells = cells + cc_cells   # report the full probed set
 
     # CH-9: blind SSRF via OOB. When a collaborator is active, fire OOB-bearing
     # payloads at pending ssrf cells (which the in-band oracle can't see) and

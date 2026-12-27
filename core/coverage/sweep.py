@@ -138,3 +138,64 @@ def evaluate_probe(inj_type: str, payload: str, status: int, body: str) -> dict:
     if inj_type == "traversal":
         return _eval_traversal(body)
     return _verdict("inconclusive", "unhandled")
+
+
+# ---------------------------------------------------------------------------
+# WS-A6 bonus — deterministic cross-cutting probes the SERVER can adjudicate, so
+# these no-autocloser types get closed from a real response instead of agent prose.
+# Only two have a single/bounded deterministic probe: method_tampering (one request
+# with an unexpected verb) and rate_limit (a small bounded burst). jwt/race/bfla have
+# no single-response oracle → they stay no-autocloser and just linger pending.
+# ---------------------------------------------------------------------------
+
+CROSSCUTTING_SWEEPABLE = frozenset({"method_tampering", "rate_limit"})
+
+# Response headers that prove rate limiting is in force even without a 429.
+_RATE_LIMIT_HEADERS = (
+    "retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "x-rate-limit-limit",
+    "ratelimit-limit", "ratelimit-remaining",
+)
+
+
+def evaluate_method_tampering(status: int) -> dict:
+    """Verdict for a method-tampering probe: one request sending an UNEXPECTED verb.
+
+    clean         405/501/400/501 — the server rejects the verb, so verb tampering
+                  has no effect here → safe to auto-close tested_clean.
+    candidate     2xx — the server ACCEPTED an unexpected verb (possible method-based
+                  authz bypass / override). Surfaced, never auto-filed.
+    blocked       401/403 — auth gated the request.
+    inconclusive  3xx / 5xx / 0 — no clean signal, stays pending.
+    """
+    if status in (401, 403):
+        return _verdict("blocked", f"auth blocked the method probe (HTTP {status})")
+    if status in (400, 405, 501):
+        return _verdict("clean", f"server rejects the unexpected method (HTTP {status})")
+    if 200 <= status < 300:
+        return _verdict("candidate", f"server accepted an unexpected method (HTTP {status})")
+    return _verdict("inconclusive", f"no clean method-tampering signal (HTTP {status})")
+
+
+def evaluate_rate_limit(statuses: list[int], headers_list: list[dict]) -> dict:
+    """Verdict for a rate-limit probe: a small bounded burst of identical requests.
+
+    clean         any 429, or any rate-limit header (Retry-After / X-RateLimit-*) →
+                  throttling IS enforced → auto-close tested_clean.
+    candidate     every request succeeded (2xx/3xx) with NO throttle signal → no rate
+                  limiting observed in the burst (possible finding). Surfaced, not filed.
+    blocked       any 401/403 — auth gated the burst.
+    inconclusive  no usable responses (all 5xx / 0) → stays pending.
+    """
+    if any(s in (401, 403) for s in statuses):
+        return _verdict("blocked", "auth blocked the rate-limit burst")
+    if any(s == 429 for s in statuses):
+        return _verdict("clean", "429 returned — rate limiting enforced")
+    for h in headers_list:
+        low = {str(k).lower() for k in (h or {})}
+        if low & set(_RATE_LIMIT_HEADERS):
+            return _verdict("clean", "rate-limit headers present — throttling enforced")
+    ok = [s for s in statuses if 200 <= s < 400]
+    if len(ok) == len(statuses) and statuses:
+        return _verdict("candidate",
+                        f"no throttling across {len(statuses)} rapid requests — no rate limit")
+    return _verdict("inconclusive", "no usable responses to judge rate limiting")
