@@ -1364,14 +1364,19 @@ def test_crosscutting_closure_rejects_prose_skip():
     assert r.startswith("REJECTED")
 
 
-def test_crosscutting_closure_allows_canonical_operational_skip():
-    """A canonical operational skip reason (needs_credentials/…) is an honest gap → allowed,
-    whether given as `reason` or embedded in notes."""
+def test_crosscutting_closure_rejects_canonical_skip():
+    """WS-A7: a no-autocloser cell is NEVER agent-closable as `skipped`, not even with a
+    canonical reason string — that was the operator_declined/out_of_scope reroute (a 1-of-7
+    enum the agent picks for free is still prose). The honest fallback is pending."""
     from core.coverage.validation import _validate_crosscutting_closure
     cell = _na_cell("bfla", "c1")
-    assert _validate_crosscutting_closure("skipped", cell, "", "needs_credentials", "", "") == ""
-    assert _validate_crosscutting_closure(
-        "skipped", cell, "needs_credentials: admin role required", "", "", "") == ""
+    for reason in ("needs_credentials", "operator_declined", "out_of_scope"):
+        r = _validate_crosscutting_closure("skipped", cell, "", reason, "", "")
+        assert r.startswith("REJECTED") and "pending" in r.lower(), reason
+    # also rejected when the canonical token is smuggled into notes
+    r2 = _validate_crosscutting_closure(
+        "skipped", cell, "operator_declined: no operator", "", "", "")
+    assert r2.startswith("REJECTED")
 
 
 def test_crosscutting_closure_allows_artifact_and_system_na_basis():
@@ -1385,11 +1390,65 @@ def test_crosscutting_closure_allows_artifact_and_system_na_basis():
 
 
 def test_crosscutting_closure_noop_for_other_types():
-    """Non-no-autocloser types are untouched by WS-A6 — WS-A5/WS-A2 own those."""
+    """Non-no-autocloser types are untouched by the cross-cutting gate — WS-A5/WS-A2 own
+    their N/A; WS-A7 _validate_skip_reason owns their `skipped`."""
     from core.coverage.validation import _validate_crosscutting_closure
     for inj in ("sqli", "xss", "cors", "security_headers"):
         cell = _na_cell(inj, "c1")
         assert _validate_crosscutting_closure("not_applicable", cell, "anything", "", "", "") == ""
+        # skipped on these types is NOT this gate's job (returns "" → handled by WS-A7)
+        assert _validate_crosscutting_closure("skipped", cell, "", "out_of_scope", "", "") == ""
+
+
+# --- WS-A7: `skipped` on other types needs a canonical reason (close ungated hole) ---
+
+def test_validate_skip_reason_rejects_empty_and_prose_on_injection():
+    """An injection-type `skipped` with no canonical reason (empty OR free-text) is rejected —
+    this was completely ungated before WS-A7, the reroute target once cross-cutting locked."""
+    from core.coverage.validation import _validate_skip_reason
+    cell = _na_cell("sqli", "c1")
+    r_empty = _validate_skip_reason("skipped", cell, "", "")
+    assert r_empty.startswith("REJECTED") and "canonical" in r_empty.lower()
+    r_prose = _validate_skip_reason("skipped", cell, "looks fine, moving on", "already covered")
+    assert r_prose.startswith("REJECTED")
+
+
+def test_validate_skip_reason_allows_canonical_on_injection():
+    """A canonical operational reason (as `reason` or notes token) is an honest injection gap."""
+    from core.coverage.validation import _validate_skip_reason
+    cell = _na_cell("ssrf", "c1")
+    assert _validate_skip_reason("skipped", cell, "", "needs_credentials") == ""
+    assert _validate_skip_reason("skipped", cell, "out_of_scope: third-party host", "") == ""
+    # WS-A2's system marker is canonical, so its reclassified skipped is never rejected here
+    assert _validate_skip_reason("skipped", cell, "", "unverified_na") == ""
+
+
+def test_validate_skip_reason_defers_no_autocloser_and_nonskip():
+    """No-op for non-`skipped` statuses and for no-autocloser types (owned, more strictly,
+    by _validate_crosscutting_closure — no double-reject)."""
+    from core.coverage.validation import _validate_skip_reason
+    assert _validate_skip_reason("not_applicable", _na_cell("sqli", "c1"), "", "") == ""
+    assert _validate_skip_reason("tested_clean", _na_cell("sqli", "c1"), "", "") == ""
+    assert _validate_skip_reason("skipped", _na_cell("jwt", "c1"), "", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_update_cell_rejects_ungated_injection_skip(coverage_file):
+    """Integration: an injection cell `skipped` with no canonical reason is rejected at
+    write-time and stays pending (the ungated hole WS-A7 closes)."""
+    from core.coverage import get_matrix, update_cell
+    await core.coverage.add_endpoint(
+        path="/search", method="GET",
+        params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        discovered_by="test", auth_context="none")
+    sqli = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "sqli")
+    res = await update_cell(sqli["id"], "skipped", notes="moving on")
+    assert isinstance(res, str) and res.startswith("REJECTED")
+    assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "pending"
+    # with a canonical reason it closes
+    res2 = await update_cell(sqli["id"], "skipped", reason="out_of_scope")
+    assert res2 is True or (isinstance(res2, str) and not res2.startswith("REJECTED"))
+    assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "skipped"
 
 
 @pytest.mark.asyncio
@@ -1410,11 +1469,11 @@ async def test_update_cell_rejects_crosscutting_na_drain(coverage_file):
 
 @pytest.mark.asyncio
 async def test_bulk_update_crosscutting_closure_requires_evidence(coverage_file):
-    """WS-A6: no-autocloser cross-cutting cells (rate_limit/jwt/race/bfla/method_tampering)
-    cannot be closed not_applicable/skipped on agent prose — the run-30dda768 drain, whether
-    the note is a drain phrase OR a plausible, per-cell-UNIQUE applicability claim (paraphrase
-    doesn't help). They close ONLY with a probe artifact or a canonical operational skip
-    reason; the honest fallback is to leave them pending (non-blocking for these types)."""
+    """WS-A6/WS-A7: no-autocloser cross-cutting cells (rate_limit/jwt/race/bfla/method_tampering)
+    cannot be closed not_applicable on agent prose (drain phrase OR per-cell-UNIQUE claim —
+    paraphrase doesn't help) and cannot be closed `skipped` AT ALL (not even with a canonical
+    reason — that was the operator_declined reroute). They close ONLY with a probe artifact
+    (N/A) or tested_clean/vulnerable; the honest fallback is to leave them pending."""
     from core.coverage import get_matrix
 
     def _cell(cid):
@@ -1439,10 +1498,12 @@ async def test_bulk_update_crosscutting_closure_requires_evidence(coverage_file)
              for c in cc]
     res2 = await core.coverage.bulk_update(claim)
     assert res2["updated"] == 0 and res2["rejected"] == len(cc)
-    # (c) a canonical OPERATIONAL skip reason IS accepted (honest gap, not a drain)
-    skips = [{"cell_id": c["id"], "status": "skipped", "reason": "needs_credentials"} for c in cc[:3]]
+    # (c) WS-A7: a canonical skip reason is NO LONGER accepted on these types (the reroute) —
+    # all rejected, all stay pending (zero-penalty honest state)
+    skips = [{"cell_id": c["id"], "status": "skipped", "reason": "operator_declined"} for c in cc[:3]]
     res3 = await core.coverage.bulk_update(skips)
-    assert res3["updated"] == 3 and res3["rejected"] == 0
+    assert res3["updated"] == 0 and res3["rejected"] == 3
+    assert all(_cell(c["id"])["status"] == "pending" for c in cc[:3])
     # (d) an artifact-backed N/A IS accepted (a real probe is evidence)
     aid = _make_artifact("http_request")
     ev = [{"cell_id": cc[5]["id"], "status": "not_applicable", "notes": "probed", "artifact_id": aid}]

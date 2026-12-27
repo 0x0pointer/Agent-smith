@@ -524,6 +524,13 @@ def _reject_single_cell_update(
     cc_reject = _validate_crosscutting_closure(status, cell, notes, reason, artifact_id, "")
     if cc_reject:
         return cc_reject
+    # WS-A7: a `skipped` on any OTHER (non-no-autocloser) cell must name a canonical
+    # operational reason — closes the ungated empty/prose `skipped` hole on injection
+    # types (the drain reroutes here once the cross-cutting cells are locked above).
+    from core.coverage.validation import _validate_skip_reason
+    skip_reject = _validate_skip_reason(status, cell, notes, reason)
+    if skip_reject:
+        return skip_reject
     # WS-A5: an unevidenced not_applicable with a content-free note ("already tested")
     # or a mass-duplicated note (fan-out drain) is rejected — covers the cross-cutting
     # types WS-A2 skips. Single path carries no na_basis (only the system sets that).
@@ -718,17 +725,27 @@ async def bulk_update(updates: list[dict]) -> dict:
                     rejected += 1
                     continue
             elif st in ("not_applicable", "skipped"):
-                # WS-A6: a no-autocloser cross-cutting cell (rate_limit/jwt/race/bfla/
-                # method_tampering) can't be closed not_applicable/skipped on agent prose —
-                # only an artifact, a system na_basis, or a canonical operational skip reason.
-                # This is how the model rerouted the drain after WS-A5 blocked prose N/A.
+                # WS-A6/WS-A7: a no-autocloser cross-cutting cell (rate_limit/jwt/race/
+                # bfla/method_tampering) is never agent-closable as `skipped` and needs an
+                # artifact or a system na_basis for N/A; a `skipped` on any other cell must
+                # name a canonical operational reason. This is where the model kept
+                # rerouting the drain (prose N/A -> reused skip note -> canonical reason
+                # string -> ungated empty-reason injection skip) — each path now closed.
                 from core.coverage.validation import (
-                    _validate_crosscutting_closure, _validate_na_substance)
+                    _validate_crosscutting_closure, _validate_na_substance,
+                    _validate_skip_reason)
                 cc_reject = _validate_crosscutting_closure(
                     st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""),
                     upd.get("artifact_id", ""), upd.get("na_basis", ""))
                 if cc_reject:
                     warnings.append(f"REJECTED cell {cid}: {cc_reject}")
+                    rejected += 1
+                    continue
+                # WS-A7: a `skipped` on any OTHER cell must name a canonical reason.
+                skip_reject = _validate_skip_reason(
+                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""))
+                if skip_reject:
+                    warnings.append(f"REJECTED cell {cid}: {skip_reject}")
                     rejected += 1
                     continue
                 if st == "not_applicable":

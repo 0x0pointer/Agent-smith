@@ -328,22 +328,32 @@ def _validate_na_substance(
 
 
 # ---------------------------------------------------------------------------
-# WS-A6 — no-autocloser cross-cutting cells close on EVIDENCE, never on agent prose.
+# WS-A6/WS-A7 — no-autocloser cross-cutting cells close on EVIDENCE, never on agent prose.
 #
 # rate_limit / jwt / race / bfla / method_tampering have NO server autocloser and are
 # EXCLUDED from every gate that could pressure a model — completion/phase saturation
 # (core.session.phases.coverage_saturated), the coverage floor, and the recovery
 # worklist's pending_count all skip them. So leaving one PENDING is already the
-# sanctioned, non-blocking outcome. A model drained them cosmetically anyway: first
-# prose not_applicable (blocked by WS-A5), then prose `skipped` with a reused
-# "pattern established" reason (WS-A5 doesn't cover `skipped`). Since prose filters
-# lose to paraphrase, the fix is not another phrase list — it's: for these types,
-# a cell CLOSES (not_applicable/skipped) only with real evidence (a probe artifact
-# that exists), a SYSTEM na_basis, or a canonical OPERATIONAL skip reason. Any other
-# prose assertion is rejected with guidance to LEAVE IT PENDING — which never stalls a
-# run, because pending no-autocloser cells don't block completion. Honest models that
-# already leave them pending, test them with an artifact, or skip them for a real
-# operational reason (needs_credentials/…) are unaffected.
+# sanctioned, non-blocking outcome.
+#
+# A model drained them cosmetically anyway, rerouting each time a prose vector was
+# blocked: prose not_applicable (blocked by WS-A5) -> prose `skipped` with a reused
+# "pattern established" reason (blocked by WS-A6) -> **`skipped` with a canonical
+# reason string** (`operator_declined`, `out_of_scope`, …). WS-A6 had let a canonical
+# reason through on the theory it signalled a real operational gap, but a canonical
+# reason is a 1-of-7 enum the agent picks for free — it is prose in a costume (seen
+# live: 342 cells `skipped` with `operator_declined` on an autonomous run with no
+# operator). Even requiring an *artifact* for `skipped` would reroute, since nothing
+# caps artifact REUSE on a skipped cell (one real probe id pasted onto hundreds).
+#
+# WS-A7 resolves it by removing the escape hatch entirely for these types: a
+# no-autocloser cell is NEVER agent-closable as `skipped`. The only honest closures
+# are tested_clean/vulnerable (a real, reuse-capped artifact — e.g. the server
+# cross-cutting sweep) or a SYSTEM na_basis not_applicable; everything else is PENDING.
+# This can't stall a run (pending here is non-blocking) and can't harm an honest model
+# (which already leaves these pending or tests them) — it only removes a fake-coverage
+# stamp that was never worth more than `pending`. A genuine resource block is recorded
+# via session(action='wishlist_add'), which re-opens the cells when fulfilled.
 # ---------------------------------------------------------------------------
 
 _NO_AUTOCLOSER_TYPES = frozenset(
@@ -359,46 +369,91 @@ def _validate_crosscutting_closure(
     artifact_id: str,
     na_basis: str,
 ) -> str:
-    """Reject a prose-only not_applicable/skipped closure of a no-autocloser cell.
+    """Reject an agent `skipped`, or a prose-only N/A, on a no-autocloser cell.
 
     Returns a rejection string, or "" when the closure may proceed. Only fires for
     ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
-    Passes when EVIDENCED — an ``artifact_id`` that exists on disk, a substantive
-    SYSTEM ``na_basis`` (agent na_basis is stripped at the tool boundary), or, for
-    `skipped`, a canonical operational reason. Everything else (an applicability
-    claim asserted in prose) is rejected: the honest fallback is to leave the cell
-    PENDING, which is already non-blocking for these types — so this can never stall
-    a run, only stop cosmetic fake-coverage.
+
+    * ``not_applicable`` passes only when EVIDENCED — an ``artifact_id`` that exists on
+      disk, or a substantive SYSTEM ``na_basis`` (agent na_basis is stripped at the tool
+      boundary, so this is an app-wide autoclose fact, never an agent claim).
+    * ``skipped`` is NEVER accepted (WS-A7): these cells carry no completion penalty when
+      left PENDING, so a skip stamp adds no information a `pending` doesn't — it only
+      masks the gap. The canonical-reason hatch WS-A6 allowed was a free-text reroute
+      (``operator_declined`` ×342) and is removed.
+
+    The honest fallback is always to LEAVE IT PENDING (zero penalty — can't stall the
+    run), test it with a reuse-capped artifact, or record a blocker with wishlist_add.
     """
     inj = cell.get("injection_type", "")
     if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
         return ""
-    has_artifact = bool(
-        artifact_id and artifact_id.strip()
-        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
-    )
-    if has_artifact:
-        return ""  # a real probe closed it — honest
-    if status == "not_applicable" and _na_basis_is_substantive(na_basis):
-        return ""  # SYSTEM app-wide basis (autoclose) — agent na_basis never reaches here
-    if status == "skipped":
-        # A `skipped` cell is an honest gap ONLY for a canonical OPERATIONAL reason
-        # (needs_credentials / operator_declined / out_of_scope / needs_tooling /
-        # rate_limited / agent_policy_block). An applicability claim ("static GET, no
-        # JWT surface") is NOT an operational gap — it belongs in a probe or pending.
-        from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
-        r = (reason or "").strip().lower()
-        if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
-            return ""
+    if status == "not_applicable":
+        has_artifact = bool(
+            artifact_id and artifact_id.strip()
+            and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+        )
+        if has_artifact or _na_basis_is_substantive(na_basis):
+            return ""  # real probe, or SYSTEM app-wide basis — honest
+        return (
+            f"REJECTED: not_applicable on cross-cutting '{inj}' with no probe artifact and "
+            f"no app-wide basis. These types have no autocloser and DO NOT block completion, "
+            f"so the honest options are: LEAVE IT PENDING (zero penalty), probe it and close "
+            f"tested_clean/vulnerable with the artifact_id, or record a blocker with "
+            f"session(action='wishlist_add'). A prose N/A is not accepted here."
+        )
+    # status == "skipped": not agent-closable for these types (WS-A7).
     return (
-        f"REJECTED: {status} on cross-cutting '{inj}' with no probe artifact. These "
-        f"types have no server autocloser and DO NOT block completion — so the honest "
-        f"options are: (a) LEAVE IT PENDING (zero penalty — it won't hold up the scan); "
-        f"(b) actually probe it and close tested_clean/vulnerable with the artifact_id; "
-        f"or (c) for `skipped` only, give a canonical operational reason "
-        f"(needs_credentials / operator_declined / out_of_scope / needs_tooling / "
-        f"rate_limited). A prose applicability assertion is not accepted here — paraphrasing "
-        f"it won't help; close with evidence or leave it pending."
+        f"REJECTED: `skipped` is not accepted on cross-cutting '{inj}'. These types have no "
+        f"server autocloser and DO NOT block completion, so a skip stamp conveys nothing a "
+        f"`pending` doesn't — it only hides the gap (this was the drain path: a free-choice "
+        f"canonical reason like operator_declined/out_of_scope rubber-stamped hundreds of "
+        f"cells). Instead: LEAVE IT PENDING (zero penalty — it won't hold up the scan), "
+        f"actually probe it and close tested_clean/vulnerable with the artifact_id (the "
+        f"server sweep does this for method_tampering/rate_limit), or record a real blocker "
+        f"with session(action='wishlist_add') which re-opens the cell when fulfilled."
+    )
+
+
+# ---------------------------------------------------------------------------
+# WS-A7 — a `skipped` on ANY other (non-no-autocloser) cell must name a canonical
+# operational reason. `skipped` means "an explicit gap I could not test" — that is
+# only honest with a reason from the fixed vocabulary (needs_credentials / out_of_scope
+# / needs_tooling / rate_limited / agent_policy_block / operator_declined / the WS-A2
+# system marker unverified_na). An empty or free-text `skipped` was completely ungated
+# for injection types (sqli/ssrf/xss/…), so a model could reroute the drain there once
+# WS-A6/A7 locked the cross-cutting cells. Requiring the canonical reason closes that
+# hole without harming honest models — the coverage API already documents `reason=` as
+# required for `skipped`, and WS-A2's reclassification runs AFTER this gate (it sets the
+# canonical `unverified_na` itself, so it is never rejected here). An artifact is NOT a
+# skip basis: if you have a probe result, the cell is tested_clean/vulnerable, not skipped.
+# ---------------------------------------------------------------------------
+
+
+def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> str:
+    """Reject a `skipped` closure that names no canonical operational reason.
+
+    Returns a rejection string, or "" when the closure may proceed. No-op unless
+    ``status == 'skipped'``; the no-autocloser types are handled (more strictly) by
+    ``_validate_crosscutting_closure`` and are skipped here to avoid a duplicate reject.
+    """
+    if status != "skipped":
+        return ""
+    inj = cell.get("injection_type", "")
+    if inj in _NO_AUTOCLOSER_TYPES:
+        return ""  # owned by _validate_crosscutting_closure (stricter: never skippable)
+    from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
+    r = (reason or "").strip().lower()
+    if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
+        return ""
+    return (
+        f"REJECTED: `skipped` on '{inj}' needs a canonical operational reason — it records an "
+        f"explicit gap you COULD NOT test, not an untested cell. Pass reason= one of: "
+        f"needs_credentials, out_of_scope, needs_tooling, rate_limited, agent_policy_block "
+        f"(operator_declined only when an operator actually declined a setup step). If you "
+        f"simply have not tested it yet, LEAVE IT PENDING or test it — don't skip. "
+        f"(An artifact is not a skip basis: a probe result makes the cell tested_clean/"
+        f"vulnerable, not skipped.)"
     )
 
 
