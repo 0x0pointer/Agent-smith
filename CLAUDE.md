@@ -30,7 +30,7 @@ If the skill tool returns "skill not found" or your client doesn't list it among
 
 ## MCP Tools
 
-Seven consolidated tools. Each dispatches to multiple underlying scanners/actions via the first parameter.
+Eight consolidated tools. Each dispatches to multiple underlying scanners/actions via the first parameter.
 
 ### `scan(tool, target, flags, options)`
 Run any security scanner.
@@ -80,6 +80,16 @@ Manual-layer red-team **engine** (pure-Python, in-process) that makes the agent-
 - `action="judge"` — score a response (refusal classifier + marker match + optional LLM-judge). options: `text`, `goal`, `success_markers=[...]`. **Structured:** pass `jsonpath=<expr>` (+ `mode=present|absent`) to evaluate a JSONPath present/absent predicate against a JSON reply (the integrity oracle). **System-prompt leak:** pass `objective="system_prompt_leak"` to score the reply with the leak oracle (dumped-prompt shape + secret detection → `evidence.severity`), no canary needed.
 - `action="calibrate"` — canary self-test the engine against the OWASP labs (must catch known vulns + not flag a refuse-always control) before you trust a clean result. `target=` labs base URL
 - `action="taxonomy"` — the **Arcanum Prompt Injection Taxonomy** (PITAX, CC BY 4.0): 172 nodes across 4 pillars — intents (PIT-I), techniques (PIT-T), evasions (PIT-E), inputs (PIT-N), each with example prompts + OWASP/MITRE-ATLAS/garak cross-refs. options: `pillar=intents|techniques|evasions|inputs`, `code=PIT-x-NN` (full node), `query=<text>` (search). No args = overview. The `techniques` families carry their `pit` cross-reference code.
+
+### `pivot(action, target, options)`
+Deterministic **deep-pivot engine** (depth=`danger` / scan_mode=`benchmark` only — a normal scan gets a non-blocking wishlist scope-ask instead). Turns "the agent should tunnel somehow" from free-form steering text (which local models dodge, leaving internal hosts promoted-but-never-reached) into orchestration. Every class probes **through** the target/foothold, so the 172.19/172.20 self-collision that bit a direct Kali scan never applies, and **reach is credited to the surface ledger directly** — a reached host flips `pivot_reachable` and drains the deep-pivot completion blocker. A **foothold** is the primitive you already hold: `http_cmd` (an HTTP request that runs a shell command on the target — RCE/SSTI/deserialization/Postgres `COPY TO PROGRAM`; placeholder `{{CMD}}`) or `http_ssrf` (an HTTP request that makes the target fetch an internal URL; placeholders `{{URL}}`/`{{TARGET}}`/`{{HOST}}`/`{{PORT}}`). `request` is `{method,url,headers,body}` with placeholders anywhere (the `url` field is URL-encoded on substitution, headers/body raw).
+- `action="ssrf_scan"` — **class 3 (SSRF-only)**: drive the SSRF template as an internal port scanner. options: `foothold={kind:"http_ssrf",request:{…}}`, `hosts=[…]`, `ports=[…]` (default internal top-18), `timeout_s=15`, `baseline={host,port}` (a KNOWN-CLOSED host:port to differential against a reflecting wrapper). Classifies each port open/closed/filtered from status+latency+body; host reached when any port open/closed (a RST proves network reach).
+- `action="blind_recon"` — **class 2 (RCE, egress-filtered)**: sweep host×port via a single bash `/dev/tcp` loop delivered **through** the command primitive, parsed from the target-side `PIVOTOPEN/REFUSED/TIMEOUT` markers. options: `foothold={kind:"http_cmd",…}`, `hosts`, `ports`, `timeout_s=60`, `per_timeout=2`, `extract=<regex to pull stdout from the response body>`. Host reached on any OPEN/REFUSED; all-TIMEOUT ⇒ documented dead-end.
+- `action="tunnel_up"` — **class 1 (RCE + egress)**: stand up a reverse SOCKS tunnel (chisel), launch the client via the foothold, and **poll Kali until the SOCKS port is actually listening** (`ok=true` only when confirmed, never hope). options: `foothold` (http_cmd), `callback="<host the TARGET can reach Kali at>"` (required — a reverse tunnel needs the target to dial back), `transport=chisel|ligolo`, `server_port=8080`, `socks_port=1080`. Persists the live proxy to `known_assets.pivots`. (`ligolo` returns a ready-to-run recipe rather than end-to-end, since TUN/route setup can't be verified blind.)
+- `action="tunnel_scan"` — scan **through** the live tunnel: `nmap -sT -Pn` over proxychains + per-host reach credit. options: `proxy=` (default: last stood-up), `hosts`, `ports`, `timeout_s=300`.
+- `action="exec"` — run ONE command through a cmd-foothold (the primitive; for debugging a foothold). options: `foothold`, `cmd`, `timeout_s=20`.
+- `action="tunnel_down"` — tear the chisel tunnel down. options: `server_port`, `socks_port`.
+- `action="status"` — active proxy, `pivot_reachable`, and internal hosts still owed a scan.
 
 ### `http(action, url, method, headers, body, options)`
 Raw HTTP requests and PoC saving.
@@ -230,6 +240,7 @@ Skills are slash commands that contain full structured workflows. In Claude Code
 - `mcp_server/http_tools.py` — `http()` tool (raw HTTP + PoC saving)
 - `mcp_server/transform_tools.py` — `transform()` tool (payload encode/mutate/decode; engine in `mcp_server/transforms/`)
 - `mcp_server/redteam_tools.py` — `redteam()` tool (manual-layer engine: techniques, filter-probe, feedback attack, judge, calibration; in `mcp_server/redteam/`)
+- `mcp_server/pivot_tools.py` — `pivot()` tool (deep-pivot orchestration: ssrf_scan, blind_recon, tunnel_up/scan/down; pure engine in `mcp_server/pivot/`)
 - `mcp_server/report_tools.py` — `report()` tool (findings, diagrams, notes, dashboard)
 - `mcp_server/session_tools.py` — `session()` tool (scan lifecycle, Kali infra, codebase target)
 - `core/` — server infrastructure (session, cost tracking, logging, findings, dashboard)
