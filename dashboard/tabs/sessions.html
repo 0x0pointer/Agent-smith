@@ -212,6 +212,16 @@
         </span>
         <span class="scan-field-hint">Benchmark mode: Smith auto-resolves anything it would otherwise pause and ask you about, and keeps going. Best with the Danger depth. Leave off to be asked at key decision points.</span>
       </label>
+      <!-- #2 Operator-controlled phases: hold the scan at each A→B→C boundary until you
+           click "Advance phase" on the dashboard, instead of auto-advancing on saturation.
+           Keeps Phase A (deep exploitation) running as long as you like. -->
+      <label class="scan-field wiz-autonomous">
+        <span class="wiz-autonomous-row">
+          <input id="start-run-operator-gated" name="operator_gated" type="checkbox">
+          <span class="wiz-autonomous-label">Operator-controlled phases — don't auto-advance A→B→C</span>
+        </span>
+        <span class="scan-field-hint">Smith normally advances exploit → coverage → synthesis on its own once a phase is mined out. Tick this to hold at each boundary: the scan keeps hunting in the current phase until you press “Advance phase” on the dashboard. Leave off to let Smith advance automatically.</span>
+      </label>
       <div class="scan-field">
         <span class="scan-field-label">
           <label for="start-run-source">Knowledge vault</label>

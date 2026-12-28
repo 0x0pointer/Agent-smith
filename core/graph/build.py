@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from core.netextract import (
     _IP_RE, _INTERNAL_NAME_RE, _META_HOSTS,
     collapse_ports as _collapse_ports, internal_ip as _internal_ip,
+    mechanism_of as _mechanism_of,
 )
 from . import model as m
 
@@ -318,25 +319,9 @@ def _add_primitive_edges(g, fid: str, f: dict) -> None:
 # _IP_RE / _INTERNAL_NAME_RE / _META_HOSTS / _internal_ip / _collapse_ports now live in
 # core.netextract (shared with the deep-pivot asset promoter) and are imported above.
 # How a host was reached — cosmetic label on the REACHES edge, best-effort from text.
-_MECHANISMS = (
-    (("ssrf", "server-side request forgery", "server side request"), "ssrf"),
-    (("xxe", "xml external entity"), "xxe"),
-    (("pass-the-hash", "pass the hash", "kerberoast", "ntlm relay", "lateral", "pivot"), "lateral"),
-    (("path traversal", "local file inclusion", "lfi", "file read", "file disclosure",
-      "/etc/", "arbitrary file"), "file-disclosure"),
-    (("connection string", "reused credential", "credential reuse", "hardcoded",
-      "leaked credential", "harvested"), "cred-reuse"),
-    (("open redirect", "gopher://", "dict://", "proxied", "proxy"), "proxy"),
-    (("subdomain", "certificate transparency", "dns record", "resolves to"), "recon"),
-)
-
-
-def _mechanism_of(text: str) -> str:
-    low = text.lower()
-    for markers, label in _MECHANISMS:
-        if any(mk in low for mk in markers):
-            return label
-    return "discovery"
+# The classifier lives in core.netextract (imported above as _mechanism_of) so the graph layer
+# and the deep-pivot promoter share ONE marker set — the promoter uses the same classification to
+# decide whether a reflected loopback is a genuine target-localhost pivot surface.
 
 
 def _asset_host_values(ka) -> set:

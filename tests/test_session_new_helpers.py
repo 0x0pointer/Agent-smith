@@ -314,3 +314,53 @@ class TestCoverageValidatorIntegration:
         }])
         assert result["rejected"] == 1
         assert any("REJECTED" in w for w in result["warnings"])
+
+
+# ---------------------------------------------------------------------------
+# core.coverage._validate_method_response — shallow 405/429 closure block
+# ---------------------------------------------------------------------------
+
+class TestValidateMethodResponse:
+
+    def _seed(self, tmp_path, monkeypatch, artifact_id: str, status: int):
+        monkeypatch.setattr(cov, "_ARTIFACTS_DIR", tmp_path)
+        (tmp_path / f"{artifact_id}.txt").write_text(json.dumps(
+            {"status": status, "body": "", "headers": {}}))
+
+    def test_rejects_405_on_jwt_race_ratelimit_bfla_and_injection(self, tmp_path, monkeypatch):
+        self._seed(tmp_path, monkeypatch, "http_request_x", 405)
+        for inj in ("jwt", "race", "rate_limit", "bfla", "sqli", "ssti"):
+            cell = {"id": f"c-{inj}", "injection_type": inj}
+            msg = cov._validate_method_response("http_request_x", "tested_clean", cell)
+            assert "REJECTED" in msg and "405" in msg, inj
+
+    def test_405_allowed_for_method_tampering(self, tmp_path, monkeypatch):
+        # A 405 is exactly the clean signal for a method_tampering cell.
+        self._seed(tmp_path, monkeypatch, "http_request_x", 405)
+        cell = {"id": "c1", "injection_type": "method_tampering"}
+        assert cov._validate_method_response("http_request_x", "tested_clean", cell) == ""
+
+    def test_rejects_429_on_injection_but_allows_rate_limit(self, tmp_path, monkeypatch):
+        self._seed(tmp_path, monkeypatch, "http_request_x", 429)
+        inj = cov._validate_method_response(
+            "http_request_x", "tested_clean", {"id": "c", "injection_type": "sqli"})
+        assert "REJECTED" in inj and "429" in inj
+        # 429 IS the rate_limit cell's signal → allowed.
+        rl = cov._validate_method_response(
+            "http_request_x", "tested_clean", {"id": "c", "injection_type": "rate_limit"})
+        assert rl == ""
+
+    def test_200_and_vulnerable_and_noncell_pass(self, tmp_path, monkeypatch):
+        self._seed(tmp_path, monkeypatch, "http_request_x", 200)
+        cell = {"id": "c", "injection_type": "jwt"}
+        assert cov._validate_method_response("http_request_x", "tested_clean", cell) == ""
+        self._seed(tmp_path, monkeypatch, "http_request_y", 405)
+        # Only tested_clean is gated; a vulnerable closure and a None cell pass.
+        assert cov._validate_method_response("http_request_y", "vulnerable", cell) == ""
+        assert cov._validate_method_response("http_request_y", "tested_clean", None) == ""
+
+    def test_non_http_artifact_passes(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(cov, "_ARTIFACTS_DIR", tmp_path)
+        (tmp_path / "kali_z.txt").write_text("raw nmap output, no status field")
+        cell = {"id": "c", "injection_type": "jwt"}
+        assert cov._validate_method_response("kali_z", "tested_clean", cell) == ""

@@ -538,7 +538,10 @@ def test_skill_worked_false_on_bare_declaration():
 def test_skill_worked_true_after_a_tool_call():
     core.session.start("example.com")
     core.session.set_skill("api-security")
-    core.session.add_tool_called("http")   # a tool fired while api-security is active
+    # Fix 4 — on the (default) full profile a HUNT skill needs a real deep pass (≥3 attributable
+    # calls), not a single set_skill+one-call rubber-stamp.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert core.session.skill_worked("api-security") is True
 
 
@@ -556,8 +559,10 @@ def test_skill_worked_false_for_freshly_declared_skill_even_after_prior_scan_wor
     assert core.session.skill_worked("business-logic") is False
     # pentester genuinely worked, so it stays satisfied.
     assert core.session.skill_worked("pentester") is True
-    # Now business-logic actually runs a tool -> it earns its gate.
-    core.session.add_tool_called("http")
+    # Now business-logic actually runs a real pass (Fix 4: a hunt skill needs ≥3 calls on the full
+    # profile) -> it earns its gate.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert core.session.skill_worked("business-logic") is True
 
 
@@ -604,11 +609,38 @@ def test_ai_redteam_deep_hint_present_until_met():
 
 
 def test_deep_requirement_scoped_to_ai_redteam_only():
-    # a skill with no deep requirement still clears on a single tool (no regression)
+    # a skill with NO deep requirement and NOT in the Fix-4 hunt set still clears on a single tool
+    # (no regression) — ssl-tls-audit is neither a _SKILL_DEEP_REQUIREMENTS nor a _HUNT_MINE skill.
+    core.session.start("example.com")
+    core.session.set_skill("ssl-tls-audit")
+    core.session.add_tool_called("testssl")
+    assert core.session.skill_worked("ssl-tls-audit") is True
+
+
+def test_fix4_hunt_skill_needs_deep_pass_on_full_profile(monkeypatch):
+    # Fix 4 — on the enforcing (frontier) profile a hunt skill does NOT clear on a single call; it
+    # needs a real pass (≥3 attributable calls). This is what stops a frontier model ticking every
+    # skill shallowly and skipping the BOLA/BFLA/negative-amount families.
+    import core.session.phases as ph
+    monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
     core.session.start("example.com")
     core.session.set_skill("web-exploit")
     core.session.add_tool_called("http")
-    assert core.session.skill_worked("web-exploit") is True
+    assert core.session.skill_worked("web-exploit") is False   # 1 call = rubber-stamp, not mined
+    core.session.add_tool_called("http")
+    core.session.add_tool_called("http")
+    assert core.session.skill_worked("web-exploit") is True     # 3 calls = a real pass
+
+
+def test_fix4_hunt_skill_single_call_ok_on_weak_profile(monkeypatch):
+    # Fix 4 is frontier-only: a SMALL model (enforce_coverage=False) keeps the single-touch bar, or
+    # it reproduces the coverage-gate game-then-stall. Works-for-all-targets guarantee.
+    import core.session.phases as ph
+    monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
+    core.session.start("example.com")
+    core.session.set_skill("web-exploit")
+    core.session.add_tool_called("http")
+    assert core.session.skill_worked("web-exploit") is True     # weak profile: one call counts
 
 
 def test_pending_gates_carries_deep_hint():
@@ -628,8 +660,9 @@ def test_reconcile_worked_gates_only_satisfies_worked_skills():
     core.session.reconcile_worked_gates()
     assert any(g["id"] == "api_coverage" and g["status"] == "pending"
                for g in core.session.get()["gates"])
-    # Now it does work → reconcile satisfies the gate.
-    core.session.add_tool_called("http")
+    # Now it does a real pass (Fix 4: ≥3 calls for a hunt skill) → reconcile satisfies the gate.
+    for _ in range(3):
+        core.session.add_tool_called("http")
     core.session.reconcile_worked_gates()
     assert all(g["status"] == "satisfied"
                for g in core.session.get()["gates"] if g["id"] == "api_coverage")
@@ -648,9 +681,11 @@ def test_add_tool_called_eagerly_reconciles_gate_without_complete():
     core.session.set_skill("business-logic")
     assert any(g["id"] == "financial_coverage" and g["status"] == "pending"
                for g in core.session.get()["gates"])
-    # One tool fires under the active skill — gate reconciles immediately, with NO
-    # explicit reconcile_worked_gates() / complete() call in between.
-    core.session.add_tool_called("http")
+    # A real pass under the active skill — the gate reconciles the instant the Fix-4 deep-pass bar
+    # is crossed (≥3 calls for a hunt skill on the full profile), with NO explicit
+    # reconcile_worked_gates() / complete() call in between (the eager-reconcile contract holds).
+    for _ in range(3):
+        core.session.add_tool_called("http")
     assert all(g["status"] == "satisfied"
                for g in core.session.get()["gates"] if g["id"] == "financial_coverage")
 
@@ -856,30 +891,14 @@ def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", ar
     }
 
 
-def test_low_coverage_floor_blocks_below_40():
-    """Below the 40% hard floor → blocks completion (matrix is the deliverable)."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    out = _low_coverage_blocker(cov, total=10, addressed=2, pct=20.0)
-    assert out is not None and "SCAN NOT COMPLETE" in out
-
-
-def test_low_coverage_at_or_above_floor_passes():
-    """At or above the 40% floor → no block."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    assert _low_coverage_blocker(cov, total=10, addressed=4, pct=40.0) is None
-    assert _low_coverage_blocker(cov, total=10, addressed=6, pct=60.0) is None
-
-
-def test_low_coverage_blocker_raw_fires_regardless_of_findings():
-    """The RAW blocker always fires below the floor (it is profile-blind by design).
-    Whether it is APPLIED is decided by its caller _coverage_blockers via the
-    profile's enforce_coverage flag — tested separately below."""
-    from mcp_server.session_tools import _low_coverage_blocker
-    cov = {"matrix": [{"id": "c1", "status": "pending"}]}
-    out = _low_coverage_blocker(cov, total=840, addressed=5, pct=0.6)
-    assert out is not None and "SCAN NOT COMPLETE" in out
+def test_coverage_floor_decoupled_from_completion():
+    """DEPTH-PRIMACY (2026-12-21): the coverage-% floor no longer blocks completion.
+    _completeness_blockers must NOT emit a low-coverage 'SCAN NOT COMPLETE' message
+    even at near-zero coverage — matrix % is advisory, not a completion gate."""
+    from mcp_server.session_tools import _completeness_blockers
+    cov = {"matrix": [{"id": "c1", "status": "pending", "injection_type": "sqli"}]}
+    out = _completeness_blockers(cov, data={})
+    assert not any("SCAN NOT COMPLETE" in b for b in out)
 
 
 def _low_cov_matrix():
@@ -890,14 +909,16 @@ def _low_cov_matrix():
     }
 
 
-def test_coverage_blockers_floor_enforced_for_full_profile(monkeypatch):
-    """enforce_coverage=True (full / capable cloud model): low coverage hard-blocks
-    completion — the matrix is the deliverable and the model can work it."""
+def test_coverage_blockers_no_floor_even_for_full_profile(monkeypatch):
+    """DEPTH-PRIMACY (2026-12-21): even on enforce_coverage=True (full / cloud), low
+    coverage no longer hard-blocks completion — the cell-% floor was removed as an
+    escape hatch. The matrix % is advisory; completion is driven by depth + findings-
+    mapped + integrity, not by how many cells are closed."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": True})
     from mcp_server.session_tools import _coverage_blockers
     blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert any("SCAN NOT COMPLETE" in b for b in blockers)
+    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
 
 
 def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):
@@ -1129,7 +1150,7 @@ def test_intervention_pending_predicate():
 
 
 # ---------------------------------------------------------------------------
-# phase control — human-gated A→B→C (advance_phase / maybe_advance_phase)
+# phase control — auto-advancing A→B→C on saturation (advance_phase / maybe_advance_phase)
 # ---------------------------------------------------------------------------
 
 def test_advance_phase_moves_one_step_forward():
@@ -1167,19 +1188,23 @@ def test_advance_phase_no_running_scan():
     assert core.session.advance_phase()["ok"] is False   # nothing started
 
 
-def test_maybe_advance_phase_auto_advances_on_saturation(monkeypatch):
-    # When the current phase is saturated, maybe_advance_phase auto-advances scan_phase and
-    # returns the new phase — so an autonomous run digs A→B→C instead of stalling in Phase A.
+def test_maybe_advance_phase_auto_advances_by_default(monkeypatch):
+    # DEFAULT (proven behavior): phases AUTO-ADVANCE on genuine saturation. When the current phase
+    # is saturated (next_phase returns a forward phase), maybe_advance_phase advances and returns it.
+    # This is what lets an autonomous run reach Phase B and drain the matrix (the strict
+    # depth_saturated predicate keeps Phase A deep until then).
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
     assert core.session.maybe_advance_phase() == "coverage"
-    assert core.session.get()["scan_phase"] == "coverage"             # advanced
+    assert core.session.get()["scan_phase"] == "coverage"             # advanced — auto/saturation
     assert core.session.get().get("phase_advice") is None             # hint cleared on advance
 
 
 def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
     # Nothing saturated → no advance, only the advisory hint is (not) recorded.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
     core.session.start("example.com")
     from core.session import phases as ph
     monkeypatch.setattr(ph, "next_phase", lambda *a, **k: None)
@@ -1187,9 +1212,10 @@ def test_maybe_advance_phase_no_advance_when_not_saturated(monkeypatch):
     assert core.session.get()["scan_phase"] == "exploit"             # unchanged
 
 
-def test_maybe_advance_phase_operator_gated_optout(monkeypatch):
-    # SMITH_OPERATOR_GATED_PHASES=1 restores the old operator-only behavior: no auto-advance,
-    # just the advisory hint for the dashboard.
+def test_maybe_advance_phase_operator_gated_with_flag(monkeypatch):
+    # Opt-in SMITH_OPERATOR_GATED_PHASES=1 HOLDS the run in its phase (interactive engagement): even
+    # when the current phase LOOKS saturated, maybe_advance_phase does NOT advance; it only records
+    # the advisory hint so the dashboard can prompt the operator, who advances via advance_phase().
     monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
     core.session.start("example.com")
     from core.session import phases as ph
@@ -1197,6 +1223,26 @@ def test_maybe_advance_phase_operator_gated_optout(monkeypatch):
     assert core.session.maybe_advance_phase() is None
     assert core.session.get()["scan_phase"] == "exploit"             # unchanged — operator-gated
     assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+
+
+def test_maybe_advance_phase_operator_gated_per_scan_flag(monkeypatch):
+    # PER-SCAN (New-scan wizard "Operator-controlled phases"): the session's own operator_gated
+    # field holds the run independent of the env var. Even when saturated, no auto-advance — only
+    # the advisory hint is recorded, and the operator advances via advance_phase().
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.get()["operator_gated"] = True   # as threaded from the wizard via the seed doc
+    from core.session import phases as ph
+    monkeypatch.setattr(ph, "next_phase", lambda *a, **k: "coverage")  # pretend saturated
+    assert core.session.maybe_advance_phase() is None
+    assert core.session.get()["scan_phase"] == "exploit"             # held — per-scan operator-gated
+    assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+
+
+def test_seed_session_doc_carries_operator_gated():
+    from core.session import seed_session_doc
+    assert seed_session_doc("run-x", "http://t", "danger", operator_gated=True)["operator_gated"] is True
+    assert seed_session_doc("run-y", "http://t")["operator_gated"] is False
 
 
 # ---------------------------------------------------------------------------

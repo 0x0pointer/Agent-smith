@@ -20,6 +20,21 @@
     unverified:              '· UNVERIFIED',
   };
 
+  // Verification label for a finding: the stored verification_status when the
+  // backend has written one (on adjudication), else derived from the
+  // adjudication verdict so already-triaged findings still read correctly.
+  // Mirrors core/adjunction/verdict.py::verification_from_adjudication and the
+  // findings.js fallback.
+  function deriveVerification(f) {
+    if (f && f.verification_status) return f.verification_status;
+    const adj = f && f.adjudication;
+    if (adj && String(adj.rationale || '').trim()) {
+      if (adj.reproducible === false) return 'not_confirmed';
+      return (Array.isArray(f.trace) && f.trace.length) ? 'code_confirmed' : 'confirmed_dynamic';
+    }
+    return 'unverified';
+  }
+
   let _lastKey = '';
 
   // ── helpers ────────────────────────────────────────────────────────────────
@@ -257,7 +272,7 @@
     const f = data.finding || {};
     const isThreatModel = _isThreatModelFinding(f);
     const sev = (f.severity || 'info').toLowerCase();
-    const vs  = f.verification_status || 'unverified';
+    const vs  = deriveVerification(f);
 
     document.title = `${f.title ? f.title.slice(0, 60) : 'Finding'} · Agent-Smith Pentester Platform`;
     if (statusEl) {

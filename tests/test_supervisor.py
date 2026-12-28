@@ -81,7 +81,7 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
 
     seed = seed_session_doc("run-adopt", "http://t.example", "danger",
                             client="opencode", model="prov/mdl", workdir=str(tmp_path),
-                            status="running",
+                            status="running", operator_gated=True,
                             source_instance={"name": "team-kb", "url": "http://127.0.0.1:8900"})
     seed["known_assets"]["endpoints"] = [{"path": "/admin"}]
     seed_id = seed["id"]
@@ -95,6 +95,7 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
     assert out["id"] == seed_id                                # kept the seed's identity
     assert out["known_assets"]["endpoints"] == [{"path": "/admin"}]
     assert out["client"] == "opencode" and out["model"] == "prov/mdl"
+    assert out["operator_gated"] is True                       # wizard phase-gating survives start()
     assert out["source_instance"] == {"name": "team-kb", "url": "http://127.0.0.1:8900"}
     assert "control_plane_seed" not in out                     # adopted → now a live doc
     assert out["limits"] == {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}
@@ -390,7 +391,7 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
             "last_restart_ts": 0,
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
-            "cap_out_sig": [1, 2],
+            "cap_out_sig": [2, 3, "exploit"],   # frozen content + phase (findings=2, cells=3, Phase A)
         },
     )
 
@@ -407,6 +408,79 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
     }
     assert not rr.called
     end.assert_called_once_with("run-total-cap", "stopped", "supervisor_recovery_cap")
+
+
+def _seed_pending_matrix(workdir: Path, pending: int, closed: int = 1) -> None:
+    """Coverage matrix with `pending` open cells (so _pending_cell_count > 0)."""
+    cells = {f"p{i}": {"status": "pending"} for i in range(pending)}
+    cells.update({f"c{i}": {"status": "vulnerable"} for i in range(closed)})
+    (workdir / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": cells}), encoding="utf-8")
+    (workdir / "findings.json").write_text(
+        json.dumps([{"id": f"f{i}"} for i in range(closed)]), encoding="utf-8")
+
+
+def test_total_cap_extends_for_productive_run_with_pending_matrix(repo, monkeypatch, tmp_path):
+    # run-40ceb65d bug: killed at the total ceiling with 80% of its matrix pending while
+    # still closing cells. A PRODUCTIVE run (restarts low) with pending coverage must be
+    # extended, not hard-stopped.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-ext")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=50)
+    repo.save_snapshot("run-ext", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0,                                   # productive: output reset it
+        "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": 0,
+        "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert not end.called                                # NOT hard-stopped
+    assert rr.called                                     # resumed to keep draining
+    assert action["action"] == "resumed"
+    st = repo.load_snapshot("run-ext", supervisor._SUP_SNAPSHOT)
+    assert st["total_extensions"] == 1
+    assert st["total_restarts"] == 1                     # reset to 0, then +1 for this resume
+
+
+def test_total_cap_stops_productive_run_when_matrix_drained(repo, monkeypatch, tmp_path):
+    # Productive but NO pending cells left → nothing to drain, so the total cap still stops it.
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-drained")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=0, closed=5)   # fully addressed
+    repo.save_snapshot("run-drained", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": 0, "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        action = supervisor.supervise_run(repo, row, time.time())
+
+    assert action["action"] == "capped"
+    assert not rr.called
+    end.assert_called_once_with("run-drained", "stopped", "supervisor_recovery_cap")
+
+
+def test_total_cap_stops_after_extensions_exhausted(repo, monkeypatch, tmp_path):
+    # Productive + pending, but all extensions already used → caps (bounded, never forever).
+    row = _make_contained_run(repo, monkeypatch, tmp_path, "run-exhausted")
+    workdir = Path(row["workdir"])
+    _seed_pending_matrix(workdir, pending=50)
+    repo.save_snapshot("run-exhausted", supervisor._SUP_SNAPSHOT, {
+        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_extensions": supervisor._MAX_TOTAL_EXTENSIONS, "last_restart_ts": 0,
+    })
+    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "resume_run") as rr:
+        supervisor.supervise_run(repo, row, time.time())
+
+    assert not rr.called
+    end.assert_called_once_with("run-exhausted", "stopped", "supervisor_recovery_cap")
 
 
 def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
@@ -446,7 +520,7 @@ def test_manual_resume_after_consecutive_cap_can_auto_recover_again(repo, monkey
             "last_restart_ts": 0,
             "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
             "last_progress_ts": 0,
-            "cap_out_sig": [1, 1],
+            "cap_out_sig": [1, 1, "exploit"],   # frozen content + phase (findings=1, cells=1, Phase A)
         },
     )
 
@@ -539,6 +613,35 @@ def test_restart_cap_resets_on_output_not_log_churn():
     assert state["restarts"] == 5                                # NOT reset
     supervisor._update_progress(state, (3, 300), 2.0, (4, 10))   # a new finding lands
     assert state["restarts"] == 0                                # reset only now
+
+
+def test_cap_out_sig_appends_scan_phase(tmp_path):
+    # The CAP signature = the content fingerprint PLUS the scan phase, so a genuine phase
+    # advance counts as cap-resetting progress even before the new phase closes a cell.
+    (tmp_path / "findings.json").write_text(json.dumps([{"id": "a"}]), encoding="utf-8")
+    (tmp_path / "coverage_matrix.json").write_text(
+        json.dumps({"matrix": {"c1": {"status": "vulnerable"}}}), encoding="utf-8")
+    (tmp_path / "session.json").write_text(
+        json.dumps({"scan_phase": "coverage"}), encoding="utf-8")
+    assert supervisor._cap_out_sig(str(tmp_path)) == (1, 1, "coverage")
+
+
+def test_cap_out_sig_zero_when_no_output(tmp_path):
+    # No findings/coverage files → base sig is (0,0); phase defaults to "" (no session.json).
+    assert supervisor._cap_out_sig(str(tmp_path)) == (0, 0, "")
+
+
+def test_restart_cap_resets_on_phase_advance():
+    # Findings + cells frozen, but the scan advanced A→B. That phase transition is real
+    # structural progress, so the restart cap must reset on it too (the belt-and-suspenders
+    # behind the auto-advance fix for the operator-gate autonomous trap).
+    state = {"restarts": 7}
+    supervisor._update_progress(state, (1, 100), 0.0, (2, 5, "exploit"))   # baseline, Phase A
+    assert state["restarts"] == 7
+    supervisor._update_progress(state, (2, 200), 1.0, (2, 5, "exploit"))   # churn, nothing moved
+    assert state["restarts"] == 7                                          # NOT reset
+    supervisor._update_progress(state, (3, 300), 2.0, (2, 5, "coverage"))  # A→B advance only
+    assert state["restarts"] == 0                                          # reset on the transition
 
 
 def _seed_output(workdir: Path, findings: int, cells: int) -> None:

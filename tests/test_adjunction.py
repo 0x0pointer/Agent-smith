@@ -282,3 +282,82 @@ def test_collect_completion_blockers_includes_adjudication():
     with _patch_other_blockers():
         blockers = _collect_completion_blockers(data, effective=set())
     assert not any("ADJUDICATION REQUIRED" in b for b in blockers)
+
+
+# ── verification_from_adjudication (adjudication → dashboard label) ──────────────
+
+def test_verification_none_without_rationale():
+    # Not a real verdict → leave verification_status untouched.
+    assert A.verification_from_adjudication({}, None) is None
+    assert A.verification_from_adjudication({}, {"reproducible": True}) is None
+    assert A.verification_from_adjudication({}, {"rationale": "   "}) is None
+    assert A.verification_from_adjudication({}, "nope") is None
+
+
+def test_verification_not_confirmed_when_not_reproducible():
+    adj = {"reproducible": False, "rationale": "re-test could not reproduce"}
+    assert A.verification_from_adjudication({}, adj) == "not_confirmed"
+
+
+def test_verification_confirmed_dynamic_for_live_repro():
+    adj = {"reproducible": True, "rationale": "reproduced live", "artifact_id": "a1"}
+    assert A.verification_from_adjudication({}, adj) == "confirmed_dynamic"
+
+
+def test_verification_code_confirmed_when_trace_present():
+    adj = {"reproducible": True, "rationale": "proven in source", "artifact_id": "a1"}
+    finding = {"trace": [{"kind": "entrypoint"}, {"kind": "sink"}]}
+    assert A.verification_from_adjudication(finding, adj) == "code_confirmed"
+
+
+def test_verification_confirmed_dynamic_when_reproducible_omitted():
+    # coerce defaults reproducible→True for a kept finding; a rationale-only
+    # verdict is still "confirmed", not left unverified.
+    adj = {"rationale": "kept — clearly exploitable"}
+    assert A.verification_from_adjudication({}, adj) == "confirmed_dynamic"
+    # empty / non-list trace does not upgrade to code_confirmed
+    assert A.verification_from_adjudication({"trace": []}, adj) == "confirmed_dynamic"
+
+
+# ── triage scope wider than completion scope (medium included in triage) ────────
+
+def _mk(sev, adjudicated=False):
+    f = {"severity": sev, "title": f"{sev} finding"}
+    if adjudicated:
+        f["adjudication"] = {"reproducible": True, "rationale": "ok", "artifact_id": "a1"}
+    return f
+
+
+def test_triage_severities_includes_medium_completion_does_not():
+    assert "medium" in A.TRIAGE_SEVERITIES
+    assert "medium" not in A.ADJUDICATION_SEVERITIES
+    assert set(A.ADJUDICATION_SEVERITIES) == {"critical", "high"}
+
+
+def test_pending_findings_default_scope_excludes_medium():
+    data = {"findings": [_mk("critical"), _mk("high"), _mk("medium"), _mk("info")]}
+    pending = A.pending_findings(data)  # default = completion scope
+    sevs = sorted(f["severity"] for f in pending)
+    assert sevs == ["critical", "high"]
+
+
+def test_pending_findings_triage_scope_includes_medium():
+    data = {"findings": [_mk("critical"), _mk("high"), _mk("medium"), _mk("info")]}
+    pending = A.pending_findings(data, severities=A.TRIAGE_SEVERITIES)
+    sevs = sorted(f["severity"] for f in pending)
+    assert sevs == ["critical", "high", "medium"]  # info still excluded
+
+
+def test_pending_findings_triage_scope_skips_adjudicated_medium():
+    data = {"findings": [_mk("medium"), _mk("medium", adjudicated=True)]}
+    pending = A.pending_findings(data, severities=A.TRIAGE_SEVERITIES)
+    assert len(pending) == 1  # the already-adjudicated medium is not pending
+
+
+def test_adjudication_blockers_ignore_unadjudicated_medium():
+    # A medium finding must NOT block scan completion (completion scope stays high/crit).
+    data = {"findings": [_mk("medium"), _mk("high", adjudicated=True)]}
+    assert A.adjudication_blockers(data) == []
+    # but an un-adjudicated high still blocks
+    data2 = {"findings": [_mk("high")]}
+    assert A.adjudication_blockers(data2) != []

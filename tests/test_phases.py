@@ -127,18 +127,264 @@ class TestDepthSaturation:
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution on /x")])) is True
 
     def test_pursued_via_dismissed_lead(self, monkeypatch):
+        # Generic criterion-3 discharge: a NON-foothold high is 'pursued' by a free-text dismissed
+        # lead (lenient, so synthesis stays drainable). A foothold class has the stricter proof bar
+        # (TestFootholdWeaponizationGate); use a non-foothold finding here to test the generic path.
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
-        f = _crit(escalation_leads=[{"lead": "role not superuser", "status": "dismissed"}])
+        f = _crit(title="IDOR on /account/{id}",
+                  escalation_leads=[{"lead": "no further escalation path", "status": "dismissed"}])
         assert ph.depth_saturated(_sess(), self._fd([f])) is True
 
     def test_pursued_via_chain(self, monkeypatch):
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
-        fd = self._fd([_crit(id="f1")], chains=[{"steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        # A NON-foothold high in a chain is pursued (criterion 3). A foothold-class finding
+        # (SQLi/LFI/…) has a stricter bar — mere chain membership no longer discharges it; see
+        # TestFootholdWeaponizationGate.
+        fd = self._fd([_crit(id="f1", title="IDOR on /account/{id}")],
+                      chains=[{"steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
         assert ph.depth_saturated(_sess(), fd) is True
 
     def test_open_bridge_blocks_saturation(self, monkeypatch):
         monkeypatch.setattr(ph, "open_bridges", lambda fd: 1)   # a provable bridge unattempted
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution")])) is False
+
+
+class TestFootholdWeaponizationGate:
+    """Generic depth-primacy gate (core/session/phases.py): a confirmed foothold CLASS
+    (SQLi/LFI·traversal·XXE/cmdi/SSTI/deser/upload) keeps Phase A open until it is weaponized
+    to a code-exec terminal (a PROVEN chain) or dismissed (a documented dead-end lead). Keyed
+    on vuln class, deduped by class, enforced only on the deep profile. This is the structural
+    fix for the regression where a confirmed SQLi was never driven to RCE."""
+    def _fd(self, findings, chains=None):
+        return {"findings": findings, "chains": chains or []}
+
+    # ── pure classifier ──────────────────────────────────────────────────────
+    def test_foothold_class_detection(self):
+        assert ph._foothold_class({"title": "SQL Injection in /login"}) == "sqli"
+        assert ph._foothold_class({"injection_type": "traversal", "title": "x"}) == "file_read"
+        assert ph._foothold_class({"injection_type": "ssti", "title": "x"}) == "ssti"
+        assert ph._foothold_class({"title": "Local File Inclusion via ?page"}) == "file_read"
+        assert ph._foothold_class({"title": "Reflected XSS in search"}) is None   # not a foothold class
+        assert ph._foothold_class({"title": "Wildcard CORS"}) is None
+
+    def test_description_payload_enumeration_does_not_misclassify(self):
+        # Regression (run-9170f613 deadlock): a Stored XSS finding whose DESCRIPTION enumerates
+        # example payloads of OTHER classes ("...command injection payloads (;id)...") must NOT be
+        # classified as a cmdi foothold — the title names XSS, so it is XSS. Before the fix this
+        # single false positive wedged the Phase-A foothold gate on a phantom, un-weaponizable
+        # "cmdi" class, trapping the run at 5% matrix until the operator intervened.
+        f = {"id": "x", "severity": "high",
+             "title": "Stored XSS — Unsanitized Input in Transfer Description Field",
+             "description": "XSS payloads (<script>alert(1)</script>), SSTI payloads ({{7*7}}), "
+                            "and command injection payloads (;id) are all stored as-is."}
+        assert ph._foothold_class(f) is None
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+
+    def test_title_foothold_marker_wins_over_nonfoothold_mention(self):
+        # The title names a foothold (ssti) → ssti wins over the incidental "XSS" mention.
+        assert ph._foothold_class({"title": "SSTI leading to XSS in template name"}) == "ssti"
+
+    def test_description_fallback_still_classifies_untitled_foothold(self):
+        # A real foothold whose TITLE omits the class is still caught via the description fallback
+        # (keeps the gate's teeth — this is the test_codeexec_chain_discharges_class finding shape).
+        assert ph._foothold_class({"title": "Remote Code Execution via COPY FROM PROGRAM",
+                                   "description": "os command exec"}) == "cmdi"
+
+    def test_unweaponized_fires_on_bare_sqli(self):
+        f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — auth bypass"}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
+
+    def test_freetext_dismissal_does_NOT_discharge_class(self, monkeypatch):
+        # Fix 1 (depth-primacy): a free-text 'blocked'/'no further' dismissal with NO proof-of-
+        # attempt artifact no longer discharges a critical foothold — that was the gaming hole
+        # (efb9 stood down a provable Werkzeug RCE / SSRF / SQLi with a sentence). The model must
+        # weaponize (file a code-exec chain) or PROVE the dead-end with an attempt artifact.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: False)
+        f1 = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+              "escalation_leads": [{"lead": "role not superuser, no file-read", "status": "dismissed"}]}
+        f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
+        assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == {"sqli"}
+
+    def test_dismissal_with_proof_artifact_discharges_class(self, monkeypatch):
+        # dedup by class: dismissing ONE SQLi with a PROVEN attempt discharges the whole SQLi class.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: a == "exec_sandbox_120000_deadbeef")
+        f1 = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+              "escalation_leads": [{"lead": "not superuser — COPY FROM PROGRAM denied",
+                                    "status": "dismissed",
+                                    "artifact_id": "exec_sandbox_120000_deadbeef"}]}
+        f2 = {"id": "f2", "severity": "critical", "title": "SQL Injection in /search"}
+        assert ph.unweaponized_foothold_classes(self._fd([f1, f2])) == set()
+
+    def test_artifact_id_embedded_in_lead_prose_discharges(self, monkeypatch):
+        # Forgiving path: the proof artifact id may be embedded in the free-text lead/result the
+        # model emits, not only a structured field — as long as it exists on disk.
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: a == "kali_131542_0a1b2c3d")
+        f = {"id": "f1", "severity": "high", "title": "SQL Error Disclosure on /register",
+             "escalation_leads": "Dead end: sqlmap kali_131542_0a1b2c3d found no injectable param."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
+
+    def test_bare_string_dead_end_does_NOT_discharge_class(self, monkeypatch):
+        # A bare free-text dead-end with no artifact id does NOT discharge (Fix 1).
+        monkeypatch.setattr(ph, "_artifact_on_disk", lambda a: False)
+        f = {"id": "f1", "severity": "high", "title": "SQL Error Disclosure on /register",
+             "escalation_leads": "Dead end: error-based only, sqlmap found no injectable param."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
+
+    def test_bare_string_pending_note_does_not_discharge(self):
+        # a vague/aspirational string is NOT a resolution — it must not silently discharge
+        f = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login",
+             "escalation_leads": "Looks interesting, should try pg_read next."}
+        assert ph.unweaponized_foothold_classes(self._fd([f])) == {"sqli"}
+
+    def test_codeexec_chain_discharges_class(self):
+        sqli = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login"}
+        rce = {"id": "f2", "severity": "critical",
+               "title": "Remote Code Execution via COPY FROM PROGRAM", "description": "os command exec"}
+        fd = self._fd([sqli, rce], chains=[{"terminal_impact": "remote code execution on DB host",
+                                            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.unweaponized_foothold_classes(fd) == set()
+
+    def test_app_layer_chain_does_NOT_discharge_class(self):
+        # the loophole being closed: SQLi→admin→takeover is a real chain but does NOT weaponize
+        # the SQLi (terminal is 'account takeover', not code-exec)
+        sqli = {"id": "f1", "severity": "critical", "title": "SQL Injection in /login — admin takeover"}
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.unweaponized_foothold_classes(fd) == {"sqli"}
+
+    # ── integration with depth_saturated ─────────────────────────────────────
+    def test_blocks_saturation_on_deep_profile(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        # SQLi swept into an app-layer takeover chain → 'pursued' by criterion 3, but still owes
+        # weaponization → Phase A stays open on the deep profile.
+        sqli = _crit(id="f1", title="SQL Injection in /login — admin takeover")
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is False
+
+    def test_weak_profile_does_not_enforce_foothold_gate(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
+        sqli = _crit(id="f1", title="SQL Injection in /login — admin takeover")
+        admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
+        fd = self._fd([sqli, admin], chains=[{"terminal_impact": "full account takeover",
+                                              "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is True   # weak profile keeps the lighter bar
+
+    def test_weaponized_foothold_saturates(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        sqli = _crit(id="f1", title="SQL Injection in /login")
+        rce = {"id": "f2", "severity": "critical",
+               "title": "Remote Code Execution via COPY FROM PROGRAM", "description": "os command exec"}
+        fd = self._fd([sqli, rce], chains=[{"terminal_impact": "remote code execution",
+                                            "steps": [{"from_finding_id": "f1", "to_finding_id": "f2"}]}])
+        assert ph.depth_saturated(_sess(), fd) is True
+
+    def test_non_foothold_high_unaffected(self, monkeypatch):
+        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
+        # a non-foothold high (XSS) that's pursued via a lead → the foothold gate must not block
+        f = _crit(title="Stored XSS in profile name",
+                  escalation_leads=[{"lead": "no RCE path", "status": "dismissed"}])
+        assert ph.depth_saturated(_sess(), self._fd([f])) is True
+
+
+class TestLateralPivotBridge:
+    """open_bridges counts an un-pivoted SSRF/RCE-reached internal host (a lateral_pivot) as an
+    open bridge, and it drains through the SAME agent-controllable signals as primitive_unblock —
+    so the internal-pivot obligation is real but can never wedge."""
+
+    def _patch_reach_graph(self, monkeypatch, via="ssrf"):
+        from core.graph import model as m
+        import core.graph as cg
+
+        def make_graph():
+            g = m.Graph()
+            g.add_node("host:perimeter", m.HOST, "perimeter.test")
+            g.add_node("finding:ssrf", m.FINDING, "SSRF in /fetch", severity="high")
+            g.add_edge("finding:ssrf", "host:perimeter", m.FOUND_ON)
+            g.add_node("host:10.0.0.9", m.HOST, "10.0.0.9", discovered=True, via=via)
+            g.add_edge("finding:ssrf", "host:10.0.0.9", m.REACHES, via=via)
+            return g
+        monkeypatch.setattr(cg, "build_graph", make_graph)
+
+    def _fd(self, **extra):
+        f = {"id": "ssrf", "title": "SSRF in /fetch",
+             "description": "server-side request forgery reaches internal 10.0.0.9",
+             "severity": "high", "status": "confirmed"}
+        f.update(extra.pop("finding", {}))
+        return {"findings": [f], "chains": extra.get("chains", [])}
+
+    def test_unpivoted_reach_is_an_open_bridge(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd()
+        assert ph.open_bridges(fd) == 1
+        assert ph.synthesis_saturated(fd) is False
+
+    def test_dismissed_lead_drains_it(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(finding={"escalation_leads": [{"lead": "pivot", "status": "dismissed"}]})
+        assert ph.open_bridges(fd) == 0 and ph.synthesis_saturated(fd) is True
+
+    def test_filed_chain_drains_it(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "ssrf", "to_finding_id": "ssrf"}]}])
+        assert ph.open_bridges(fd) == 0
+
+    def test_false_positive_source_never_holds(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch)
+        fd = self._fd(finding={"status": "false_positive"})
+        assert ph.open_bridges(fd) == 0
+
+    def test_recon_reach_is_not_a_bridge(self, monkeypatch):
+        self._patch_reach_graph(monkeypatch, via="recon")   # breadth, not a pivot lead
+        assert ph.open_bridges(self._fd()) == 0
+
+    def _patch_paired_reach_graph(self, monkeypatch):
+        """SSRF reaches an internal host that ALSO carries its own finding → a 2-finding
+        lateral_pivot [ssrf (source), redis (terminal)]."""
+        from core.graph import model as m
+        import core.graph as cg
+
+        def make_graph():
+            g = m.Graph()
+            g.add_node("host:perimeter", m.HOST, "perimeter.test")
+            g.add_node("finding:ssrf", m.FINDING, "SSRF in /fetch", severity="high")
+            g.add_edge("finding:ssrf", "host:perimeter", m.FOUND_ON)
+            g.add_node("host:10.0.0.9", m.HOST, "10.0.0.9", discovered=True, via="ssrf")
+            g.add_edge("finding:ssrf", "host:10.0.0.9", m.REACHES, via="ssrf")
+            g.add_node("finding:redis", m.FINDING, "Unauth Redis on 10.0.0.9", severity="critical")
+            g.add_edge("finding:redis", "host:10.0.0.9", m.FOUND_ON)
+            return g
+        monkeypatch.setattr(cg, "build_graph", make_graph)
+
+    def _paired_fd(self, source_extra=None, term_extra=None):
+        src = {"id": "ssrf", "title": "SSRF in /fetch", "description": "reaches internal 10.0.0.9",
+               "severity": "high", "status": "confirmed"}
+        src.update(source_extra or {})
+        term = {"id": "redis", "title": "Unauth Redis on 10.0.0.9", "description": "",
+                "severity": "critical", "status": "confirmed"}
+        term.update(term_extra or {})
+        return {"findings": [src, term], "chains": []}
+
+    def test_paired_bridge_open_when_neither_end_pursued(self, monkeypatch):
+        self._patch_paired_reach_graph(monkeypatch)
+        assert ph.open_bridges(self._paired_fd()) == 1
+
+    def test_paired_bridge_drained_by_dismissing_the_pivot_SOURCE(self, monkeypatch):
+        # Fix 6b: the terminal (redis) is NOT pursued, but the model documents the pivot mechanism
+        # as a dead-end on the SSRF SOURCE ("metadata creds unreachable / pod isolated"). That must
+        # zero the bridge — otherwise a provable-impossible internal pivot wedges synthesis forever
+        # (the efb9 stall: coverage drained, phase=synthesis, open_bridges never reaches 0).
+        self._patch_paired_reach_graph(monkeypatch)
+        fd = self._paired_fd(source_extra={
+            "escalation_leads": [{"lead": "pivot reaches host but service unreachable from pod",
+                                  "status": "dismissed"}]})
+        assert ph.open_bridges(fd) == 0 and ph.synthesis_saturated(fd) is True
 
 
 class TestCoverageSaturation:

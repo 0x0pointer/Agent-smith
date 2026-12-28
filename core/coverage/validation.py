@@ -214,6 +214,249 @@ def unverified_na_warning(cell_id: str, inj_type: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# WS-A5 — write-time N/A honesty gate for ALL injection types (incl. cross-cutting).
+#
+# WS-A2 (reclassify_unverified_na) only covers the PROBEABLE *injection* types, which
+# left the cross-cutting cells (rate_limit / jwt / race / bfla / method_tampering /
+# cache / …) with NO write-time N/A gate. A model drained them by stamping hundreds
+# of cells not_applicable with a content-free note ("already tested") or by reusing
+# one note across dozens of cells. This gate rejects exactly those two gaming
+# signatures — which honest reasoning never produces — while an EVIDENCED N/A
+# (a probe artifact that exists, or a substantive na_basis) or a varied, per-cell
+# reason always passes. So it does not impede a bigger / frontier model that marks
+# N/A honestly; it only blocks the drain.
+# ---------------------------------------------------------------------------
+
+# Content-free "reasons" that are drains, never part of a genuine N/A justification.
+# Matched as SUBSTRINGS — none of these ever appears inside a real cell-specific reason
+# (so e.g. "rate limit not applicable to safe GET" is NOT caught here; "not applicable"
+# is handled as a whole-note bare non-answer below, not as a substring).
+_NA_DRAIN_SUBSTRINGS = (
+    "already tested", "already covered", "already done", "already checked",
+    "endpoint-level check", "endpoint level check",
+    "see above", "see previous", "same as above", "covered elsewhere",
+    "tested elsewhere", "covered previously", "nothing to test", "no need to test",
+)
+# Bare non-answers — rejected ONLY as the whole note (after normalization), so a
+# substantive note that merely contains one of these words is unaffected.
+_NA_BARE_NONANSWERS = {
+    "", "-", "n/a", "na", "n/a.", "none", "not applicable", "not applicable.",
+    "tested", "ok", "safe", "pass", "clean", "done", "skip", "skipped",
+}
+# Max times the SAME unevidenced-N/A note may repeat before it reads as a mechanical
+# fan-out drain. An app-wide rule belongs in na_basis (recorded once, counts as
+# evidenced), not as the identical free-text note on dozens of cells.
+_NA_NOTE_FANOUT_CAP = 8
+
+
+def _normalize_na_note(notes: str) -> str:
+    """Lowercase + whitespace-collapsed note, for drain/bare/fan-out comparison."""
+    return " ".join((notes or "").strip().lower().split())
+
+
+def _na_basis_is_substantive(na_basis: str) -> bool:
+    """True if na_basis is real evidence, not a drain phrase smuggled out of notes.
+
+    Without this, a gamer could bypass the gate by moving "already tested" from
+    ``notes`` into ``na_basis`` (which ``na_is_evidenced`` would otherwise accept).
+    """
+    b = _normalize_na_note(na_basis)
+    return bool(b) and b not in _NA_BARE_NONANSWERS and not any(
+        s in b for s in _NA_DRAIN_SUBSTRINGS
+    )
+
+
+def _validate_na_substance(
+    status: str,
+    cell: dict,
+    notes: str,
+    artifact_id: str,
+    na_basis: str,
+    matrix: list[dict],
+) -> str:
+    """Reject an unevidenced not_applicable whose justification is a gaming signature.
+
+    Returns a rejection string, or "" when the closure may proceed. Passes (returns "")
+    when the N/A is EVIDENCED — an ``artifact_id`` that exists on disk (same proof bar
+    as tested_clean/vulnerable) or a substantive ``na_basis`` — or when it carries a
+    substantive, non-repeated per-cell reason. Rejects only:
+      1. an empty / bare-non-answer / drain-phrase note ("already tested"), or
+      2. the same note already stamped across >= ``_NA_NOTE_FANOUT_CAP`` other
+         unevidenced N/A cells (mechanical fan-out — record the fact once as na_basis).
+    Covers ALL injection types, closing the cross-cutting blind spot WS-A2 leaves.
+    """
+    if status != "not_applicable":
+        return ""
+    has_artifact = bool(
+        artifact_id and artifact_id.strip()
+        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+    )
+    if has_artifact or _na_basis_is_substantive(na_basis):
+        return ""  # evidenced → always allowed
+    inj = cell.get("injection_type", "")
+    how = (
+        f"To mark it N/A legitimately, do ONE of: (a) record the app-wide stack fact "
+        f"that rules this class out as na_basis=…; (b) give a cell-specific reason why "
+        f"{inj} cannot apply to THIS endpoint; (c) actually probe it and close with the "
+        f"artifact_id from the tool response."
+    )
+    body = _normalize_na_note(notes)
+    if body in _NA_BARE_NONANSWERS or any(s in body for s in _NA_DRAIN_SUBSTRINGS):
+        return (
+            f"REJECTED: not_applicable on '{inj}' with no evidence and no substantive "
+            f"reason (notes={notes!r}). 'already tested' / 'n/a' / 'endpoint-level check' "
+            f"are not N/A reasons. {how}"
+        )
+    target_id = cell.get("id")
+    same = sum(
+        1 for c in (matrix or [])
+        if c.get("id") != target_id
+        and c.get("status") == "not_applicable"
+        and not (c.get("artifact_id") or c.get("na_basis"))
+        and _normalize_na_note(c.get("notes", "")) == body
+    )
+    if same >= _NA_NOTE_FANOUT_CAP:
+        return (
+            f"REJECTED: the identical N/A note {notes!r} is already on {same} other "
+            f"unevidenced cells — a mechanical fan-out drain, not per-cell testing. If "
+            f"this is an app-wide rule, record it ONCE as na_basis=… (it then counts as "
+            f"evidenced and applies across the matrix); otherwise give a per-cell reason "
+            f"or probe the cell."
+        )
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# WS-A6/WS-A7 — no-autocloser cross-cutting cells close on EVIDENCE, never on agent prose.
+#
+# rate_limit / jwt / race / bfla / method_tampering have NO server autocloser and are
+# EXCLUDED from every gate that could pressure a model — completion/phase saturation
+# (core.session.phases.coverage_saturated), the coverage floor, and the recovery
+# worklist's pending_count all skip them. So leaving one PENDING is already the
+# sanctioned, non-blocking outcome.
+#
+# A model drained them cosmetically anyway, rerouting each time a prose vector was
+# blocked: prose not_applicable (blocked by WS-A5) -> prose `skipped` with a reused
+# "pattern established" reason (blocked by WS-A6) -> **`skipped` with a canonical
+# reason string** (`operator_declined`, `out_of_scope`, …). WS-A6 had let a canonical
+# reason through on the theory it signalled a real operational gap, but a canonical
+# reason is a 1-of-7 enum the agent picks for free — it is prose in a costume (seen
+# live: 342 cells `skipped` with `operator_declined` on an autonomous run with no
+# operator). Even requiring an *artifact* for `skipped` would reroute, since nothing
+# caps artifact REUSE on a skipped cell (one real probe id pasted onto hundreds).
+#
+# WS-A7 resolves it by removing the escape hatch entirely for these types: a
+# no-autocloser cell is NEVER agent-closable as `skipped`. The only honest closures
+# are tested_clean/vulnerable (a real, reuse-capped artifact — e.g. the server
+# cross-cutting sweep) or a SYSTEM na_basis not_applicable; everything else is PENDING.
+# This can't stall a run (pending here is non-blocking) and can't harm an honest model
+# (which already leaves these pending or tests them) — it only removes a fake-coverage
+# stamp that was never worth more than `pending`. A genuine resource block is recorded
+# via session(action='wishlist_add'), which re-opens the cells when fulfilled.
+# ---------------------------------------------------------------------------
+
+_NO_AUTOCLOSER_TYPES = frozenset(
+    {"rate_limit", "method_tampering", "jwt", "race", "bfla"}
+)
+
+
+def _validate_crosscutting_closure(
+    status: str,
+    cell: dict,
+    notes: str,
+    reason: str,
+    artifact_id: str,
+    na_basis: str,
+) -> str:
+    """Reject an agent `skipped`, or a prose-only N/A, on a no-autocloser cell.
+
+    Returns a rejection string, or "" when the closure may proceed. Only fires for
+    ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
+
+    * ``not_applicable`` passes only when EVIDENCED — an ``artifact_id`` that exists on
+      disk, or a substantive SYSTEM ``na_basis`` (agent na_basis is stripped at the tool
+      boundary, so this is an app-wide autoclose fact, never an agent claim).
+    * ``skipped`` is NEVER accepted (WS-A7): these cells carry no completion penalty when
+      left PENDING, so a skip stamp adds no information a `pending` doesn't — it only
+      masks the gap. The canonical-reason hatch WS-A6 allowed was a free-text reroute
+      (``operator_declined`` ×342) and is removed.
+
+    The honest fallback is always to LEAVE IT PENDING (zero penalty — can't stall the
+    run), test it with a reuse-capped artifact, or record a blocker with wishlist_add.
+    """
+    inj = cell.get("injection_type", "")
+    if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
+        return ""
+    if status == "not_applicable":
+        has_artifact = bool(
+            artifact_id and artifact_id.strip()
+            and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+        )
+        if has_artifact or _na_basis_is_substantive(na_basis):
+            return ""  # real probe, or SYSTEM app-wide basis — honest
+        return (
+            f"REJECTED: not_applicable on cross-cutting '{inj}' with no probe artifact and "
+            f"no app-wide basis. These types have no autocloser and DO NOT block completion, "
+            f"so the honest options are: LEAVE IT PENDING (zero penalty), probe it and close "
+            f"tested_clean/vulnerable with the artifact_id, or record a blocker with "
+            f"session(action='wishlist_add'). A prose N/A is not accepted here."
+        )
+    # status == "skipped": not agent-closable for these types (WS-A7).
+    return (
+        f"REJECTED: `skipped` is not accepted on cross-cutting '{inj}'. These types have no "
+        f"server autocloser and DO NOT block completion, so a skip stamp conveys nothing a "
+        f"`pending` doesn't — it only hides the gap (this was the drain path: a free-choice "
+        f"canonical reason like operator_declined/out_of_scope rubber-stamped hundreds of "
+        f"cells). Instead: LEAVE IT PENDING (zero penalty — it won't hold up the scan), "
+        f"actually probe it and close tested_clean/vulnerable with the artifact_id (the "
+        f"server sweep does this for method_tampering/rate_limit), or record a real blocker "
+        f"with session(action='wishlist_add') which re-opens the cell when fulfilled."
+    )
+
+
+# ---------------------------------------------------------------------------
+# WS-A7 — a `skipped` on ANY other (non-no-autocloser) cell must name a canonical
+# operational reason. `skipped` means "an explicit gap I could not test" — that is
+# only honest with a reason from the fixed vocabulary (needs_credentials / out_of_scope
+# / needs_tooling / rate_limited / agent_policy_block / operator_declined / the WS-A2
+# system marker unverified_na). An empty or free-text `skipped` was completely ungated
+# for injection types (sqli/ssrf/xss/…), so a model could reroute the drain there once
+# WS-A6/A7 locked the cross-cutting cells. Requiring the canonical reason closes that
+# hole without harming honest models — the coverage API already documents `reason=` as
+# required for `skipped`, and WS-A2's reclassification runs AFTER this gate (it sets the
+# canonical `unverified_na` itself, so it is never rejected here). An artifact is NOT a
+# skip basis: if you have a probe result, the cell is tested_clean/vulnerable, not skipped.
+# ---------------------------------------------------------------------------
+
+
+def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> str:
+    """Reject a `skipped` closure that names no canonical operational reason.
+
+    Returns a rejection string, or "" when the closure may proceed. No-op unless
+    ``status == 'skipped'``; the no-autocloser types are handled (more strictly) by
+    ``_validate_crosscutting_closure`` and are skipped here to avoid a duplicate reject.
+    """
+    if status != "skipped":
+        return ""
+    inj = cell.get("injection_type", "")
+    if inj in _NO_AUTOCLOSER_TYPES:
+        return ""  # owned by _validate_crosscutting_closure (stricter: never skippable)
+    from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
+    r = (reason or "").strip().lower()
+    if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
+        return ""
+    return (
+        f"REJECTED: `skipped` on '{inj}' needs a canonical operational reason — it records an "
+        f"explicit gap you COULD NOT test, not an untested cell. Pass reason= one of: "
+        f"needs_credentials, out_of_scope, needs_tooling, rate_limited, agent_policy_block "
+        f"(operator_declined only when an operator actually declined a setup step). If you "
+        f"simply have not tested it yet, LEAVE IT PENDING or test it — don't skip. "
+        f"(An artifact is not a skip basis: a probe result makes the cell tested_clean/"
+        f"vulnerable, not skipped.)"
+    )
+
+
 def _bare_host(netloc: str) -> str:
     """Lowercased host with a single :port stripped (keeps bare IPv6). '' when empty."""
     netloc = (netloc or "").strip().lower()
@@ -534,3 +777,69 @@ def _validate_auth_response(
         f"  4. THEN mark the cell based on the AUTHENTICATED response (2xx/4xx/5xx that is NOT 401/403).\n"
         f"Cell status remains in_progress."
     )
+
+
+# Cell types where a 405 (wrong method) / 429 (throttled) proves the test payload was
+# never evaluated by the app — see core.taxonomy. method_tampering(405) and
+# rate_limit(429) are the signal for those classes, so each is excluded from its set.
+_METHOD_GATED_TYPES = _tax.METHOD_GATED_TYPES
+_THROTTLE_GATED_TYPES = _tax.THROTTLE_GATED_TYPES
+
+
+def _validate_method_response(
+    artifact_id: str, status: str, cell: dict | None,
+) -> str:
+    """Reject tested_clean when the artifact's HTTP status proves the payload never ran.
+
+    Two shallow-closure patterns seen on the live VulnBank runs, both the transport
+    bouncing the request before the app's handler evaluated the test:
+
+    * **405 Method Not Allowed** — the probe used a method the endpoint rejects (e.g.
+      ``PUT /login`` → 405), so nothing was tested. jwt/race/rate_limit/bfla and every
+      injection class need the endpoint's REAL method exercised. ``method_tampering`` is
+      exempt — a 405 is exactly its clean signal.
+    * **429 Too Many Requests** — the probe was throttled before the app logic ran it, so
+      a "refusal" is the gateway's, not the app's. Injection/LLM classes need a real
+      (un-throttled) response. ``rate_limit`` is exempt — a 429 is exactly its signal.
+
+    Mirrors ``_validate_auth_response`` (the 401/403 case); same http_request-artifact
+    guard and fail-open-on-unreadable behaviour.
+    """
+    if status != "tested_clean" or not cell:
+        return ""
+    inj_type = cell.get("injection_type", "")
+    if inj_type not in _METHOD_GATED_TYPES and inj_type not in _THROTTLE_GATED_TYPES:
+        return ""
+    if not artifact_id.startswith("http_request_"):
+        return ""  # only http_request artifacts carry a comparable status
+    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
+    if not artifact_file.exists():
+        return ""  # _validate_artifact already handled a missing artifact
+    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
+    try:
+        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
+            return ""
+        data = json.loads(artifact_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    rs = data.get("status")
+    if rs == 405 and inj_type in _METHOD_GATED_TYPES:
+        return (
+            f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "
+            f"artifact {artifact_id} shows HTTP 405 (Method Not Allowed). The probe used a "
+            f"method the endpoint rejects, so the app's handler NEVER ran your test — a 405 is "
+            f"not evidence the {inj_type} class is clean. Re-test with the method the endpoint "
+            f"actually accepts (the method it was registered with) and a payload specific to "
+            f"this cell, then close on THAT response. (A 405 only legitimately closes a "
+            f"method_tampering cell.) Cell stays in_progress."
+        )
+    if rs == 429 and inj_type in _THROTTLE_GATED_TYPES:
+        return (
+            f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "
+            f"artifact {artifact_id} shows HTTP 429 (Too Many Requests). The request was "
+            f"throttled before the app evaluated it, so this is the gateway refusing, not the "
+            f"app filtering your payload. Re-send under a request-rate throttle (or after the "
+            f"window resets) and close on a real (non-429) response. (A 429 only legitimately "
+            f"closes a rate_limit cell.) Cell stays in_progress."
+        )
+    return ""

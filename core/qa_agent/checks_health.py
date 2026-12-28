@@ -278,8 +278,20 @@ def _check_exploit_escalation(entries: list[dict], findings_data: dict, session_
     deep-pivot, Smith should demonstrate full impact autonomously — this directive pushes it
     to do so (and to pivot-scan discovered internal hosts) instead of logging and moving on.
 
-    Fires when a critical/high finding was logged >10 min ago with no exploitation
-    tool (metasploit, kali, sqlmap) run against the same target since.
+    Fires when a critical/high finding was logged >10 min ago with NO follow-up. "Follow-up"
+    is recognised through several robust signals, so a finding the agent genuinely pursued
+    (via any exploitation path — not just metasploit/sqlmap) stops nagging:
+      1. the finding is an endpoint of a PROVEN exploit chain (a filed kill-chain IS the
+         demonstrated-impact this nudge asks for);
+      2. an escalation_lead was RESOLVED — weaponized (``done``) OR an honest documented
+         dead-end (``dismissed``). A dead-end is a resolution, not a gap (mirrors the
+         foothold-weaponization gate — a documented "PIN not derivable remotely" closes it);
+      3. exploitation / pivot tooling ran against the finding's host after it was logged.
+
+    The old check only counted a {metasploit,kali,sqlmap} entry whose ``target`` string-equalled
+    the finding target — but ``kali``/``kali_sqlmap`` entries log an EMPTY target (the payload
+    rides in a freeform command) and web-RCE is usually driven through ``http_request``, so the
+    condition was effectively unsatisfiable and the directive regenerated forever (#deep-pivot).
     """
     if not deep_pivot_enabled(session_data):
         return None
@@ -290,21 +302,55 @@ def _check_exploit_escalation(entries: list[dict], findings_data: dict, session_
     if not findings:
         return None
     now = datetime.now(timezone.utc)
-    _EXPLOIT_TOOLS = {"metasploit", "kali", "sqlmap", "kali_sqlmap"}
+
+    # Finding ids that already appear in a PROVEN exploit chain (either endpoint of any step).
+    chained_fids: set[str] = set()
+    for ch in (findings_data.get("chains") or []):
+        for step in (ch.get("steps") or []):
+            for key in ("from_finding_id", "to_finding_id"):
+                fid = step.get(key)
+                if fid:
+                    chained_fids.add(fid)
+
+    # Tools that count as exploitation / pivot follow-up. HOST-TAGGED tools (http_request,
+    # recon/scan, metasploit) log the host/URL they hit. kali/sqlmap entries log an EMPTY
+    # target and carry the payload in a freeform ``command``. Either way, credit the follow-up
+    # only when it references the finding's HOST (so one finding's work doesn't silence an
+    # unrelated finding's nudge): host-of the logged target OR the host appearing in the command.
+    _FOLLOWUP_TOOLS = {"http_request", "spider", "naabu", "nmap", "nuclei", "httpx", "ffuf",
+                       "metasploit", "kali", "kali_sqlmap", "sqlmap"}
+
+    from core.findings import normalize_escalation_leads
+
     for finding in findings:
         age_secs = _ts_age_secs(finding.get("timestamp", ""), now)  # findings use "timestamp"
         if age_secs < 600:  # 10 min grace
             continue
-        target = finding.get("target", "")
-        exploit_tools_after = [
-            e for e in entries
-            if e.get("type") == "TOOL"
-            and e.get("name", "") in _EXPLOIT_TOOLS
-            and e.get("target", "") == target
-            and e.get("ts", "") > finding.get("timestamp", "")
-        ]
-        if exploit_tools_after:
+        f_ts = finding.get("timestamp", "")
+
+        # (1) Already composed into a proven chain → full impact demonstrated.
+        if finding.get("id") and finding["id"] in chained_fids:
             continue
+
+        # (2) An escalation lead was resolved (weaponized or documented dead-end).
+        leads = normalize_escalation_leads(finding.get("escalation_leads"))
+        if any((l.get("status") in ("done", "dismissed")) for l in leads if isinstance(l, dict)):
+            continue
+
+        # (3) Exploitation / pivot tooling ran against the finding host AFTER it was logged.
+        f_host = _host_of(finding.get("target", ""))
+        followed_up = False
+        if f_host:
+            for e in entries:
+                if (e.get("type") == "TOOL" and e.get("name", "") in _FOLLOWUP_TOOLS
+                        and e.get("ts", "") > f_ts
+                        and (_host_of(e.get("target", "")) == f_host
+                             or f_host in (e.get("command", "") or ""))):
+                    followed_up = True
+                    break
+        if followed_up:
+            continue
+
         age_mins = int(age_secs / 60)
         if not _qa._has_pending_directives():
             from core.steering import steering_queue, RESUME_TESTING

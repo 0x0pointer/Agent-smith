@@ -52,6 +52,35 @@ def is_adjudicated(finding: dict) -> bool:
     return True
 
 
+def verification_from_adjudication(finding: dict | None, adj: dict | None) -> str | None:
+    """Map an adjudication verdict onto a dashboard ``verification_status`` value.
+
+    The overview's "Verification" column reads ``finding.verification_status``
+    (see dashboard/js/findings.js ``VS_LABELS``), a field nothing used to write —
+    so it sat permanently at ``unverified`` ("NOT YET RE-TESTED") even after the
+    senior-review / triage pass recorded a verdict in the separate ``adjudication``
+    object. This bridges the two: when a verdict is stored, the finding's
+    verification label reflects it.
+
+    Returns ``None`` when ``adj`` is not a real verdict (no rationale), so the
+    caller leaves ``verification_status`` untouched. Otherwise:
+      - ``reproducible is False`` -> ``not_confirmed`` (a re-test failed to repro).
+      - reproducible + a source ``trace`` -> ``code_confirmed`` (proven by reading
+        code, not a live request).
+      - reproducible otherwise -> ``confirmed_dynamic`` (proven against the live
+        target).
+    Pure — no I/O; mirrors the client-side fallback in findings.js/finding.js.
+    """
+    if not isinstance(adj, dict) or not str(adj.get("rationale") or "").strip():
+        return None
+    if adj.get("reproducible") is False:
+        return "not_confirmed"
+    trace = (finding or {}).get("trace")
+    if isinstance(trace, (list, tuple)) and len(trace) > 0:
+        return "code_confirmed"
+    return "confirmed_dynamic"
+
+
 def _norm_sev(value, fallback: str | None = None) -> str | None:
     sev = str(value or "").strip().lower()
     return sev if sev in SEVERITIES else fallback

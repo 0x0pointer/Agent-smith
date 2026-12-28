@@ -50,10 +50,11 @@ async def test_http_request_marks_active_skill_worked_and_clears_gate():
     # Before the probe: skill has done no attributable work, gate pending.
     assert core.session.skill_worked("business-logic") is False
 
-    await _fire_http("http://target.example:30081/transfer")
+    # Fix 4 — a hunt skill needs a real deep pass (≥3 attributable calls) on the full profile, not
+    # a single probe; the eager reconcile still clears the gate the instant that bar is crossed.
+    for _ in range(3):
+        await _fire_http("http://target.example:30081/transfer")
 
-    # The HTTP probe is business-logic work → skill_worked True AND the gate reconciled
-    # immediately (no complete() call in between).
     assert core.session.skill_worked("business-logic") is True
     assert all(g["status"] == "satisfied"
                for g in core.session.get()["gates"] if g["id"] == "financial_coverage")

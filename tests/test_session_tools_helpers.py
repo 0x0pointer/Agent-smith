@@ -1248,6 +1248,26 @@ class TestDoComplete:
 
         assert st._complete_attempts == 0  # thorough never counts a complete() attempt
 
+    def test_fix6a_thorough_pass_counter_recovers_from_doc_after_respawn(self, tmp_path, monkeypatch):
+        # Fix 6a — a per-run MCP respawn reimports the module and zeroes the in-memory
+        # _analysis_passes global; the SESSION DOC still holds the real count. _thorough_gate must
+        # reconcile UP to the persisted value before incrementing, so the 3-pass floor doesn't snap
+        # back to 1 (the live 12→1 reset). Here the doc says 1 pass done; after one complete() the
+        # count must resume at 2 (not restart at 1).
+        import core.session as scan_session
+        import mcp_server.session_tools as st
+        monkeypatch.setattr(st, "_min_iterations", lambda: 3)
+        monkeypatch.setattr(st, "_is_whitebox_scan", lambda: False)
+        monkeypatch.setattr(st, "_deepen_brief", lambda n: f"DEEPEN-BRIEF-PASS-{n}")
+        self._setup_session(tmp_path, monkeypatch, depth="thorough")
+        # simulate the respawn: global reset to 0, but the doc persisted 1 completed pass
+        monkeypatch.setattr(st, "_analysis_passes", 0)
+        scan_session.get()["analysis_passes"] = 1
+        scan_session._flush()
+        out = _do_complete()
+        assert "THOROUGH PASS 2/3" in out        # recovered to 2, did NOT restart at 1
+        assert st._analysis_passes == 2
+
     def test_thorough_keep_working_finalizes_when_saturated(self, tmp_path, monkeypatch):
         # Once the whole pipeline is saturated, the thorough keep-working path finalizes the scan
         # autonomously (no operator click), with quality_gate='passed'.
@@ -1589,7 +1609,7 @@ class TestResolveResetsCompleteAttempts:
 # grind low-value cells with canned payloads → false-negative tested_clean).
 # ---------------------------------------------------------------------------
 
-from mcp_server.session_tools import _rich_exploitation, _low_coverage_blocker
+from mcp_server.session_tools import _rich_exploitation, _floor_view
 
 
 def test_rich_exploitation_false_on_empty():
@@ -1619,41 +1639,34 @@ def test_rich_exploitation_ignores_false_positives():
     assert _rich_exploitation({"findings": mixed}) is False
 
 
-def test_low_coverage_blocker_fires_below_floor_even_when_findings_rich():
-    # The whole point of the re-tune: a findings-rich scan no longer skips the
-    # matrix. Below the floor → blocks regardless of how many bugs were found.
-    cov = {"matrix": [{"id": "c1", "status": "pending"}, {"id": "c2", "status": "pending"}]}
-    blocker = _low_coverage_blocker(cov, total=100, addressed=10, pct=10.0)
-    assert blocker is not None
-    assert "SCAN NOT COMPLETE" in blocker
+# DEPTH-PRIMACY (2026-12-21): the coverage-% floor was REMOVED from completion
+# (_low_coverage_blocker deleted). _floor_view stays as the advisory "closeable %"
+# calculation — these tests pin that math (it still excludes no-autocloser +
+# candidate cells) since session(status)/recovery surface it as a report-only gap.
 
 
-def test_low_coverage_blocker_passes_above_floor():
-    cov = {"matrix": []}
-    assert _low_coverage_blocker(cov, total=100, addressed=50, pct=50.0) is None
-
-
-def test_low_coverage_floor_excludes_no_autocloser_types():
+def test_floor_view_excludes_no_autocloser_types():
     # 10 injection cells fully worked + 90 pending rate_limit cells (no automated
-    # closer). Raw pct = 10/100 = 10%, but the floor must judge only the 10
-    # CLOSEABLE cells (100% worked) so it does NOT block on manual-only cruft.
+    # closer). Raw pct = 10%, but the closeable view judges only the 10 CLOSEABLE
+    # cells (100% worked) — no-autocloser cruft is excluded from the denominator.
     matrix = (
         [{"id": f"i{i}", "status": "tested_clean", "injection_type": "sqli"} for i in range(10)]
         + [{"id": f"x{i}", "status": "pending", "injection_type": "rate_limit"} for i in range(90)]
     )
-    assert _low_coverage_blocker({"matrix": matrix}, total=100, addressed=10, pct=10.0) is None
+    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=10)
+    assert (f_total, f_addr) == (10, 10)
+    assert f_pct == 100.0
 
 
-def test_low_coverage_floor_still_blocks_when_closeable_cells_unworked():
-    # 50 unworked sqli (closeable) + 50 pending jwt (no closer). Closeable = 0/50 → blocks,
-    # and the message must point at the mechanized closers (sweep + auto_crosscutting).
+def test_floor_view_closeable_pct_zero_when_unworked():
+    # 50 unworked sqli (closeable) + 50 pending jwt (no closer). Closeable = 0/50 → 0%.
     matrix = (
         [{"id": f"i{i}", "status": "pending", "injection_type": "sqli"} for i in range(50)]
         + [{"id": f"j{i}", "status": "pending", "injection_type": "jwt"} for i in range(50)]
     )
-    b = _low_coverage_blocker({"matrix": matrix}, total=100, addressed=0, pct=0.0)
-    assert b is not None and "SCAN NOT COMPLETE" in b
-    assert "sweep" in b and "auto_crosscutting" in b
+    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=0)
+    assert (f_total, f_addr) == (50, 0)
+    assert f_pct == 0.0
 
 
 # ---------------------------------------------------------------------------

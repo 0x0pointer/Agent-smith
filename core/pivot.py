@@ -50,7 +50,8 @@ def _cluster_base(host: str) -> str | None:
 
 def _new_internal_hosts(text: str, cur: dict) -> list[str]:
     """Internal host keys named in `text` that aren't already known/out-of-scope. Collapses K8s
-    service short-name/FQDN variants so one service isn't promoted as several hosts."""
+    service short-name/FQDN variants so one service isn't promoted as several hosts. Loopback
+    (127/8) is never promoted — see ``netextract.extract_internal_hosts``."""
     from core.session import surface_ledger as _ledger
     known = _known_hosts(cur)
     known_bases = {b for b in (_cluster_base(k) for k in known) if b}
@@ -251,6 +252,9 @@ def handle_internal_host_discovery(text: str, source: str = "") -> None:
         cur = scan_session.get()
         if not cur:
             return
+        # Never ingest the scanner's OWN egress IP (echoed back in a client_ip/your_ip/XFF field)
+        # as a pivot target — register it scanner-own BEFORE extraction so promotion excludes it.
+        netextract.register_self_ips_from_response(text)
         if scan_session.deep_pivot_enabled(cur):
             promote_internal_hosts(text, source)
         else:

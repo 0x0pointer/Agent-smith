@@ -477,7 +477,9 @@ def _adopt_seed_into_current(seed: dict) -> None:
     if seed.get("skill_history"):
         cur["skill_history"] = list(seed["skill_history"]) + list(cur.get("skill_history") or [])
     # Carry the control-plane run metadata forward (absent from a single-run doc).
-    for key in ("workdir", "client", "model"):
+    # operator_gated included so a wizard-gated run stays gated after the worker's start()
+    # rebuilds the live doc (else the per-scan hold would silently revert to auto-advance).
+    for key in ("workdir", "client", "model", "operator_gated"):
         if seed.get(key):
             cur[key] = seed[key]
     if cur.get("source_instance") is None and seed.get("source_instance") is not None:

@@ -78,12 +78,32 @@ async def test_add_endpoint_generates_endpoint_level_cells(coverage_file):
         path="/api/data", method="GET", params=[],
     )
     data = json.loads(coverage_file.read_text())
-    ep_cells = [c for c in data["matrix"] if c["param"] == "_endpoint"]
-    inj_types = {c["injection_type"] for c in ep_cells}
-    assert "cors" in inj_types
-    assert "csrf" in inj_types
-    assert "security_headers" in inj_types
-    assert "rate_limit" in inj_types
+    # Fix 3: app-wide cross-cutting types live on the single '_app' scope (one per matrix); the
+    # genuinely per-endpoint types live on '_endpoint'.
+    app_types = {c["injection_type"] for c in data["matrix"] if c["param"] == "_app"}
+    ep_types = {c["injection_type"] for c in data["matrix"] if c["param"] == "_endpoint"}
+    assert "cors" in app_types
+    assert "csrf" in app_types
+    assert "security_headers" in app_types
+    assert "rate_limit" in ep_types
+
+
+@pytest.mark.asyncio
+async def test_appwide_crosscutting_generated_once_per_matrix(coverage_file):
+    # Fix 3: registering many endpoints must NOT fan cors/security_headers/csrf/cache across all of
+    # them — exactly ONE app-wide cell per type for the whole app (that fan-out was ~58% of cells).
+    names = ("alpha", "bravo", "charlie", "delta", "echo")
+    for nm in names:
+        await core.coverage.add_endpoint(
+            path=f"/api/{nm}", method="GET",
+            params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        )
+    data = json.loads(coverage_file.read_text())
+    for t in ("cors", "security_headers", "csrf", "cache"):
+        n = sum(1 for c in data["matrix"] if c["injection_type"] == t)
+        assert n == 1, f"{t} fanned out {n}× — app-wide type must be a single cell"
+    # per-endpoint types still fan out (one per distinct endpoint)
+    assert sum(1 for c in data["matrix"] if c["injection_type"] == "rate_limit") == len(names)
 
 
 @pytest.mark.asyncio
@@ -482,7 +502,10 @@ async def test_meta_counters_accurate(coverage_file, tmp_path, monkeypatch):
     na_cell = next(c for c in cells
                    if c["injection_type"] not in taxonomy.PROBEABLE_INJECTION_TYPES
                    and c["id"] not in (cells[0]["id"], cells[1]["id"]))
-    await core.coverage.update_cell(na_cell["id"], "not_applicable")
+    # WS-A5: an N/A needs a substantive reason (or evidence) — a bare/empty close is rejected.
+    await core.coverage.update_cell(
+        na_cell["id"], "not_applicable",
+        notes="unauthenticated static GET endpoint — this attack class has no surface here")
 
     data = json.loads(coverage_file.read_text())
     assert data["meta"]["tested"] == 2  # tested_clean + vulnerable
@@ -1051,10 +1074,10 @@ def test_parse_artifact_headers():
 
 
 @pytest.mark.asyncio
-async def test_bulk_update_allows_appwide_csrf_share_one_artifact(coverage_file, tmp_path, monkeypatch):
-    """csrf is now a response-property type exempt from the reuse cap — one
-    app-wide artifact may close many csrf cells (the cap still blocks injection
-    types). Without the exemption the 3rd csrf cell would be rejected."""
+async def test_bulk_update_appwide_crosscutting_share_one_artifact(coverage_file, tmp_path, monkeypatch):
+    """Fix 3: the app-wide cross-cutting types are now a SINGLE cell each (cors/security_headers/
+    csrf/cache). One app-wide artifact may close them together (response-property types are exempt
+    from the per-injection-type reuse cap), without any rejection."""
     _seed_findings(monkeypatch, tmp_path, "F1")
     for p in ("/a", "/b", "/c"):
         await core.coverage.add_endpoint(
@@ -1063,16 +1086,18 @@ async def test_bulk_update_allows_appwide_csrf_share_one_artifact(coverage_file,
             discovered_by="test",
         )
     data = json.loads(coverage_file.read_text())
-    csrf = [c for c in data["matrix"] if c["injection_type"] == "csrf"]
-    assert len(csrf) >= 3
+    appwide = [c for c in data["matrix"]
+               if c["injection_type"] in ("cors", "security_headers", "csrf", "cache")]
+    # exactly one cell per app-wide type (not fanned ×3 across the endpoints)
+    assert sorted(c["injection_type"] for c in appwide) == ["cache", "cors", "csrf", "security_headers"]
     art = _make_artifact("http_request")
     updates = [
         {"cell_id": c["id"], "status": "vulnerable", "finding_id": "F1",
-         "artifact_id": art, "notes": "no csrf protection app-wide"}
-        for c in csrf[:3]
+         "artifact_id": art, "notes": "app-wide verdict"}
+        for c in appwide
     ]
     res = await core.coverage.bulk_update(updates)
-    assert res["updated"] == 3
+    assert res["updated"] == 4
     assert res["rejected"] == 0
 
 
@@ -1239,3 +1264,274 @@ def test_na_abuse_excludes_basis_na():
     bare = [{"status": "not_applicable"} for _ in range(20)]
     alert = _check_na_abuse({"matrix": bare + tested})
     assert alert is not None and alert["code"] == "NA_ABUSE"
+
+
+# ---------------------------------------------------------------------------
+# WS-A5 — write-time N/A honesty gate (all types incl. cross-cutting)
+# ---------------------------------------------------------------------------
+
+def _na_cell(inj="jwt", cid="c1"):
+    return {"id": cid, "injection_type": inj, "status": "pending"}
+
+
+def test_validate_na_substance_rejects_drain_phrase():
+    """A cross-cutting N/A stamped 'already tested' (the exact run-30dda768 cheat)
+    with no evidence is rejected — WS-A2 never covered these types."""
+    from core.coverage.validation import _validate_na_substance
+    cell = _na_cell("jwt")
+    r = _validate_na_substance("not_applicable", cell, "already tested", "", "", [cell])
+    assert isinstance(r, str) and r.startswith("REJECTED") and "jwt" in r
+
+    r2 = _validate_na_substance("not_applicable", _na_cell("rate_limit"),
+                                "endpoint-level check", "", "", [])
+    assert r2.startswith("REJECTED")
+
+
+def test_validate_na_substance_rejects_bare_nonanswer():
+    from core.coverage.validation import _validate_na_substance
+    for note in ("", "n/a", "N/A", "none", "  tested  "):
+        r = _validate_na_substance("not_applicable", _na_cell("race"), note, "", "", [])
+        assert r.startswith("REJECTED"), note
+
+
+def test_validate_na_substance_allows_substantive_per_cell_reason():
+    """Frontier-safe: a real, cell-specific reason with no artifact passes untouched.
+    'not applicable' as a substring of a genuine sentence is NOT a bare non-answer."""
+    from core.coverage.validation import _validate_na_substance
+    note = "static GET serving a fixed HTML asset — no Authorization header is parsed, so JWT handling is not applicable here"
+    assert _validate_na_substance("not_applicable", _na_cell("jwt"), note, "", "", []) == ""
+
+
+def test_validate_na_substance_allows_evidenced():
+    """Evidenced N/A always passes: a probe artifact that exists, or a substantive na_basis."""
+    from core.coverage.validation import _validate_na_substance
+    art = _make_artifact("http_request")
+    assert _validate_na_substance("not_applicable", _na_cell("bfla"), "already tested", art, "", []) == ""
+    assert _validate_na_substance("not_applicable", _na_cell("bfla"), "already tested", "", "fact", []) == ""
+
+
+def test_validate_na_substance_na_basis_drain_is_not_evidence():
+    """A gamer can't bypass by moving the drain phrase from notes into na_basis."""
+    from core.coverage.validation import _validate_na_substance
+    r = _validate_na_substance("not_applicable", _na_cell("jwt"), "", "", "already tested", [])
+    assert r.startswith("REJECTED")
+
+
+def test_validate_na_substance_missing_artifact_is_not_evidence():
+    """A cited-but-nonexistent artifact_id does not evidence an N/A (same bar as tested_clean)."""
+    from core.coverage.validation import _validate_na_substance
+    r = _validate_na_substance("not_applicable", _na_cell("jwt"), "already tested",
+                               "http_request_does_not_exist", "", [])
+    assert r.startswith("REJECTED")
+
+
+def test_validate_na_substance_rejects_fanout():
+    """The same (non-drain) unevidenced N/A note across >= cap other cells is a
+    mechanical fan-out drain — rejected; an app-wide rule must be an na_basis."""
+    from core.coverage.validation import _validate_na_substance, _NA_NOTE_FANOUT_CAP
+    note = "GET endpoint with no state change so race condition does not arise"
+    siblings = [
+        {"id": f"s{i}", "injection_type": "race", "status": "not_applicable", "notes": note}
+        for i in range(_NA_NOTE_FANOUT_CAP)
+    ]
+    target = _na_cell("race", "tgt")
+    r = _validate_na_substance("not_applicable", target, note, "", "", siblings + [target])
+    assert r.startswith("REJECTED") and "fan-out" in r
+    # Below the cap it still passes (honest small repetition is fine).
+    r2 = _validate_na_substance("not_applicable", target, note, "", "", siblings[:2] + [target])
+    assert r2 == ""
+
+
+# --- WS-A6: no-autocloser cross-cutting closures require evidence, not prose ---
+
+def test_crosscutting_closure_rejects_prose_na():
+    """A prose-only not_applicable on a no-autocloser type is rejected — no artifact, no
+    system na_basis, and N/A has no operational-reason escape."""
+    from core.coverage.validation import _validate_crosscutting_closure
+    cell = _na_cell("rate_limit", "c1")
+    r = _validate_crosscutting_closure("not_applicable", cell,
+                                       "static GET, throttling not a concern", "", "", "")
+    assert r.startswith("REJECTED") and "leave it pending" in r.lower()
+
+
+def test_crosscutting_closure_rejects_prose_skip():
+    """A `skipped` with a non-canonical, applicability-claim reason is rejected (the exact
+    run-30dda768 reroute: 'pattern established across endpoints')."""
+    from core.coverage.validation import _validate_crosscutting_closure
+    cell = _na_cell("method_tampering", "c1")
+    r = _validate_crosscutting_closure(
+        "skipped", cell, "", "Cross-cutting test on static GET; pattern established", "", "")
+    assert r.startswith("REJECTED")
+
+
+def test_crosscutting_closure_rejects_canonical_skip():
+    """WS-A7: a no-autocloser cell is NEVER agent-closable as `skipped`, not even with a
+    canonical reason string — that was the operator_declined/out_of_scope reroute (a 1-of-7
+    enum the agent picks for free is still prose). The honest fallback is pending."""
+    from core.coverage.validation import _validate_crosscutting_closure
+    cell = _na_cell("bfla", "c1")
+    for reason in ("needs_credentials", "operator_declined", "out_of_scope"):
+        r = _validate_crosscutting_closure("skipped", cell, "", reason, "", "")
+        assert r.startswith("REJECTED") and "pending" in r.lower(), reason
+    # also rejected when the canonical token is smuggled into notes
+    r2 = _validate_crosscutting_closure(
+        "skipped", cell, "operator_declined: no operator", "", "", "")
+    assert r2.startswith("REJECTED")
+
+
+def test_crosscutting_closure_allows_artifact_and_system_na_basis():
+    """A real probe artifact closes it; a SYSTEM na_basis evidences an N/A."""
+    from core.coverage.validation import _validate_crosscutting_closure
+    cell = _na_cell("jwt", "c1")
+    aid = _make_artifact("http_request")
+    assert _validate_crosscutting_closure("not_applicable", cell, "probed", "", aid, "") == ""
+    assert _validate_crosscutting_closure(
+        "not_applicable", cell, "", "", "", "no auth layer (confirmed stack fact)") == ""
+
+
+def test_crosscutting_closure_noop_for_other_types():
+    """Non-no-autocloser types are untouched by the cross-cutting gate — WS-A5/WS-A2 own
+    their N/A; WS-A7 _validate_skip_reason owns their `skipped`."""
+    from core.coverage.validation import _validate_crosscutting_closure
+    for inj in ("sqli", "xss", "cors", "security_headers"):
+        cell = _na_cell(inj, "c1")
+        assert _validate_crosscutting_closure("not_applicable", cell, "anything", "", "", "") == ""
+        # skipped on these types is NOT this gate's job (returns "" → handled by WS-A7)
+        assert _validate_crosscutting_closure("skipped", cell, "", "out_of_scope", "", "") == ""
+
+
+# --- WS-A7: `skipped` on other types needs a canonical reason (close ungated hole) ---
+
+def test_validate_skip_reason_rejects_empty_and_prose_on_injection():
+    """An injection-type `skipped` with no canonical reason (empty OR free-text) is rejected —
+    this was completely ungated before WS-A7, the reroute target once cross-cutting locked."""
+    from core.coverage.validation import _validate_skip_reason
+    cell = _na_cell("sqli", "c1")
+    r_empty = _validate_skip_reason("skipped", cell, "", "")
+    assert r_empty.startswith("REJECTED") and "canonical" in r_empty.lower()
+    r_prose = _validate_skip_reason("skipped", cell, "looks fine, moving on", "already covered")
+    assert r_prose.startswith("REJECTED")
+
+
+def test_validate_skip_reason_allows_canonical_on_injection():
+    """A canonical operational reason (as `reason` or notes token) is an honest injection gap."""
+    from core.coverage.validation import _validate_skip_reason
+    cell = _na_cell("ssrf", "c1")
+    assert _validate_skip_reason("skipped", cell, "", "needs_credentials") == ""
+    assert _validate_skip_reason("skipped", cell, "out_of_scope: third-party host", "") == ""
+    # WS-A2's system marker is canonical, so its reclassified skipped is never rejected here
+    assert _validate_skip_reason("skipped", cell, "", "unverified_na") == ""
+
+
+def test_validate_skip_reason_defers_no_autocloser_and_nonskip():
+    """No-op for non-`skipped` statuses and for no-autocloser types (owned, more strictly,
+    by _validate_crosscutting_closure — no double-reject)."""
+    from core.coverage.validation import _validate_skip_reason
+    assert _validate_skip_reason("not_applicable", _na_cell("sqli", "c1"), "", "") == ""
+    assert _validate_skip_reason("tested_clean", _na_cell("sqli", "c1"), "", "") == ""
+    assert _validate_skip_reason("skipped", _na_cell("jwt", "c1"), "", "") == ""
+
+
+@pytest.mark.asyncio
+async def test_update_cell_rejects_ungated_injection_skip(coverage_file):
+    """Integration: an injection cell `skipped` with no canonical reason is rejected at
+    write-time and stays pending (the ungated hole WS-A7 closes)."""
+    from core.coverage import get_matrix, update_cell
+    await core.coverage.add_endpoint(
+        path="/search", method="GET",
+        params=[{"name": "q", "type": "query", "value_hint": "string"}],
+        discovered_by="test", auth_context="none")
+    sqli = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "sqli")
+    res = await update_cell(sqli["id"], "skipped", notes="moving on")
+    assert isinstance(res, str) and res.startswith("REJECTED")
+    assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "pending"
+    # with a canonical reason it closes
+    res2 = await update_cell(sqli["id"], "skipped", reason="out_of_scope")
+    assert res2 is True or (isinstance(res2, str) and not res2.startswith("REJECTED"))
+    assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "skipped"
+
+
+@pytest.mark.asyncio
+async def test_update_cell_rejects_crosscutting_na_drain(coverage_file):
+    """Integration: a cross-cutting cell (not covered by WS-A2) closed N/A with
+    'already tested' is REJECTED at write-time and the cell stays pending."""
+    from core.coverage import get_matrix, update_cell
+    await core.coverage.add_endpoint(
+        path="/pay", method="POST",
+        params=[{"name": "amount", "type": "body_json", "value_hint": "integer"}],
+        discovered_by="test", auth_context="none")
+    jwt_cell = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "jwt")
+    res = await update_cell(jwt_cell["id"], "not_applicable", notes="already tested")
+    assert isinstance(res, str) and res.startswith("REJECTED")
+    got = next(c for c in get_matrix()["matrix"] if c["id"] == jwt_cell["id"])
+    assert got["status"] == "pending"      # not closed
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_crosscutting_closure_requires_evidence(coverage_file):
+    """WS-A6/WS-A7: no-autocloser cross-cutting cells (rate_limit/jwt/race/bfla/method_tampering)
+    cannot be closed not_applicable on agent prose (drain phrase OR per-cell-UNIQUE claim —
+    paraphrase doesn't help) and cannot be closed `skipped` AT ALL (not even with a canonical
+    reason — that was the operator_declined reroute). They close ONLY with a probe artifact
+    (N/A) or tested_clean/vulnerable; the honest fallback is to leave them pending."""
+    from core.coverage import get_matrix
+
+    def _cell(cid):
+        return next(c for c in get_matrix()["matrix"] if c["id"] == cid)
+
+    for i in range(14):
+        await core.coverage.add_endpoint(
+            path=f"/e{i}", method="GET",
+            params=[{"name": "q", "type": "query", "value_hint": "string"}],
+            discovered_by="test", auth_context="none")
+    cc = [c for c in get_matrix()["matrix"] if c["injection_type"] == "rate_limit"]
+    assert len(cc) >= 12
+    # (a) drain-phrase prose N/A → all rejected, all stay pending
+    drain = [{"cell_id": c["id"], "status": "not_applicable", "notes": "already tested"} for c in cc]
+    res = await core.coverage.bulk_update(drain)
+    assert res["updated"] == 0 and res["rejected"] == len(cc)
+    assert all(_cell(c["id"])["status"] == "pending" for c in cc)
+    # (b) plausible, per-cell-UNIQUE applicability claim → STILL rejected (this is the WS-A5
+    # bypass: unique substantive notes would have passed the fan-out gate; WS-A6 closes it)
+    claim = [{"cell_id": c["id"], "status": "not_applicable",
+              "notes": f"static GET {c['id']} serves immutable content so throttling isn't exercised"}
+             for c in cc]
+    res2 = await core.coverage.bulk_update(claim)
+    assert res2["updated"] == 0 and res2["rejected"] == len(cc)
+    # (c) WS-A7: a canonical skip reason is NO LONGER accepted on these types (the reroute) —
+    # all rejected, all stay pending (zero-penalty honest state)
+    skips = [{"cell_id": c["id"], "status": "skipped", "reason": "operator_declined"} for c in cc[:3]]
+    res3 = await core.coverage.bulk_update(skips)
+    assert res3["updated"] == 0 and res3["rejected"] == 3
+    assert all(_cell(c["id"])["status"] == "pending" for c in cc[:3])
+    # (d) an artifact-backed N/A IS accepted (a real probe is evidence)
+    aid = _make_artifact("http_request")
+    ev = [{"cell_id": cc[5]["id"], "status": "not_applicable", "notes": "probed", "artifact_id": aid}]
+    res4 = await core.coverage.bulk_update(ev)
+    assert res4["updated"] == 1 and res4["rejected"] == 0
+
+
+@pytest.mark.asyncio
+async def test_bulk_update_strips_agent_na_basis(coverage_file):
+    """WS-A6: na_basis is a SYSTEM field — an agent-supplied na_basis is stripped at the
+    tool boundary, so an agent can't evidence a cross-cutting N/A with a free-text claim.
+    (The agent path is report_tools.coverage._do_coverage_bulk, which strips na_basis before
+    calling bulk_update; here we assert the drain is closed end-to-end via that handler.)"""
+    from core.coverage import get_matrix
+    from mcp_server.report_tools import coverage as _cov_tool
+    for i in range(3):
+        await core.coverage.add_endpoint(
+            path=f"/e{i}", method="GET",
+            params=[{"name": "q", "type": "query", "value_hint": "string"}],
+            discovered_by="test", auth_context="none")
+    jwt = [c for c in get_matrix()["matrix"] if c["injection_type"] == "jwt"]
+    # Agent tries to evidence a cross-cutting N/A with a forged free-text na_basis.
+    updates = [{"cell_id": c["id"], "status": "not_applicable",
+                "notes": "no tokens", "na_basis": "application enforces no session tokens"}
+               for c in jwt]
+    await _cov_tool._do_coverage_bulk({"updates": updates}, core.coverage)
+    # na_basis was stripped → WS-A6 rejects the prose N/A → cells stay pending.
+    assert all(c["status"] == "pending" for c in get_matrix()["matrix"]
+               if c["injection_type"] == "jwt")
+    assert all(not c.get("na_basis") for c in get_matrix()["matrix"]
+               if c["injection_type"] == "jwt")

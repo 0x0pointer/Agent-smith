@@ -328,7 +328,7 @@ function _exportTarget() {
 }
 
 function _vsPlain(f) {
-  const vs = f.verification_status || 'unverified';
+  const vs = _uxGet(() => deriveVerification(f), f.verification_status || 'unverified');
   const label = _uxGet(() => VS_LABELS[vs], vs) || vs;
   return String(label).replace(/^[^A-Za-z]+/, '');
 }
@@ -338,7 +338,7 @@ function buildFindingsMarkdown() {
   const target = _exportTarget();
   const counts = {};
   rows.forEach(f => { counts[f.severity] = (counts[f.severity] || 0) + 1; });
-  const confirmed = rows.filter(f => _uxGet(() => VS_CONFIRMED.has(f.verification_status), false)).length;
+  const confirmed = rows.filter(f => _uxGet(() => VS_CONFIRMED.has(deriveVerification(f)), false)).length;
   const lines = [
     `# Security findings — ${target}`, '',
     `Exported ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC. AI-generated; validate before acting on it.`, '',

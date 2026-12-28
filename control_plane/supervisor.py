@@ -90,6 +90,19 @@ _MAX_PER_RUN = _int_env("SMITH_SUPERVISOR_MAX_RESTARTS", 12)
 # Total recoveries of the SAME run before pausing for operator review, even when
 # marginal output progress keeps resetting the consecutive-futile counter.
 _MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", _MAX_PER_RUN)
+# How many times the TOTAL cap may be EXTENDED for a run that is still productive and
+# has coverage left to drain. A weak local model can need many respawns to work through
+# a large matrix (1865 cells on the live run), and hard-stopping it at the total ceiling
+# with 80% still pending throws the partial matrix away. Each extension grants another
+# _MAX_TOTAL_RESTARTS block, but ONLY while the run keeps making real output progress
+# (restarts low — the consecutive-futile counter resets on new findings/closed cells)
+# and pending cells remain; a wedged or fully-drained run still caps. Bounded, so nothing
+# is ever truly unlimited: effective ceiling = (extensions+1) * _MAX_TOTAL_RESTARTS.
+_MAX_TOTAL_EXTENSIONS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_EXTENSIONS", 3)
+# A run is "still productive" for the extension decision when its CONSECUTIVE-futile
+# count sits below this — real output progress (a closed cell / new finding) resets
+# `restarts` to 0, so a low value means it advanced in the recent cycle(s).
+_PRODUCTIVE_RESTARTS = _int_env("SMITH_SUPERVISOR_PRODUCTIVE_RESTARTS", max(1, _MAX_PER_RUN // 2))
 # How many times to re-prompt a REFUSED run with firmer framing before giving up on it.
 _MAX_REFUSAL_REPROMPTS = _int_env("SMITH_SUPERVISOR_MAX_REFUSAL_REPROMPTS", 1)
 # A run only counts as REFUSED when it exited having done almost nothing (it declined
@@ -256,10 +269,19 @@ def _pending_cell_count(workdir: str) -> int:
     return _count_pending_cells(cov.get("matrix", cov) if isinstance(cov, dict) else cov)
 
 
-def _steer_stalled_deeper(run_id: str, pending: int, findings_n: int, cells_n: int) -> bool:
-    """Inject a run-scoped GO_DEEPER steer for an alive-but-output-frozen worker that still
-    has open coverage, so it keeps going instead of pausing the operator. The run's MCP
-    server delivers the directive on the worker's next tool call. Returns True if queued.
+def _steer_stalled_deeper(run_id: str, workdir: str, pending: int,
+                          findings_n: int, cells_n: int) -> bool:
+    """Inject a run-scoped GO-DEEPER steer for an alive-but-output-frozen worker, so it keeps
+    going instead of pausing the operator. The run's MCP server delivers the directive on the
+    worker's next tool call. Returns True if queued.
+
+    DEPTH-PRIMACY (2026-12-21): this steer must push WEAPONIZATION, never breadth. The old
+    message told a stalled worker the "fastest progress" was report(coverage, sweep) to close
+    cells — the exact escape hatch that let a model make cell-closing "progress" instead of
+    turning a confirmed primitive into RCE (measured: 609 probes burned on 653 cells, 0
+    COPY-TO-PROGRAM attempts). So: if there is a CONFIRMED-but-unweaponized foothold, hand back
+    the concrete weaponization recipe; otherwise push depth on the highest-value finding. Coverage
+    is a LAST resort, never the headline and never "fastest".
 
     force=True so each new stall window SUPERSEDES the prior steer (one active directive,
     not a growing pile). Fail-soft: any error returns False and the caller pauses as before.
@@ -268,17 +290,33 @@ def _steer_stalled_deeper(run_id: str, pending: int, findings_n: int, cells_n: i
         from core.steering import steering_queue, RESUME_TESTING
     except Exception:
         return False
-    msg = (
-        f"[AUTONOMOUS] You've kept making tool calls but filed no new finding and closed no "
-        f"new coverage cell (held at {findings_n} findings / {cells_n} addressed), yet "
-        f"{pending} cell(s) are still PENDING — that is testable work, not a dead end, so do "
-        "NOT stop or wait for the operator. Close the open cells: fastest is "
-        "report(action='coverage', type='sweep') to server-probe and auto-close the injection "
-        "cells, then test the rest and close each with its artifact_id. If a cell is genuinely "
-        "blocked on operator-only input (credentials/scope), record it with "
-        "session(action='wishlist_add') and move on. Use session(action='intervene') only if "
-        "you truly cannot proceed without a human."
-    )
+    try:
+        from core.weaponization import next_recipe_from_workdir
+        recipe = next_recipe_from_workdir(workdir)
+    except Exception:
+        recipe = None
+    if recipe:
+        msg = (
+            "[AUTONOMOUS] Output stalled — but you are sitting on a CONFIRMED foothold you have "
+            "NOT weaponized. That, not coverage, is your next move. Do NOT fall back to closing "
+            "cells for 'progress':\n\n" + recipe + "\n\nIf you genuinely cannot weaponize it, "
+            "record the attempt as a dismissed escalation_lead (with the artifact of what you "
+            "tried) and move to the next confirmed finding. Only if NO confirmed finding remains "
+            "unexploited should you test a still-pending cell — with a REAL probe, never canned "
+            "filler. Use session(action='intervene') only if you truly cannot proceed."
+        )
+    else:
+        msg = (
+            f"[AUTONOMOUS] Output stalled (held at {findings_n} findings / {cells_n} addressed) "
+            "with no new finding. Do NOT stop and do NOT fall back to closing coverage cells for "
+            "'progress' — breadth is not the goal. Go DEEPER: take the highest-value confirmed "
+            "finding and push it to its terminal impact (RCE / data exfiltration / account "
+            "takeover), then chain into /post-exploit. Only once every confirmed finding is driven "
+            f"to its terminal should you test remaining pending cells ({pending} open) with real "
+            "probes. If a cell is blocked on operator-only input (credentials/scope), record "
+            "session(action='wishlist_add') and move on; use session(action='intervene') only if "
+            "you truly cannot proceed without a human."
+        )
     try:
         return bool(steering_queue.add_directive(
             code=RESUME_TESTING, message=msg, priority="high", skill=None,
@@ -333,6 +371,28 @@ def _output_progress_sig(workdir: str) -> tuple | None:
         return (findings_count, addressed)
     except Exception:
         return None
+
+
+def _cap_out_sig(workdir: str) -> tuple | None:
+    """Output signature for the recovery-CAP reset: the content fingerprint
+    (_output_progress_sig) PLUS the scan phase.
+
+    A genuine A→B→C phase transition is real structural progress, so it must reset
+    the futile-restart counter too — not only a new finding or a newly-closed cell.
+    This matters at the moment a run saturates one phase and auto-advances to the
+    next: the advance itself is forward motion the cap should credit, even in the
+    brief window before the new phase closes its first cell. (The stall detector
+    keeps the pure content signature — a phase advance already rides into it via the
+    cell closures that drive saturation.) Fail-soft: phase defaults to "" so a bad
+    session.json read degrades to the old findings/cells-only behaviour."""
+    base = _output_progress_sig(workdir)
+    if base is None:
+        return None
+    try:
+        phase = str(_read_run_session(workdir).get("scan_phase") or "")
+    except Exception:
+        phase = ""
+    return tuple(base) + (phase,)
 
 
 def _read_run_session(workdir: str) -> dict:
@@ -417,7 +477,7 @@ def _save_state(repo, run_id: str, state: dict) -> None:
 # resume isn't throttled; progress-tracking keys are left so stall detection
 # keeps its baseline.
 _RECOVERY_RESET_KEYS = (
-    "restarts", "total_restarts", "refusal_reprompts",
+    "restarts", "total_restarts", "total_extensions", "refusal_reprompts",
     "last_action", "last_recovery_cap_ts", "last_restart_ts", "cap_out_sig",
 )
 
@@ -513,12 +573,13 @@ def _update_progress(state: dict, prog: tuple, now: float, out_sig: tuple | None
     stuck.
 
     The consecutive-futile-recovery counters (the restart cap), however, reset ONLY on
-    real OUTPUT progress — new findings or newly-closed coverage cells (``out_sig``) —
-    NOT on the heartbeat/log churn. A fast-failing respawn loop (a weak model that exits
-    in seconds each time, bumping the heartbeat + worker.log every cycle) would otherwise
-    reset the cap on every restart, so ``restarts`` never reached ``_MAX_PER_RUN`` and the
-    supervisor respawned it forever producing nothing (the live bug). Keyed on output, the
-    cap climbs across futile respawns and finally pauses the run.
+    real OUTPUT progress — new findings, newly-closed coverage cells, or a genuine A→B→C
+    phase advance (``out_sig``, built by ``_cap_out_sig``) — NOT on the heartbeat/log
+    churn. A fast-failing respawn loop (a weak model that exits in seconds each time,
+    bumping the heartbeat + worker.log every cycle) would otherwise reset the cap on every
+    restart, so ``restarts`` never reached ``_MAX_PER_RUN`` and the supervisor respawned it
+    forever producing nothing (the live bug). Keyed on output, the cap climbs across futile
+    respawns and finally pauses the run.
     """
     first = "last_progress" not in state
     progressed = (not first) and (list(prog) != list(state.get("last_progress") or []))
@@ -612,7 +673,7 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
             and _looks_cyber_blocked(workdir)):
         return _pause_cyber_blocked(repo, run_id, row, state, alive, now)
 
-    progressed = _update_progress(state, _progress_tuple(workdir, hb), now, _output_progress_sig(workdir))
+    progressed = _update_progress(state, _progress_tuple(workdir, hb), now, _cap_out_sig(workdir))
     stale_for = now - float(state.get("last_progress_ts") or now)
 
     # REFUSED only when the worker EXITED having done ~nothing (declined up front);
@@ -640,24 +701,60 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
         _save_state(repo, run_id, state)
         return None
 
-    return _recover(repo, run_id, state, label, alive, now)
+    return _recover(repo, run_id, state, label, alive, now, workdir)
+
+
+def _extend_total_budget(repo, run_id: str, state: dict, restarts: int, workdir: str) -> bool:
+    """Grant another total-recovery budget block to a run still draining its matrix.
+
+    Returns True when extended — the caller resets its LOCAL ``total_restarts`` to 0 and
+    continues recovering (the successful-resume path recomputes total_restarts from that
+    local, so leaving it at the ceiling would re-trip the cap and burn an extension every
+    tick). Returns False when the run should hard-stop at the total cap: a wedged run
+    (``restarts`` high — the consecutive counter only stays low while real output advances),
+    one with no pending coverage left to drain, or one that has used up its extensions.
+    Bounded by ``_MAX_TOTAL_EXTENSIONS`` so nothing recovers forever.
+    """
+    extensions = _state_int(state, "total_extensions")
+    pending = _pending_cell_count(workdir) if workdir else 0
+    if not (restarts < _PRODUCTIVE_RESTARTS and extensions < _MAX_TOTAL_EXTENSIONS and pending > 0):
+        return False
+    state["total_restarts"] = 0
+    state["total_extensions"] = extensions + 1
+    _save_state(repo, run_id, state)
+    _log.info(
+        "supervisor: %s total-recovery budget extended (%d/%d) — productive (restarts=%d) "
+        "with %d cells still pending; not hard-stopping.",
+        run_id, extensions + 1, _MAX_TOTAL_EXTENSIONS, restarts, pending,
+    )
+    return True
 
 
 def _recover(repo, run_id: str, state: dict, label: str,
-             alive: bool, now: float) -> dict | None:
+             alive: bool, now: float, workdir: str = "") -> dict | None:
     """Act on a non-WORKING classification, under the anti-thrash / cap guards."""
     restarts = _state_int(state, "restarts")
     total_restarts = _state_int(state, "total_restarts")
     if restarts >= _MAX_PER_RUN:
+        # Consecutive-futile cap: _MAX_PER_RUN recoveries in a row with NO output
+        # progress between them is a genuine wedge — hard-stop regardless of pending
+        # matrix (extending would only thrash). This stays a hard cap.
         return _pause_recovery_capped(
             repo, run_id, state, label, alive, now,
             cap_kind="consecutive", count=restarts, ceiling=_MAX_PER_RUN,
         )
     if total_restarts >= _MAX_TOTAL_RESTARTS:
-        return _pause_recovery_capped(
-            repo, run_id, state, label, alive, now,
-            cap_kind="total", count=total_restarts, ceiling=_MAX_TOTAL_RESTARTS,
-        )
+        # Total cap: don't throw away a run that is STILL productive and has matrix left
+        # to drain (the live run-40ceb65d bug — killed at the ceiling with 80% of 1865
+        # cells pending). Extend a bounded number of times while it keeps progressing;
+        # a wedged or fully-drained run still caps.
+        if _extend_total_budget(repo, run_id, state, restarts, workdir):
+            total_restarts = 0                  # fresh block; keep the local in step (see below)
+        else:
+            return _pause_recovery_capped(
+                repo, run_id, state, label, alive, now,
+                cap_kind="total", count=total_restarts, ceiling=_MAX_TOTAL_RESTARTS,
+            )
 
     if now - float(state.get("last_restart_ts") or 0) < _MIN_GAP_SECONDS:
         _save_state(repo, run_id, state)
@@ -768,7 +865,7 @@ def _maybe_pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
         # going"). First preference: STEER the alive worker back to the open cells while the
         # budget lasts (its MCP server injects the GO_DEEPER directive on the next tool call).
         steers = int(state.get("stall_steers") or 0)
-        if steers < _STALL_MAX_STEERS and _steer_stalled_deeper(run_id, pending, findings_n, cells_n):
+        if steers < _STALL_MAX_STEERS and _steer_stalled_deeper(run_id, workdir, pending, findings_n, cells_n):
             state["stall_steers"] = steers + 1
             state["last_output_ts"] = now         # rebase the stall window for the next cycle
             _log.info("supervisor: steered stalled run %s GO_DEEPER (%d pending cells, "

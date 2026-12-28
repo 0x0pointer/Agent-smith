@@ -63,14 +63,17 @@ def _cancel_triage_directive(run_id: str | None = None) -> None:
 def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     import time
     from core import db as _db
-    from core.adjunction import pending_findings
+    from core.adjunction import TRIAGE_SEVERITIES, pending_findings
 
     repo = _db.get_repository()
     if repo is None:
         return data
 
     findings_data = repo.load_snapshot(run_id, "findings") or {"findings": []}
-    pending = pending_findings(findings_data)
+    # Must match the triage pass's scope (incl. medium) — otherwise this would
+    # see 0 pending the instant triage starts and cancel it before the medium
+    # findings are adjudicated.
+    pending = pending_findings(findings_data, severities=TRIAGE_SEVERITIES)
     data["pending_adjudication"] = len(pending)
     if not pending:
         _clear_triage_fields(data)
@@ -94,10 +97,12 @@ def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
 def _refresh_single_run_triage_session(data: dict) -> dict:
     import time
     from core import session as scan_session
-    from core.adjunction import pending_findings
+    from core.adjunction import TRIAGE_SEVERITIES, pending_findings
     from core.findings import _load as _load_findings
 
-    pending = pending_findings(_load_findings())
+    # Wider scope (incl. medium) to match the triage pass — see
+    # _refresh_run_triage_session.
+    pending = pending_findings(_load_findings(), severities=TRIAGE_SEVERITIES)
     data["pending_adjudication"] = len(pending)
     if not pending:
         scan_session.load_from_disk(force=True)

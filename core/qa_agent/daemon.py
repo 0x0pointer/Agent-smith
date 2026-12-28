@@ -32,6 +32,9 @@ from .checks_depth import (
 from .checks_coverage import (
     _check_unregistered_findings,
 )
+from .checks_reasoning import (
+    _check_decision_logging,
+)
 from .checks_health import (
     _check_auth_failure,
     _check_budget_limit,
@@ -53,6 +56,7 @@ from .checks_skills import (
     _check_no_spider_after_httpx,
     _check_post_exploit_depth,
     _check_stuck_retrieval_escalation,
+    _check_weaponization_depth,
 )
 
 _log = logging.getLogger(__name__)
@@ -105,10 +109,16 @@ _CHECKS: list[tuple] = [
     # the escalation path it never takes on its own. Delivery is instruction-based
     # today; see design note re: harness-side injection.
     (_check_stuck_retrieval_escalation, ("entries", "findings_data", "session_data", "coverage_data")),
+    # DEPTH CHAIN (pre-RCE): a confirmed foothold is not yet weaponized → hand the concrete
+    # escalation recipe, ahead of breadth skills. Bridges the gap before post_exploit_rce opens.
+    (_check_weaponization_depth,   ("findings_data", "session_data")),
     # Deep post-exploitation: RCE→shell, container escape, real lateral movement
     (_check_post_exploit_depth,    ("session_data",)),
     # Reverse-shell with a placeholder LHOST → point at OOB / operator listener / documented dead-end
     (_check_reverse_shell_placeholder_lhost, ("entries", "session_data")),
+    # Advisory (lowest priority): self-steering isn't being captured — nudge the agent to file
+    # report(action='decision') so the reasoning trail (decision → action → result) is non-empty.
+    (_check_decision_logging,      ("session_data",)),
 ]
 
 

@@ -394,6 +394,9 @@ async function startRunFromForm(ev) {
   // #1 Autonomous (benchmark) mode: no human-in-the-loop.
   const autonomous = !!(document.getElementById('start-run-autonomous') || {}).checked;
   if (autonomous) body.autonomous = true;
+  // #2 Operator-controlled phases: hold A→B→C until the operator advances (no auto-advance).
+  const operatorGated = !!(document.getElementById('start-run-operator-gated') || {}).checked;
+  if (operatorGated) body.operator_gated = true;
   const status = document.getElementById('start-run-status');
   const setStatus = (text, isError) => {
     if (!status) return;

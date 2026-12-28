@@ -47,10 +47,13 @@ def _triage_closing_note(terminal: bool) -> str:
 
 
 def _pending_triage_findings(findings_data: dict) -> list[dict]:
+    # Operator-triggered triage reviews the WIDER scope (incl. medium), not just
+    # the completion-gate's high/critical — the dashboard's "run triage" nudge
+    # shows on medium findings, so the button must actually adjudicate them.
     try:
-        from core.adjunction import pending_findings
+        from core.adjunction import TRIAGE_SEVERITIES, pending_findings
 
-        return pending_findings(findings_data)
+        return pending_findings(findings_data, severities=TRIAGE_SEVERITIES)
     except Exception:
         return []
 

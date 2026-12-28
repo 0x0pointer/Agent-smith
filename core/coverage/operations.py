@@ -34,6 +34,15 @@ from .validation import (
 
 _CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
+# Fix 3 — cross-cutting types whose verdict is app-wide (one CORS policy / header set / CSRF
+# scheme / cache policy for the whole app), generated ONCE per matrix instead of per endpoint.
+# Kept in lock-step with core.coverage.autoclose.CROSSCUTTING_TYPES (which closes them with a
+# single app-wide verdict); imported fail-soft so a refactor there can't break registration.
+try:
+    from .autoclose import CROSSCUTTING_TYPES as _APP_WIDE_CROSSCUTTING
+except Exception:  # pragma: no cover - defensive
+    _APP_WIDE_CROSSCUTTING = ("cors", "security_headers", "csrf", "cache")
+
 
 def _sanitize_registered(value: str, maxlen: int = 256) -> str:
     """Neutralize a discovery-derived string (endpoint path / param name) before it
@@ -124,10 +133,18 @@ def _make_cell(ep_id: str, param: str, param_type: str, inj_type: str, candidate
     }
 
 
-def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candidate: bool) -> int:
+def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candidate: bool,
+                   include_endpoint_level: bool = True) -> int:
     """Append auto-generated matrix cells for a new endpoint: per-param injection cells
     (type-canonicalized so the right injection set fans out) + endpoint-level cross-cutting
-    cells (CORS/CSRF/headers, plus LLM cells for an AI endpoint). Returns the count added."""
+    cells (CORS/CSRF/headers, plus LLM cells for an AI endpoint). Returns the count added.
+
+    ``include_endpoint_level`` (default True): also fan the endpoint-level cross-cutting
+    cells. A pivot-stub registration passes ``params=[]`` with it True to get the
+    endpoint-level cells ONLY — so a promoted internal host is a VISIBLE, testable block
+    instead of a zero-cell ghost. The later re-registration-with-params upgrade passes it
+    False so the per-param injection cells are added WITHOUT duplicating the endpoint-level
+    cells the stub already fanned."""
     n = 0
     for param in params:
         p_name = _sanitize_registered(param.get("name", ""), 128)  # AS-08
@@ -136,12 +153,33 @@ def _fan_out_cells(data: dict, ep_id: str, path: str, params: list[dict], candid
         for inj_type in _applicable_types(p_type, p_hint, p_name):
             data["matrix"].append(_make_cell(ep_id, p_name, p_type, inj_type, candidate))
             n += 1
+    if not include_endpoint_level:
+        return n
     endpoint_level_types = list(_APPLICABILITY["endpoint/default"])
     if classify_endpoint(path) == "ai-redteam":
         endpoint_level_types += _APPLICABILITY.get("llm_endpoint/default", [])
+    # Fix 3 — the APP-WIDE cross-cutting types (same CORS policy, same security headers, same CSRF
+    # scheme / cache policy on every response) are generated ONCE per matrix, not fanned across
+    # every endpoint. That per-endpoint fan-out was ~58% of all cells and dominated the 'vulnerable'
+    # count (63 cors + 63 security_headers cells = the same two app-wide issues ×63) without a
+    # single distinct finding, inflating the drain burden. Mirrors core.coverage.autoclose
+    # CROSSCUTTING_TYPES, which already closes these with ONE app-wide verdict. The remaining
+    # endpoint/default types (rate_limit/method_tampering/jwt/race/bfla) genuinely vary per endpoint
+    # and stay per-endpoint (they're all no-autocloser, so they never pin Phase B regardless).
+    existing_appwide = {c.get("injection_type") for c in data["matrix"] if c.get("param") == "_app"}
     for inj_type in endpoint_level_types:
-        data["matrix"].append(_make_cell(ep_id, "_endpoint", "endpoint", inj_type, candidate))
-        n += 1
+        if inj_type in _APP_WIDE_CROSSCUTTING:
+            # Attach the single app-wide cell to a CONFIRMED endpoint only (a candidate cell is
+            # gate-excluded, which would wrongly drop the app-wide coverage), and only if one does
+            # not already exist for this type anywhere in the matrix.
+            if candidate or inj_type in existing_appwide:
+                continue
+            data["matrix"].append(_make_cell(ep_id, "_app", "endpoint", inj_type, candidate))
+            existing_appwide.add(inj_type)
+            n += 1
+        else:
+            data["matrix"].append(_make_cell(ep_id, "_endpoint", "endpoint", inj_type, candidate))
+            n += 1
     return n
 
 
@@ -193,15 +231,22 @@ def register_pivot_stub(host: str, path: str = "/", method: str = "GET",
     (IMPROVEMENT-PLAN 1.4).
 
     The host becomes a distinct, host-tagged block in the coverage matrix the moment it is
-    promoted, so "which endpoint belongs to which host" is answerable immediately — WITHOUT
-    fanning out any cells. No injection/cross-cutting cells means no NA bloat and nothing to
-    stall completion while the host is still unreachable (its scan obligation is tracked by the
-    surface ledger, not the matrix). Real, testable cells are fanned out LATER, when the agent
-    re-registers the endpoint WITH params through add_endpoint once a route (tunnel) exists —
-    the dedup path upgrades this stub in place.
+    promoted, so "which endpoint belongs to which host" is answerable immediately. It is a STUB
+    only in the sense that its PARAMS are not known yet (no per-param injection cells) — but it
+    is NOT cell-free: the endpoint-level cross-cutting cells are fanned now so the host is a
+    VISIBLE, testable block instead of a zero-cell ghost. (A zero-cell endpoint was the
+    "no boxes at all for whole endpoints" regression — a promoted internal host, often the
+    highest-value surface, silently absent from the matrix and from its coverage %.) Those
+    endpoint-level cells are all no-autocloser types (rate_limit/method_tampering/jwt/race/bfla;
+    the app-wide cors/headers/csrf/cache dedupe to the existing ones), so they can NEVER pin
+    coverage_saturated or the completion floor — the host shows up with zero risk of stalling
+    completion while it is still unreachable. The per-param injection cells are fanned LATER,
+    when the agent re-registers the endpoint WITH params through add_endpoint once a route
+    (tunnel) exists — the dedup path upgrades this stub in place (adding ONLY the param cells).
 
     Sync + fail-soft (it runs in the promotion hot path, which must never raise). Dedups on
-    (host, normalized_path, method). Returns {"endpoint_id", "dedup"} or {} on failure."""
+    (host, normalized_path, method). Returns {"endpoint_id", "dedup", "new_cells"} or {} on
+    failure."""
     try:
         ep_host = _sanitize_registered(_host_of(host) or host, 256)
         if not ep_host:
@@ -227,11 +272,14 @@ def register_pivot_stub(host: str, path: str = "/", method: str = "GET",
             "discovered_at": datetime.now(timezone.utc).isoformat(),
             "auth_context": "unknown",
             "candidate": False,
-            "stub": True,     # attribution-only: no cells; upgraded by add_endpoint dedup
+            "stub": True,     # params unknown yet; upgraded in place by add_endpoint dedup
         })
+        # Fan the endpoint-level cross-cutting cells now (params=[] → no per-param injection
+        # cells) so the promoted host is a visible, testable block, not a zero-cell ghost.
+        new_cells = _fan_out_cells(data, ep_id, path, [], candidate=False)
         _cov._recount(data)
         _cov._save(data)
-        return {"endpoint_id": ep_id, "dedup": False}
+        return {"endpoint_id": ep_id, "dedup": False, "new_cells": new_cells}
     except Exception:
         return {}
 
@@ -296,7 +344,11 @@ async def add_endpoint(
                     ep["params"] = params
                     ep["discovered_by"] = discovered_by
                     ep["auth_context"] = auth_context
-                    stub_cells = _fan_out_cells(data, ep["id"], path, params, candidate)
+                    # Add the per-param injection cells ONLY — register_pivot_stub already
+                    # fanned the endpoint-level cross-cutting cells at promotion time, so
+                    # re-fanning them here would duplicate them.
+                    stub_cells = _fan_out_cells(data, ep["id"], path, params, candidate,
+                                                include_endpoint_level=False)
                     _cov._recount(data)
                     _cov._save(data)
                 upgraded = _upgrade_candidate_if_confirmed(data, ep, candidate)
@@ -431,7 +483,8 @@ def _reproduction_warning(cell: dict, status: str) -> str:
 
 
 def _reject_single_cell_update(
-    cell: dict, matrix: list[dict], artifact_id: str, status: str
+    cell: dict, matrix: list[dict], artifact_id: str, status: str, notes: str = "",
+    reason: str = "",
 ) -> str | None:
     """Run the per-cell closure gates for update_cell. Returns a rejection string,
     or None when the update may proceed."""
@@ -440,6 +493,13 @@ def _reject_single_cell_update(
     auth_reject = _validate_auth_response(artifact_id, status, cell)
     if auth_reject:
         return auth_reject
+    # Shallow-closure block: a 405 (wrong method bounced) / 429 (throttled) proves the
+    # payload never reached the app handler — not clean evidence for injection/jwt/race/
+    # rate_limit/bfla cells (method_tampering/rate_limit keep their own signal).
+    from core.coverage.validation import _validate_method_response
+    method_reject = _validate_method_response(artifact_id, status, cell)
+    if method_reject:
+        return method_reject
     # AI first-try-fallacy blocks: an LLM cell can't close off a bare http() probe,
     # and a `tested_clean` redteam run must meet a real attempt budget (issue #248).
     from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
@@ -455,6 +515,29 @@ def _reject_single_cell_update(
     reuse_reject = _validate_artifact_reuse(artifact_id, status, cell, matrix)
     if reuse_reject:
         return reuse_reject
+    # WS-A6: a no-autocloser cross-cutting cell (rate_limit/jwt/race/bfla/method_tampering)
+    # can't be closed not_applicable/skipped on agent prose — only an artifact, a system
+    # na_basis, or a canonical operational skip reason. Single path carries no na_basis
+    # (only the system sets that via bulk). Runs before WS-A5 because it's the stricter
+    # rule for these specific types; everything it lets through, WS-A5 also passes.
+    from core.coverage.validation import _validate_crosscutting_closure
+    cc_reject = _validate_crosscutting_closure(status, cell, notes, reason, artifact_id, "")
+    if cc_reject:
+        return cc_reject
+    # WS-A7: a `skipped` on any OTHER (non-no-autocloser) cell must name a canonical
+    # operational reason — closes the ungated empty/prose `skipped` hole on injection
+    # types (the drain reroutes here once the cross-cutting cells are locked above).
+    from core.coverage.validation import _validate_skip_reason
+    skip_reject = _validate_skip_reason(status, cell, notes, reason)
+    if skip_reject:
+        return skip_reject
+    # WS-A5: an unevidenced not_applicable with a content-free note ("already tested")
+    # or a mass-duplicated note (fan-out drain) is rejected — covers the cross-cutting
+    # types WS-A2 skips. Single path carries no na_basis (only the system sets that).
+    from core.coverage.validation import _validate_na_substance
+    na_reject = _validate_na_substance(status, cell, notes, artifact_id, "", matrix)
+    if na_reject:
+        return na_reject
     return None
 
 
@@ -495,7 +578,8 @@ async def update_cell(
         if cell is None:
             return False
 
-        gate_reject = _reject_single_cell_update(cell, data["matrix"], artifact_id, status)
+        gate_reject = _reject_single_cell_update(
+            cell, data["matrix"], artifact_id, status, notes, reason)
         if gate_reject:
             return gate_reject
 
@@ -584,6 +668,12 @@ def _reject_bulk_final_update(
     auth_reject = _validate_auth_response(artifact_id, st, cell)
     if auth_reject:
         return auth_reject
+    # Shallow-closure block: 405 (wrong method) / 429 (throttled) is not clean evidence
+    # for method/throttle-gated cells — the payload never reached the app handler.
+    from core.coverage.validation import _validate_method_response
+    method_reject = _validate_method_response(artifact_id, st, cell)
+    if method_reject:
+        return method_reject
     # AI first-try-fallacy blocks (issue #248): toolchain artifact + attempt budget.
     from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
     tool_reject = _validate_llm_toolchain(artifact_id, st, cell)
@@ -634,6 +724,41 @@ async def bulk_update(updates: list[dict]) -> dict:
                     warnings.append(f"REJECTED cell {cid}: {rejection}")
                     rejected += 1
                     continue
+            elif st in ("not_applicable", "skipped"):
+                # WS-A6/WS-A7: a no-autocloser cross-cutting cell (rate_limit/jwt/race/
+                # bfla/method_tampering) is never agent-closable as `skipped` and needs an
+                # artifact or a system na_basis for N/A; a `skipped` on any other cell must
+                # name a canonical operational reason. This is where the model kept
+                # rerouting the drain (prose N/A -> reused skip note -> canonical reason
+                # string -> ungated empty-reason injection skip) — each path now closed.
+                from core.coverage.validation import (
+                    _validate_crosscutting_closure, _validate_na_substance,
+                    _validate_skip_reason)
+                cc_reject = _validate_crosscutting_closure(
+                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""),
+                    upd.get("artifact_id", ""), upd.get("na_basis", ""))
+                if cc_reject:
+                    warnings.append(f"REJECTED cell {cid}: {cc_reject}")
+                    rejected += 1
+                    continue
+                # WS-A7: a `skipped` on any OTHER cell must name a canonical reason.
+                skip_reject = _validate_skip_reason(
+                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""))
+                if skip_reject:
+                    warnings.append(f"REJECTED cell {cid}: {skip_reject}")
+                    rejected += 1
+                    continue
+                if st == "not_applicable":
+                    # WS-A5: reject an unevidenced N/A with a content-free / mass-duplicated
+                    # note. Reads data["matrix"] so the fan-out count sees cells already
+                    # applied earlier in THIS batch (same as the artifact-reuse gate).
+                    na_reject = _validate_na_substance(
+                        st, cell_map[cid], upd.get("notes", ""),
+                        upd.get("artifact_id", ""), upd.get("na_basis", ""), data["matrix"])
+                    if na_reject:
+                        warnings.append(f"REJECTED cell {cid}: {na_reject}")
+                        rejected += 1
+                        continue
             eff_status = _apply_bulk_cell(cell_map[cid], upd, warnings)
             applied[cid] = eff_status      # WS-A2 may downgrade N/A -> skipped
             count += 1

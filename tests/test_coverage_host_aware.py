@@ -148,15 +148,52 @@ async def test_explicit_host_still_wins_over_live_target(coverage_file, monkeypa
 
 # ── IMPROVEMENT-PLAN 1.4: pivot hosts enter the matrix as thin attribution stubs ──
 
-def test_pivot_stub_registers_host_without_cells(coverage_file):
-    """A promoted internal host gets a host-tagged endpoint row so the matrix is
-    host-attributable — but NO cells (no NA/injection bloat, nothing to stall completion)."""
+def test_pivot_stub_registers_host_with_endpoint_level_cells(coverage_file):
+    """A promoted internal host gets a host-tagged endpoint row AND endpoint-level cells, so the
+    host is a VISIBLE, testable block in the matrix — not a zero-cell ghost (the 'no boxes at all
+    for whole endpoints' regression). Still a stub (params unknown → NO per-param injection cells
+    yet); the fanned cells are all endpoint-level cross-cutting cells."""
     r = core.coverage.register_pivot_stub("10.150.0.158:5000")
     assert r and not r["dedup"]
     data = json.loads(coverage_file.read_text())
     ep = data["endpoints"][0]
     assert ep["host"] == "10.150.0.158:5000" and ep["stub"] is True
-    assert data["meta"]["total_cells"] == 0        # attribution only — zero cells
+    cells = data["matrix"]
+    assert data["meta"]["total_cells"] == len(cells) > 0   # visible boxes now, not zero
+    assert r["new_cells"] == len(cells)
+    # Endpoint-level only: no per-param injection cells (params are unknown until upgrade).
+    assert all(c["param"] in ("_endpoint", "_app") for c in cells)
+
+
+@pytest.mark.asyncio
+async def test_pivot_stub_after_primary_adds_only_noautocloser_cells(coverage_file, monkeypatch):
+    """In a real scan the primary target's endpoints are registered first, so the app-wide
+    cross-cutting cells (cors/csrf/headers/cache) already exist. A pivot stub then adds ONLY the
+    per-endpoint no-autocloser cells (rate_limit/method_tampering/jwt/race/bfla) — which are
+    excluded from coverage_saturated and the floor, so a promoted host becomes visible with zero
+    risk of re-opening or stalling the Phase-B coverage gate."""
+    import core.session as _sess
+    from core.session.phases import _NO_AUTOCLOSER_TYPES, coverage_saturated
+    monkeypatch.setattr(_sess, "_current", {"status": "running", "target": "http://10.0.0.1"})
+    # Primary endpoint first → app-wide cross-cutting cells now exist and will be deduped.
+    await core.coverage.add_endpoint("/", "GET", [{"name": "q", "type": "query"}])
+    # Drain every closeable cell so the matrix is saturated before the pivot stub lands.
+    data = core.coverage._load()
+    for c in data["matrix"]:
+        c["status"] = "not_applicable"
+    core.coverage._recount(data)
+    core.coverage._save(data)
+    assert coverage_saturated(core.coverage._load()) is True
+    before = len(core.coverage._load()["matrix"])
+
+    r = core.coverage.register_pivot_stub("10.77.0.9:5000")
+    after = core.coverage._load()
+    new = [c for c in after["matrix"] if c["endpoint_id"] == r["endpoint_id"]]
+    assert new and r["new_cells"] == len(new)
+    # App-wide types dedupe away → the stub adds only no-autocloser per-endpoint cells.
+    assert all(c["injection_type"] in _NO_AUTOCLOSER_TYPES for c in new)
+    # And the still-pending stub cells do NOT re-open the B→C coverage gate.
+    assert coverage_saturated(after) is True
 
 
 def test_pivot_stub_dedups(coverage_file):

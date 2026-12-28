@@ -340,6 +340,16 @@ def _validate_scan_mode(payload: object) -> str:
     return "benchmark" if autonomous else "pentest"
 
 
+def _validate_operator_gated(payload: object) -> bool:
+    """True when the operator ticked 'Operator-controlled phases' in the New-scan wizard.
+
+    Holds this run at each A→B→C boundary until the operator advances (dashboard 'Advance
+    phase' button / typed steer), instead of auto-advancing on saturation. Threaded onto the
+    seed session doc and read by gates._phases_operator_gated. Default False = auto-advance.
+    """
+    return isinstance(payload, dict) and bool(payload.get("operator_gated"))
+
+
 def _write_run_start_options(
     workdir: Path,
     target: str,
@@ -420,7 +430,13 @@ def _initial_run_prompt(options_path: Path, notes_path: Path | None = None,
         f"Read the JSON start options from {options_path} and call "
         "session(action='start', options=<that JSON object>). "
         "Then call session(action='status') and continue autonomously with the next recommended "
-        "tool call until the scan is complete or genuinely blocked."
+        "tool call until the scan is complete or genuinely blocked. "
+        "Self-steering is required: BEFORE each non-trivial tool call (a scan, an exploit/injection "
+        "probe, a skill switch — not a plain status/recovery read), FIRST call "
+        "report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, "
+        "confidence, stop_condition, ...}) stating WHY you are about to act. It is non-blocking and "
+        "links the tool calls that follow to your reasoning (decision -> action -> result). Supply "
+        "only the fields you actually reasoned about — never invent them."
     )
     if notes_path is not None:
         prompt += (
@@ -934,7 +950,10 @@ def _resume_prompt() -> str:
         "Resume the agent-smith pentest run you are attached to. Call "
         "session(action='recovery') to recover your position, apply any pending operator "
         "instructions it reports FIRST, then continue with the next recommended tool call "
-        "until the scan is complete or genuinely blocked."
+        "until the scan is complete or genuinely blocked. "
+        "Before each non-trivial tool call, first record your reasoning with "
+        "report(action='decision', data={goal, hypothesis, chosen_tool, expected_signals, ...}) "
+        "— non-blocking, links the following calls to the 'why'."
     )
 
 
@@ -1278,6 +1297,7 @@ def create_run(payload: object) -> dict:
         target = codebase
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
+    operator_gated = _validate_operator_gated(payload)  # hold A→B→C until the operator advances
     # Seed the run's session with a limits block up front: the worker is supposed to
     # call session(action="start") (which sets limits), but a weak model may run a tool
     # first — and the limit check hard-reads session["limits"]. danger/thorough (and
@@ -1312,7 +1332,7 @@ def create_run(payload: object) -> dict:
             candidate, target, depth, scope or [target], out_of_scope,
             limits=seed_limits, scan_mode=scan_mode, client=client, model=model,
             workdir=str(candidate_workdir), status="starting", started=seed_started,
-            source_instance=source_instance,
+            source_instance=source_instance, operator_gated=operator_gated,
         )
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
             run_id = candidate

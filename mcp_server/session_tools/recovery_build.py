@@ -211,23 +211,32 @@ def _depth_resume_call() -> str | None:
 
 
 def _exploit_hunt_call() -> str:
-    """Phase A next-move: deep hunting; matrix may build but is not drained."""
+    """Phase A next-move: the slow, UNBOUNDED, manual deep hunt — matrix builds but is NOT drained
+    here. The scan AUTO-ADVANCES to Phase B once depth is genuinely saturated (the operator can
+    also advance early from the dashboard)."""
     return (
-        "PHASE A — DEEP EXPLOITATION. The coverage matrix may fill as you discover endpoints "
-        "(that's useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it yet — "
-        "that breadth work is Phase B and will be REFUSED here. "
-        "Hunt the high-value surface and drive every confirmed finding to its TERMINAL: "
+        "PHASE A — DEEP EXPLOITATION. This phase is UNBOUNDED: the scan AUTO-ADVANCES to Phase B "
+        "only when depth is genuinely saturated — every applicable hunt skill mined, every "
+        "high/critical driven to a terminal or a disk-backed dead-end, every foothold class "
+        "weaponized-or-dismissed, no provable bridge left (the operator can also advance early from "
+        "the dashboard). Do NOT call session(complete) to force it — there is always more surface "
+        "to test deeply, so keep hunting until depth saturates. The coverage matrix may fill as you "
+        "discover endpoints (useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it "
+        "here — that breadth cell-draining is Phase B and will be REFUSED. "
+        "Work the WHOLE high-value surface MANUALLY and deeply — every endpoint, every parameter, "
+        "every injection class — and drive every confirmed finding to its TERMINAL: "
         "chain the MANDATORY skills (RCE → /post-exploit, LLM/AI → /ai-redteam, creds/JWT → "
         "/credential-audit, structured params or generated tokens/IDs → /param-fuzz "
         "(mass-assignment → privilege escalation, token/ID entropy → predictable-value account "
-        "takeover — these are chain PRIMITIVES, not breadth checkboxes; run it in Phase A after "
-        "the injection sweep, don't defer it to Phase B), financial/stateful → /business-logic), "
-        "escalate each primitive as "
-        "far as it goes (privilege, lateral, cloud/IMDS, data access, second-order), and file "
-        "report(action='chain', ...) for every proven kill-chain. When every high/critical "
-        "finding is either driven to a terminal or has a documented dead-end (dismissed "
-        "escalation_lead), the scan AUTO-ADVANCES to Phase B (systematic coverage) — you don't "
-        "call anything to switch phases."
+        "takeover — these are chain PRIMITIVES, not breadth checkboxes), financial/stateful → "
+        "/business-logic), escalate each primitive as far as it goes (privilege, lateral, "
+        "cloud/IMDS, data access, second-order), and file report(action='chain', ...) for every "
+        "proven kill-chain. NOTE: writing off a CONFIRMED FOOTHOLD (SQLi / LFI·traversal·XXE / "
+        "cmdi / SSTI / deser / upload) as a dead-end requires PROOF you actually tried — run the "
+        "weaponization attempt (exec_sandbox, an OOB poll, the failing http/kali request) and cite "
+        "its artifact_id in the escalation_lead (escalation_leads=[{lead, status:'dismissed', "
+        "artifact_id:'<the attempt's id>'}]). A free-text 'RCE path blocked' with no attempt "
+        "artifact will NOT discharge it — weaponize or prove the dead-end."
     )
 
 
@@ -266,10 +275,15 @@ def _deep_pivot_next_call() -> str | None:
 
 
 def _concrete_next_call(target: str, tools_run: set, in_progress: list, pending_count: int,
-                        phase: str = "exploit") -> str:
+                        phase: str = "exploit", weaponize: str | None = None) -> str:
     """Return a single concrete tool call string the model should execute next — PHASE-AWARE:
     in Phase A it hands back the deep hunt (never 'burn cells'); Phase B drains the matrix;
-    Phase C composes. This is what stops compaction from resetting the model to breadth."""
+    Phase C composes. This is what stops compaction from resetting the model to breadth.
+
+    DEPTH-PRIMACY (2026-12-21): ``weaponize`` (a concrete recipe from core.weaponization when a
+    confirmed foothold is unweaponized) takes priority over the pending-cell drain in EVERY
+    phase except an explicit in-progress cell — a recovered model must escalate a confirmed
+    primitive to RCE before it falls back to coverage breadth."""
     from core.session import phases as _phases
     if in_progress:
         cell = in_progress[0]
@@ -298,6 +312,13 @@ def _concrete_next_call(target: str, tools_run: set, in_progress: list, pending_
         return f"scan(tool='spider', target='{target}')"
     if "nuclei" not in tools_run:
         return f"scan(tool='nuclei', target='{target}')"
+    # DEPTH-PRIMACY: a CONFIRMED-but-unweaponized foothold outranks both the generic Phase-A
+    # hunt and the Phase-B cell drain — escalate the primitive to RCE first, in any phase.
+    if weaponize:
+        return (
+            "WEAPONIZE the confirmed foothold before any coverage work — this is your next "
+            "action:\n" + weaponize
+        )
     # PHASE A: hunt deep, never breadth cell-burning (the matrix isn't built yet).
     if phase == _phases.EXPLOIT:
         return _exploit_hunt_call()
@@ -360,9 +381,15 @@ def _build_action_list(
     pending_escalations: list[dict],
     resume_step: str,
     unsatisfied_gates: list[dict] | None = None,
+    weaponize: str | None = None,
 ) -> list[str]:
     """Build prioritized action list for recovery."""
     actions: list[str] = []
+
+    # DEPTH-PRIMACY: a confirmed-but-unweaponized foothold is the top action — above gates,
+    # above coverage — because escalating a primitive to RCE is the deliverable breadth isn't.
+    if weaponize:
+        actions.append("WEAPONIZE a confirmed foothold to code execution — " + weaponize)
 
     # Gates are highest priority — they block completion
     for gate in (unsatisfied_gates or []):

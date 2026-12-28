@@ -48,6 +48,44 @@ _SCANNER_INFRA_NAMES = frozenset({
 # containerized MCP process can register its own via resolve_and_register_local_ips().
 _SCANNER_OWN_IPS: set[str] = set()
 
+# A self-referential IP field a target echoes back in a RESPONSE to the scanner's OWN request —
+# "your IP", client_ip, remote_addr, an X-Forwarded-For reflection, … The value is the scanner's
+# OWN egress address, which behind NAT / inside a K8s pod differs from the local-interface IP that
+# resolve_and_register_local_ips() catches (field: the pod egress 10.110.0.4, surfaced in a
+# rate-limit body's client_ip, was wrongly ingested as a pivot TARGET and wasted the pivot).
+# Bare `ip` / `ip_address` are deliberately OMITTED — they collide with audit-log listings of OTHER
+# hosts (genuine pivot targets); only strongly-self-referential keys qualify. The value capture
+# tolerates JSON/header/kv forms and takes the FIRST dotted-quad (XFF's left-most = original client).
+_SELF_IP_FIELD_RE = re.compile(
+    r"(?:your[\s_-]?ip|client[\s_-]?ip|remote[\s_-]?addr|source[\s_-]?ip|origin[\s_-]?ip|"
+    r"requester[\s_-]?ip|caller[\s_-]?ip|real[\s_-]?ip|x-real-ip|x-forwarded-for)"
+    r"['\"]?\s*[:=]\s*['\"\[\s]*"
+    r"((?:\d{1,3}\.){3}\d{1,3})",
+    re.IGNORECASE)
+
+
+def register_self_ips_from_response(text: str) -> frozenset[str]:
+    """Detect the scanner's OWN egress IP echoed in a self-referential field (client_ip / your_ip /
+    remote_addr / x-forwarded-for …) of a response to the scanner's own request, and register it
+    scanner-own so it is NEVER promoted as a pivot target.
+
+    A response that reports "your IP is X" to the requester is reporting the scanner's egress
+    address. Behind NAT or inside a K8s pod that differs from the local interface address
+    ``resolve_and_register_local_ips`` resolves (field: egress 10.110.0.4 reflected in a rate-limit
+    body, wrongly ingested as a target). Only INTERNAL egress IPs are registered — a public echo is
+    never promoted anyway. Returns the newly-registered set. Pure, fail-soft."""
+    found: set[str] = set()
+    try:
+        for m in _SELF_IP_FIELD_RE.finditer(text or ""):
+            ip = m.group(1)
+            if internal_ip(ip):
+                found.add(ip)
+    except Exception:
+        pass
+    if found:
+        register_scanner_own_ips(found)
+    return frozenset(found)
+
 
 def register_scanner_own_ips(ips) -> None:
     """Record exact scanner-own addresses (bare dotted-quads) to exclude from promotion.
@@ -113,6 +151,39 @@ def _scanner_infra_host(host: str) -> bool:
     return _scanner_infra_ip(h)
 
 
+# How an internal host was REACHED, inferred best-effort from finding/output text. Shared by the
+# knowledge-graph builder (cosmetic label on the REACHES edge) and the deep-pivot promoter (the
+# PIVOT_REACH set below gates loopback promotion). Order matters — first marker-set hit wins.
+PIVOT_MECHANISM_MARKERS = (
+    (("ssrf", "server-side request forgery", "server side request"), "ssrf"),
+    (("xxe", "xml external entity"), "xxe"),
+    (("pass-the-hash", "pass the hash", "kerberoast", "ntlm relay", "lateral", "pivot"), "lateral"),
+    (("path traversal", "local file inclusion", "lfi", "file read", "file disclosure",
+      "/etc/", "arbitrary file"), "file-disclosure"),
+    (("connection string", "reused credential", "credential reuse", "hardcoded",
+      "leaked credential", "harvested"), "cred-reuse"),
+    (("open redirect", "gopher://", "dict://", "proxied", "proxy"), "proxy"),
+    (("subdomain", "certificate transparency", "dns record", "resolves to"), "recon"),
+)
+
+# Mechanisms that constitute a genuine reach INTO the target's own trust zone (vs a 'recon' /
+# 'discovery' mention). Gates the graph's lateral-pivot chain rule (core.graph.chains) — only a
+# reach-INTO-target REACHES edge seeds a pivot chain, not a recon one. It is NOT used to promote a
+# host as a pivot-scan target: a reflected loopback is never promoted (see extract_internal_hosts).
+PIVOT_REACH_MECHANISMS = frozenset({
+    "ssrf", "xxe", "lateral", "file-disclosure", "cred-reuse", "proxy"})
+
+
+def mechanism_of(text: str) -> str:
+    """Best-effort classification of HOW an internal host was reached (ssrf / xxe / lateral /
+    file-disclosure / cred-reuse / proxy / recon), else 'discovery'. Pure, fail-soft."""
+    low = (text or "").lower()
+    for markers, label in PIVOT_MECHANISM_MARKERS:
+        if any(mk in low for mk in markers):
+            return label
+    return "discovery"
+
+
 def internal_ip(ip: str) -> bool:
     """True for an RFC1918 / loopback / link-local / CGNAT address with valid octets —
     the only IPs trusted from prose WITHOUT an asset record."""
@@ -149,10 +220,18 @@ def scannable_internal_ip(ip: str) -> bool:
 
 
 def extract_internal_hosts(text: str) -> set[str]:
-    """Internal IPs (RFC1918/loopback/link-local/CGNAT), internal/cloud DNS names, and
-    cloud-metadata endpoints named in `text`. Public dotted-quads are excluded
-    (version-number false positives). Returns BARE hosts — any ``:port`` on an IP is
-    stripped so ``10.0.0.5:5000`` and ``10.0.0.5`` collapse to one host.
+    """Internal IPs (RFC1918/link-local/CGNAT), internal/cloud DNS names, and cloud-metadata
+    endpoints named in `text`. Public dotted-quads are excluded (version-number false positives).
+    Returns BARE hosts — any ``:port`` on an IP is stripped so ``10.0.0.5:5000`` and ``10.0.0.5``
+    collapse to one host.
+
+    Loopback (127/8) is NEVER returned as a promotable host. A reflected ``127.0.0.1`` is almost
+    always the scanner's/target's own localhost OR an echo of the agent's own injected probe (e.g. an
+    ``http://127.0.0.1:80`` SSRF payload reflected back in a debug dump — which also trips the
+    pivot-mechanism word "ssrf", the exact false positive that promoted loopback as a phantom pivot
+    host), and the target's loopback is not reachable/scannable from outside anyway, so promoting it
+    only ever dead-ends. A genuine SSRF-to-localhost reach is still captured as an SSRF *finding* and
+    as the knowledge-graph REACHES edge (via mechanism_of) — just not as a pivot-scan target.
     """
     if not text:
         return set()
@@ -160,7 +239,7 @@ def extract_internal_hosts(text: str) -> set[str]:
     out: set = set()
     for mo in _IP_RE.finditer(text):
         tok = mo.group(0).lower().rstrip(".")
-        if scannable_internal_ip(tok):             # excludes loopback/link-local (not pivot targets)
+        if scannable_internal_ip(tok):             # loopback / link-local / scanner-fabric excluded
             out.add(tok.split(":", 1)[0])          # drop :port → bare IP
     out |= {mo.group(0).lower().rstrip(".") for mo in _INTERNAL_NAME_RE.finditer(text)}
     # Cloud/k8s metadata hosts nest as substrings (kubernetes.default ⊂ …svc ⊂ …cluster.local);
