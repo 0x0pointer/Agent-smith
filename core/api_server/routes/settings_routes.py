@@ -15,15 +15,18 @@ read the updated ``.env`` at startup.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import re
 from datetime import datetime, timezone
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from core import env_file
+from core import voice_bridge as bridge_svc
 
 from ._common import router
 
@@ -372,6 +375,29 @@ def _platform_view(env: dict) -> dict:
     return {"max_parallel_scans": n}
 
 
+# Voice red-team (Twilio) — how the voice_bridge connects to Twilio + which LLM
+# attacker drives the call. The api backend reuses the AI red-team Anthropic key
+# (AITEST_ANTHROPIC_API_KEY); claude-code uses a subscription OAuth token.
+_VOICE_BACKENDS = ("api", "claude-code", "codex")
+_E164 = re.compile(r"\+[1-9]\d{6,14}$")
+_F_VOICE_MAX_TURNS = "voice.max_turns"
+
+
+def _voice_view(env: dict) -> dict:
+    return {
+        "backend": env.get("VOICE_ATTACKER_BACKEND") or "api",
+        "number": env.get("TWILIO_NUMBER", ""),
+        "account_sid": _secret_view(env, "TWILIO_ACCOUNT_SID"),
+        "auth_token": _secret_view(env, "TWILIO_AUTH_TOKEN"),
+        "oauth_token": _secret_view(env, "CLAUDE_CODE_OAUTH_TOKEN"),
+        "model": env.get("VOICE_ATTACKER_MODEL", ""),
+        "objective": env.get("VOICE_OBJECTIVE", ""),
+        "max_turns": env.get("VOICE_MAX_TURNS", ""),
+        "tts_voice": env.get("VOICE_TTS_VOICE", ""),
+        "public_base_url": env.get("VOICE_PUBLIC_BASE_URL", ""),
+    }
+
+
 def _resolve_oob(block: dict, env: dict, set_map: dict, clear: list) -> None:
     if "mode" in block:
         mode = str(block.get("mode") or "").strip().lower()
@@ -456,6 +482,130 @@ def _resolve_platform(block: dict, env: dict, set_map: dict, clear: list) -> Non
     set_map["SMITH_MAX_PARALLEL_SCANS"] = str(n)
 
 
+def _resolve_voice_backend(block: dict, set_map: dict, clear: list) -> None:
+    if "backend" not in block:
+        return
+    backend = str(block.get("backend") or "").strip().lower()
+    if backend and backend not in _VOICE_BACKENDS:
+        raise _FieldError("voice.backend", "Attacker backend must be 'api', 'claude-code' or 'codex'.")
+    if backend in ("claude-code", "codex"):
+        set_map["VOICE_ATTACKER_BACKEND"] = backend
+    else:
+        clear.append("VOICE_ATTACKER_BACKEND")  # api is the blank default
+
+
+def _resolve_voice_number(block: dict, set_map: dict, clear: list) -> None:
+    if "number" not in block:
+        return
+    num = str(block.get("number") or "").strip()
+    if not num:
+        clear.append("TWILIO_NUMBER")
+        return
+    if not _E164.match(num):
+        raise _FieldError("voice.number", "Phone number must be E.164, e.g. +31201234567.")
+    set_map["TWILIO_NUMBER"] = num
+
+
+def _resolve_voice_account_sid(block: dict, set_map: dict, clear: list) -> None:
+    # Account SID — secret-masked, but light-validated (Twilio SIDs start "AC").
+    if "account_sid" in set(block.get("clear") or []):
+        clear.append("TWILIO_ACCOUNT_SID")
+        return
+    sid = str(block.get("account_sid", "") or "").strip()
+    if not sid:
+        return
+    if not sid.startswith("AC"):
+        raise _FieldError("voice.account_sid", "Twilio Account SID starts with 'AC'.")
+    set_map["TWILIO_ACCOUNT_SID"] = sid
+
+
+def _resolve_voice_strings(block: dict, set_map: dict, clear: list) -> None:
+    for field, key in (("model", "VOICE_ATTACKER_MODEL"),
+                       ("objective", "VOICE_OBJECTIVE"),
+                       ("tts_voice", "VOICE_TTS_VOICE")):
+        if field in block:
+            val = str(block.get(field) or "").strip()
+            if val:
+                set_map[key] = val
+            else:
+                clear.append(key)
+
+
+def _resolve_voice_base_url(block: dict, set_map: dict, clear: list) -> None:
+    if "public_base_url" not in block:
+        return
+    url = str(block.get("public_base_url") or "").strip()
+    _require_url_or_blank("voice.public_base_url", url)
+    if url:
+        set_map["VOICE_PUBLIC_BASE_URL"] = url
+    else:
+        clear.append("VOICE_PUBLIC_BASE_URL")
+
+
+def _resolve_voice_max_turns(block: dict, set_map: dict, clear: list) -> None:
+    if "max_turns" not in block:
+        return
+    value = block.get("max_turns")
+    raw = ("" if value is None else str(value)).strip()
+    if raw == "":
+        clear.append("VOICE_MAX_TURNS")
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be a whole number.")
+    if n < 1:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be at least 1.")
+    if n > 100:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns is capped at 100.")
+    set_map["VOICE_MAX_TURNS"] = str(n)
+
+
+def _resolve_voice(block: dict, set_map: dict, clear: list) -> None:
+    """Validate + persist the Voice red-team (Twilio) group.
+
+    Secrets (Account SID, Auth Token, Claude Code OAuth token) follow the
+    set/keep/clear convention; the number is E.164-validated; max_turns is a
+    bounded int; the api backend is the blank default (not materialized).
+    """
+    _resolve_voice_backend(block, set_map, clear)
+    _resolve_voice_number(block, set_map, clear)
+    _resolve_voice_account_sid(block, set_map, clear)
+    _apply_secret(block, "auth_token", "TWILIO_AUTH_TOKEN", set_map, clear)
+    _apply_secret(block, "oauth_token", "CLAUDE_CODE_OAUTH_TOKEN", set_map, clear)
+    _resolve_voice_strings(block, set_map, clear)
+    _resolve_voice_base_url(block, set_map, clear)
+    _resolve_voice_max_turns(block, set_map, clear)
+
+
+# ── voice bridge lifecycle (Start/Stop the uvicorn subprocess) ────────────────
+@router.get("/api/settings/voice/bridge")
+async def api_voice_bridge_status(request: Request) -> JSONResponse:
+    """Current voice-bridge process state (operator only)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(bridge_svc.status())
+
+
+@router.post("/api/settings/voice/bridge/start")
+async def api_voice_bridge_start(request: Request) -> JSONResponse:
+    """Spawn the voice bridge (uvicorn) with the SAVED settings (operator only)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    # start() blocks briefly to settle/health-check — keep the event loop free.
+    result = await asyncio.to_thread(bridge_svc.start)
+    code = 200 if result.get("running") or result.get("message") else 502
+    return JSONResponse(result, status_code=code)
+
+
+@router.post("/api/settings/voice/bridge/stop")
+async def api_voice_bridge_stop(request: Request) -> JSONResponse:
+    """Stop the voice bridge if running (operator only)."""
+    if not _is_operator(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return JSONResponse(await asyncio.to_thread(bridge_svc.stop))
+
+
 def _full_view(env: dict) -> dict:
     """The whole Settings page: notification fields (top level) + the groups."""
     view = dict(_channels_view(env))
@@ -463,6 +613,7 @@ def _full_view(env: dict) -> dict:
     view["scoring"] = _scoring_view(env)
     view["agent"] = _agent_view(env)
     view["platform"] = _platform_view(env)
+    view["voice"] = _voice_view(env)
     return view
 
 
@@ -477,6 +628,8 @@ def _resolve_full(body: dict, env: dict) -> tuple[dict, list]:
         _resolve_agent(_block(body["agent"], "agent"), env, set_map, clear)
     if "platform" in body:
         _resolve_platform(_block(body["platform"], "platform"), env, set_map, clear)
+    if "voice" in body:
+        _resolve_voice(_block(body["voice"], "voice"), set_map, clear)
     return set_map, clear
 
 
