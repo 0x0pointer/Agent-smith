@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from core.adjunction.gate import (
     ADJUDICATION_SEVERITIES,
+    TRIAGE_SEVERITIES,
     adjudication_blockers,
     pending_findings,
 )
@@ -45,6 +46,7 @@ from core.adjunction.verdict import (
 
 __all__ = [
     "ADJUDICATION_SEVERITIES",
+    "TRIAGE_SEVERITIES",
     "adjudication_blockers",
     "pending_findings",
     "is_adjudicated",
