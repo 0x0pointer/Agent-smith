@@ -341,7 +341,11 @@ async def ssrf_scan(foothold: Foothold, hosts, ports=None, *, sender, timeout_s:
 
 def _ssrf_mapping(host: str, port) -> dict:
     target = f"{host}:{port}"
-    return {"HOST": host, "PORT": str(port), "TARGET": target, "URL": f"http://{target}/"}
+    # NOSONAR S5332 — intentional: this is the default SSRF probe URL the engine makes the
+    # TARGET fetch against an INTERNAL service; the http:// scheme is part of the attack payload,
+    # not an insecure transport choice of ours. Internal services are overwhelmingly plain HTTP
+    # and callers override {{URL}} as needed.
+    return {"HOST": host, "PORT": str(port), "TARGET": target, "URL": f"http://{target}/"}  # NOSONAR S5332
 
 
 # ── Class 1: reverse SOCKS tunnel command generators ────────────────────────────────
