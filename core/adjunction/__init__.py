@@ -37,7 +37,11 @@ from core.adjunction.rubric import (
     severity_rank,
     validate_severity_vs_impact,
 )
-from core.adjunction.verdict import coerce_adjudication, is_adjudicated
+from core.adjunction.verdict import (
+    coerce_adjudication,
+    is_adjudicated,
+    verification_from_adjudication,
+)
 
 __all__ = [
     "ADJUDICATION_SEVERITIES",
@@ -45,6 +49,7 @@ __all__ = [
     "pending_findings",
     "is_adjudicated",
     "coerce_adjudication",
+    "verification_from_adjudication",
     "ANTI_PATTERNS",
     "PRINCIPLES",
     "RUBRIC",

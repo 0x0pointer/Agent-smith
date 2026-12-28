@@ -84,7 +84,22 @@
   };
   // Counts as "confirmed" in the summary line.
   const VS_CONFIRMED = new Set(['confirmed_dynamic', 'new_dynamic_finding', 'code_confirmed']);
+  // Verification label for a finding. Prefer the stored verification_status
+  // (written by the backend when an adjudication verdict is recorded); fall
+  // back to deriving it from the adjudication object so already-triaged findings
+  // from a run that predates the backend wiring still light up. Mirrors
+  // core/adjunction/verdict.py::verification_from_adjudication.
+  function deriveVerification(f) {
+    if (f && f.verification_status) return f.verification_status;
+    const adj = f && f.adjudication;
+    if (adj && String(adj.rationale || '').trim()) {
+      if (adj.reproducible === false) return 'not_confirmed';
+      return (Array.isArray(f.trace) && f.trace.length) ? 'code_confirmed' : 'confirmed_dynamic';
+    }
+    return 'unverified';
+  }
   window.VS_LABELS = VS_LABELS; window.VS_HELP = VS_HELP; window.VS_CONFIRMED = VS_CONFIRMED;
+  window.deriveVerification = deriveVerification;
 
   function renderStats(findings) {
     const c = { all: findings.length, critical:0, high:0, medium:0, low:0, info:0 };
@@ -116,7 +131,7 @@
     const vc = {};
     const vsKeys = Object.keys(VS_ORDER);
     vsKeys.forEach(k => { vc[k] = 0; });
-    findings.forEach(f => { if (vc[f.verification_status] !== undefined) vc[f.verification_status]++; });
+    findings.forEach(f => { const v = deriveVerification(f); if (vc[v] !== undefined) vc[v]++; });
     document.getElementById('vstats').innerHTML =
       `<span class="vstat-label" title="How sure are we? See the legend below.">Verification</span>` +
       [['all', 'ALL ' + findings.length]].concat(vsKeys.filter(k => vc[k] > 0).map(k => [k, VS_LABELS[k] + ' ' + vc[k]])).map(([k, label]) =>
@@ -194,7 +209,7 @@
 
   function _fxCompare(a, b) {
     const sev = (_SEV_IDX[a.severity] ?? 9) - (_SEV_IDX[b.severity] ?? 9);
-    const ver = (VS_ORDER[a.verification_status] ?? 9) - (VS_ORDER[b.verification_status] ?? 9);
+    const ver = (VS_ORDER[deriveVerification(a)] ?? 9) - (VS_ORDER[deriveVerification(b)] ?? 9);
     const age = new Date(b.timestamp) - new Date(a.timestamp);
     if (_fxView.sort === 'newest')   return age || sev;
     if (_fxView.sort === 'severity') return sev || ver || age;
@@ -203,7 +218,7 @@
 
   function renderFindingsTable(findings) {
     let filtered = filter === 'all' ? findings : findings.filter(f => f.severity === filter);
-    if (vfilter !== 'all') filtered = filtered.filter(f => f.verification_status === vfilter);
+    if (vfilter !== 'all') filtered = filtered.filter(f => deriveVerification(f) === vfilter);
 
     const wrap = document.getElementById('findings-wrap');
     if (!filtered.length) {
@@ -259,7 +274,7 @@
   // Compact finding tile — the whole tile is a same-tab link to the dossier.
   function tileHTML(f) {
     const isNew = freshIds.has(f.id);
-    const vs    = f.verification_status || 'unverified';
+    const vs    = deriveVerification(f);
     const ts    = new Date(f.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const newBadge = isNew ? '<span class="new-badge">NEW</span>' : '';
     const fpBadge  = f.status === 'false_positive'
@@ -300,7 +315,7 @@
   }
   function tableRowHTML(f) {
     const isNew = freshIds.has(f.id);
-    const vs    = f.verification_status || 'unverified';
+    const vs    = deriveVerification(f);
     const ts    = new Date(f.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     const ep    = findingEndpoint(f);
     const newBadge = isNew ? '<span class="new-badge">NEW</span>' : '';
@@ -372,7 +387,7 @@
     const triagedBadge = f.adjudication?.rationale
       ? `<span class="triaged-badge" title="Senior-reviewed: ${esc(f.adjudication.rationale)}">⚖ Triaged</span>`
       : '';
-    const vs = f.verification_status || 'unverified';
+    const vs = deriveVerification(f);
     const vsBadge = `<span class="vbadge vbadge-${vs}" title="${esc(VS_HELP[vs] || vs.replace(/_/g,' '))}">${VS_LABELS[vs] || vs}</span>`;
     const ghBtn = f.gh_issue
       ? `<button class="copy-gh-btn" data-id="${esc(f.id)}" onclick="copyGhIssue(this,this.dataset.id)" title="Copy GitHub issue">

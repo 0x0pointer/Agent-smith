@@ -332,6 +332,16 @@ async def update_finding(finding_id: str, run_id: str | None = None, **fields) -
         for entry in data["findings"]:
             if entry.get("id") == finding_id:
                 entry.update(updates)
+                # A stored adjudication verdict drives the dashboard's
+                # "Verification" label (verification_status) — derive it from the
+                # MERGED entry so a trace[] supplied either in this update or
+                # earlier is seen. Keeps the overview in step with triage instead
+                # of leaving every finding stuck at 'unverified'.
+                if "adjudication" in updates:
+                    from core.adjunction import verification_from_adjudication
+                    vs = verification_from_adjudication(entry, entry.get("adjudication"))
+                    if vs:
+                        entry["verification_status"] = vs
                 _save_for_run(data, run_id)
                 return True
     return False

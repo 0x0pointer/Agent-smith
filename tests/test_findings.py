@@ -466,3 +466,61 @@ async def test_update_finding_business_impact(findings_file):
     assert ok
     data = json.loads(findings_file.read_text())
     assert data["findings"][0]["business_impact"] == "Exposes all user profiles to unauthenticated access."
+
+
+@pytest.mark.asyncio
+async def test_update_finding_sets_verification_status_from_adjudication(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="high", target="http://example.com",
+        description="d", evidence="e",
+    )
+    ok = await core.findings.update_finding(
+        entry["id"],
+        adjudication={"reproducible": True, "rationale": "reproduced", "artifact_id": "a1"},
+    )
+    assert ok
+    data = json.loads(findings_file.read_text())
+    assert data["findings"][0]["verification_status"] == "confirmed_dynamic"
+
+
+@pytest.mark.asyncio
+async def test_update_finding_verification_code_confirmed_with_trace(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="high", target="http://example.com",
+        description="d", evidence="e",
+        trace=[{"kind": "entrypoint"}, {"kind": "sink"}],
+    )
+    ok = await core.findings.update_finding(
+        entry["id"],
+        adjudication={"reproducible": True, "rationale": "proven in source", "artifact_id": "a1"},
+    )
+    assert ok
+    data = json.loads(findings_file.read_text())
+    assert data["findings"][0]["verification_status"] == "code_confirmed"
+
+
+@pytest.mark.asyncio
+async def test_update_finding_verification_not_confirmed_when_not_reproducible(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="high", target="http://example.com",
+        description="d", evidence="e",
+    )
+    ok = await core.findings.update_finding(
+        entry["id"],
+        adjudication={"reproducible": False, "rationale": "could not reproduce"},
+    )
+    assert ok
+    data = json.loads(findings_file.read_text())
+    assert data["findings"][0]["verification_status"] == "not_confirmed"
+
+
+@pytest.mark.asyncio
+async def test_update_finding_without_adjudication_leaves_verification_unset(findings_file):
+    entry = await core.findings.add_finding(
+        title="SQLi", severity="high", target="http://example.com",
+        description="d", evidence="e",
+    )
+    ok = await core.findings.update_finding(entry["id"], gh_issue="#1")
+    assert ok
+    data = json.loads(findings_file.read_text())
+    assert "verification_status" not in data["findings"][0]

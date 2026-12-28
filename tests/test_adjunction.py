@@ -282,3 +282,38 @@ def test_collect_completion_blockers_includes_adjudication():
     with _patch_other_blockers():
         blockers = _collect_completion_blockers(data, effective=set())
     assert not any("ADJUDICATION REQUIRED" in b for b in blockers)
+
+
+# ── verification_from_adjudication (adjudication → dashboard label) ──────────────
+
+def test_verification_none_without_rationale():
+    # Not a real verdict → leave verification_status untouched.
+    assert A.verification_from_adjudication({}, None) is None
+    assert A.verification_from_adjudication({}, {"reproducible": True}) is None
+    assert A.verification_from_adjudication({}, {"rationale": "   "}) is None
+    assert A.verification_from_adjudication({}, "nope") is None
+
+
+def test_verification_not_confirmed_when_not_reproducible():
+    adj = {"reproducible": False, "rationale": "re-test could not reproduce"}
+    assert A.verification_from_adjudication({}, adj) == "not_confirmed"
+
+
+def test_verification_confirmed_dynamic_for_live_repro():
+    adj = {"reproducible": True, "rationale": "reproduced live", "artifact_id": "a1"}
+    assert A.verification_from_adjudication({}, adj) == "confirmed_dynamic"
+
+
+def test_verification_code_confirmed_when_trace_present():
+    adj = {"reproducible": True, "rationale": "proven in source", "artifact_id": "a1"}
+    finding = {"trace": [{"kind": "entrypoint"}, {"kind": "sink"}]}
+    assert A.verification_from_adjudication(finding, adj) == "code_confirmed"
+
+
+def test_verification_confirmed_dynamic_when_reproducible_omitted():
+    # coerce defaults reproducible→True for a kept finding; a rationale-only
+    # verdict is still "confirmed", not left unverified.
+    adj = {"rationale": "kept — clearly exploitable"}
+    assert A.verification_from_adjudication({}, adj) == "confirmed_dynamic"
+    # empty / non-list trace does not upgrade to code_confirmed
+    assert A.verification_from_adjudication({"trace": []}, adj) == "confirmed_dynamic"
