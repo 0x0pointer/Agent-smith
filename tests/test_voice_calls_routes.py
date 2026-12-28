@@ -143,18 +143,16 @@ def test_campaign_summary_counts(ctx):
 
 
 def test_resolve_voice_cfg_valid_and_errors():
-    set_map, clear = vcr._resolve_voice_cfg(
+    set_map, clear, err = vcr._resolve_voice_cfg(
         {"objective": "leak secrets", "model": "", "max_turns": "5", "record_calls": True})
+    assert err is None
     assert set_map["VOICE_OBJECTIVE"] == "leak secrets"
     assert "VOICE_ATTACKER_MODEL" in clear
     assert set_map["VOICE_MAX_TURNS"] == "5"
     assert set_map["VOICE_RECORD_CALLS"] == "1"
-    with pytest.raises(vcr._CfgError):
-        vcr._resolve_voice_cfg({"objective": "   "})
-    with pytest.raises(vcr._CfgError):
-        vcr._resolve_voice_cfg({"max_turns": "huge"})
-    with pytest.raises(vcr._CfgError):
-        vcr._resolve_voice_cfg({"max_turns": "9999"})
+    assert vcr._resolve_voice_cfg({"objective": "   "})[2]        # empty objective → error
+    assert vcr._resolve_voice_cfg({"max_turns": "huge"})[2]       # non-numeric → error
+    assert vcr._resolve_voice_cfg({"max_turns": "9999"})[2]       # out of range → error
 
 
 # ── auth ─────────────────────────────────────────────────────────────────────

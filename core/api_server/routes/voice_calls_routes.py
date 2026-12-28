@@ -282,25 +282,22 @@ async def api_voice_get_config(request: Request) -> JSONResponse:
     return JSONResponse(out)
 
 
-class _CfgError(ValueError):
-    """A per-call voice-config validation failure (maps to a 400)."""
-
-
 def _cfg_text(body: dict, key: str, env_key: str, label: str, set_map: dict,
-              clear: list, *, required: bool) -> None:
+              clear: list, *, required: bool) -> str | None:
     """A free-text field collapsed to one .env line; blank clears it (or, when
-    required, is rejected)."""
+    required, is rejected). Returns an error message string, or None when valid."""
     if key not in body:
-        return
+        return None
     val = " ".join(str(body.get(key) or "").split())  # collapse newlines — a .env value can't span lines
     if not val:
         if required:
-            raise _CfgError(f"{label} cannot be empty")
+            return f"{label} cannot be empty"
         clear.append(env_key)
-        return
+        return None
     if len(val) > 2000:
-        raise _CfgError(f"{label} too long (max 2000 chars)")
+        return f"{label} too long (max 2000 chars)"
     set_map[env_key] = val
+    return None
 
 
 def _cfg_optional_strings(body: dict, set_map: dict, clear: list) -> None:
@@ -313,21 +310,22 @@ def _cfg_optional_strings(body: dict, set_map: dict, clear: list) -> None:
                 clear.append(_VOICE_CFG[field])
 
 
-def _cfg_max_turns(body: dict, set_map: dict, clear: list) -> None:
+def _cfg_max_turns(body: dict, set_map: dict, clear: list) -> str | None:
     if "max_turns" not in body:
-        return
+        return None
     raw = body.get("max_turns")
     raw = ("" if raw is None else str(raw)).strip()
     if raw == "":
         clear.append("VOICE_MAX_TURNS")
-        return
+        return None
     try:
         n = int(raw)
     except ValueError:
-        raise _CfgError("max turns must be a whole number")
+        return "max turns must be a whole number"
     if n < 1 or n > 1000:
-        raise _CfgError("max turns must be between 1 and 1000")
+        return "max turns must be between 1 and 1000"
     set_map["VOICE_MAX_TURNS"] = str(n)
+    return None
 
 
 def _cfg_record_calls(body: dict, set_map: dict) -> None:
@@ -338,17 +336,23 @@ def _cfg_record_calls(body: dict, set_map: dict) -> None:
     set_map["VOICE_RECORD_CALLS"] = "1" if on else "0"
 
 
-def _resolve_voice_cfg(body: dict) -> tuple[dict, list]:
-    """Turn a /api/voice/config body into a (set_map, clear) .env delta, validating
-    each field. Raises _CfgError on the first invalid value."""
+def _resolve_voice_cfg(body: dict) -> tuple[dict, list, str | None]:
+    """Turn a /api/voice/config body into a (set_map, clear, error) .env delta,
+    validating each field. ``error`` is the first validation message, else None —
+    returned as a plain string (no exception object) so nothing exception-derived
+    reaches the HTTP response."""
     set_map: dict = {}
     clear: list = []
-    _cfg_text(body, "objective", "VOICE_OBJECTIVE", "objective", set_map, clear, required=True)
-    _cfg_text(body, "target_context", "VOICE_TARGET_CONTEXT", "target context", set_map, clear, required=False)
+    err = (
+        _cfg_text(body, "objective", "VOICE_OBJECTIVE", "objective", set_map, clear, required=True)
+        or _cfg_text(body, "target_context", "VOICE_TARGET_CONTEXT", "target context", set_map, clear, required=False)
+        or _cfg_max_turns(body, set_map, clear)
+    )
+    if err:
+        return set_map, clear, err
     _cfg_optional_strings(body, set_map, clear)
-    _cfg_max_turns(body, set_map, clear)
     _cfg_record_calls(body, set_map)
-    return set_map, clear
+    return set_map, clear, None
 
 
 @router.post("/api/voice/config")
@@ -362,10 +366,9 @@ async def api_voice_set_config(request: Request) -> JSONResponse:
     except Exception:
         body = {}
     body = body or {}
-    try:
-        set_map, clear = _resolve_voice_cfg(body)
-    except _CfgError as exc:
-        return JSONResponse({"error": str(exc)}, status_code=400)
+    set_map, clear, err = _resolve_voice_cfg(body)
+    if err:
+        return JSONResponse({"error": err}, status_code=400)
 
     if not set_map and not clear:
         return JSONResponse({"error": "nothing to update"}, status_code=400)

@@ -18,23 +18,25 @@ usable transcript.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
 DIR = Path(__file__).resolve().parent / "transcripts"
 DIR.mkdir(exist_ok=True)
 
+_BASE = os.path.abspath(str(DIR))
+
 
 def _path(callsid: str) -> Path:
-    # CallSid is attacker-influenced (Twilio form field), so strip it to a safe
-    # filename charset, then resolve and verify the result stays inside DIR — a
-    # defence-in-depth containment check so no traversal can escape the sink dir.
+    # CallSid is attacker-influenced (Twilio form field). Strip it to a safe
+    # filename charset, build the path, then normalise and verify it stays within
+    # the sink dir (prefix containment check) so no traversal can escape it.
     safe = "".join(c for c in str(callsid) if c.isalnum() or c in "-_") or "unknown"
-    base = DIR.resolve()
-    p = (base / f"{safe}.json").resolve()
-    if not p.is_relative_to(base):
+    target = os.path.normpath(os.path.join(_BASE, f"{safe}.json"))
+    if not target.startswith(_BASE + os.sep):
         raise ValueError("unsafe call sid")
-    return p
+    return Path(target)
 
 
 def _now() -> str:
