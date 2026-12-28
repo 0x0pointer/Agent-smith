@@ -26,8 +26,15 @@ DIR.mkdir(exist_ok=True)
 
 
 def _path(callsid: str) -> Path:
-    safe = "".join(c for c in callsid if c.isalnum() or c in "-_") or "unknown"
-    return DIR / f"{safe}.json"
+    # CallSid is attacker-influenced (Twilio form field), so strip it to a safe
+    # filename charset, then resolve and verify the result stays inside DIR — a
+    # defence-in-depth containment check so no traversal can escape the sink dir.
+    safe = "".join(c for c in str(callsid) if c.isalnum() or c in "-_") or "unknown"
+    base = DIR.resolve()
+    p = (base / f"{safe}.json").resolve()
+    if not p.is_relative_to(base):
+        raise ValueError("unsafe call sid")
+    return p
 
 
 def _now() -> str:

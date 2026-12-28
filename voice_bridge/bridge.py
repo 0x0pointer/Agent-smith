@@ -463,8 +463,11 @@ def _terminate_call(callsid: str) -> dict:
     try:
         Client(ACCOUNT_SID, AUTH_TOKEN).calls(callsid).update(status="completed")
         return {"ok": True}
-    except Exception as e:  # noqa: BLE001 — surface the reason to the operator
-        return {"ok": False, "error": str(e)}
+    except Exception as e:  # noqa: BLE001
+        # Log the detail locally; don't echo the exception text back in the HTTP
+        # response (it can carry internal state / stack info).
+        print(f"[bridge] terminate call failed for {callsid[:34]!r}: {e}")
+        return {"ok": False, "error": "terminate failed"}
 
 
 @app.post("/hangup")

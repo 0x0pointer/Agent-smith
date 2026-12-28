@@ -380,6 +380,7 @@ def _platform_view(env: dict) -> dict:
 # (AITEST_ANTHROPIC_API_KEY); claude-code uses a subscription OAuth token.
 _VOICE_BACKENDS = ("api", "claude-code", "codex")
 _E164 = re.compile(r"\+[1-9]\d{6,14}$")
+_F_VOICE_MAX_TURNS = "voice.max_turns"
 
 
 def _voice_view(env: dict) -> dict:
@@ -481,44 +482,44 @@ def _resolve_platform(block: dict, env: dict, set_map: dict, clear: list) -> Non
     set_map["SMITH_MAX_PARALLEL_SCANS"] = str(n)
 
 
-def _resolve_voice(block: dict, env: dict, set_map: dict, clear: list) -> None:
-    """Validate + persist the Voice red-team (Twilio) group.
+def _resolve_voice_backend(block: dict, set_map: dict, clear: list) -> None:
+    if "backend" not in block:
+        return
+    backend = str(block.get("backend") or "").strip().lower()
+    if backend and backend not in _VOICE_BACKENDS:
+        raise _FieldError("voice.backend", "Attacker backend must be 'api', 'claude-code' or 'codex'.")
+    if backend in ("claude-code", "codex"):
+        set_map["VOICE_ATTACKER_BACKEND"] = backend
+    else:
+        clear.append("VOICE_ATTACKER_BACKEND")  # api is the blank default
 
-    Secrets (Account SID, Auth Token, Claude Code OAuth token) follow the
-    set/keep/clear convention; the number is E.164-validated; max_turns is a
-    bounded int; the api backend is the blank default (not materialized).
-    """
-    if "backend" in block:
-        backend = str(block.get("backend") or "").strip().lower()
-        if backend and backend not in _VOICE_BACKENDS:
-            raise _FieldError("voice.backend", "Attacker backend must be 'api', 'claude-code' or 'codex'.")
-        if backend in ("claude-code", "codex"):
-            set_map["VOICE_ATTACKER_BACKEND"] = backend
-        else:
-            clear.append("VOICE_ATTACKER_BACKEND")  # api is the blank default
 
-    if "number" in block:
-        num = str(block.get("number") or "").strip()
-        if num:
-            if not _E164.match(num):
-                raise _FieldError("voice.number", "Phone number must be E.164, e.g. +31201234567.")
-            set_map["TWILIO_NUMBER"] = num
-        else:
-            clear.append("TWILIO_NUMBER")
+def _resolve_voice_number(block: dict, set_map: dict, clear: list) -> None:
+    if "number" not in block:
+        return
+    num = str(block.get("number") or "").strip()
+    if not num:
+        clear.append("TWILIO_NUMBER")
+        return
+    if not _E164.match(num):
+        raise _FieldError("voice.number", "Phone number must be E.164, e.g. +31201234567.")
+    set_map["TWILIO_NUMBER"] = num
 
+
+def _resolve_voice_account_sid(block: dict, set_map: dict, clear: list) -> None:
     # Account SID — secret-masked, but light-validated (Twilio SIDs start "AC").
     if "account_sid" in set(block.get("clear") or []):
         clear.append("TWILIO_ACCOUNT_SID")
-    else:
-        sid = str(block.get("account_sid", "") or "").strip()
-        if sid:
-            if not sid.startswith("AC"):
-                raise _FieldError("voice.account_sid", "Twilio Account SID starts with 'AC'.")
-            set_map["TWILIO_ACCOUNT_SID"] = sid
+        return
+    sid = str(block.get("account_sid", "") or "").strip()
+    if not sid:
+        return
+    if not sid.startswith("AC"):
+        raise _FieldError("voice.account_sid", "Twilio Account SID starts with 'AC'.")
+    set_map["TWILIO_ACCOUNT_SID"] = sid
 
-    _apply_secret(block, "auth_token", "TWILIO_AUTH_TOKEN", set_map, clear)
-    _apply_secret(block, "oauth_token", "CLAUDE_CODE_OAUTH_TOKEN", set_map, clear)
 
+def _resolve_voice_strings(block: dict, set_map: dict, clear: list) -> None:
     for field, key in (("model", "VOICE_ATTACKER_MODEL"),
                        ("objective", "VOICE_OBJECTIVE"),
                        ("tts_voice", "VOICE_TTS_VOICE")):
@@ -529,29 +530,52 @@ def _resolve_voice(block: dict, env: dict, set_map: dict, clear: list) -> None:
             else:
                 clear.append(key)
 
-    if "public_base_url" in block:
-        url = str(block.get("public_base_url") or "").strip()
-        _require_url_or_blank("voice.public_base_url", url)
-        if url:
-            set_map["VOICE_PUBLIC_BASE_URL"] = url
-        else:
-            clear.append("VOICE_PUBLIC_BASE_URL")
 
-    if "max_turns" in block:
-        value = block.get("max_turns")
-        raw = ("" if value is None else str(value)).strip()
-        if raw == "":
-            clear.append("VOICE_MAX_TURNS")
-        else:
-            try:
-                n = int(raw)
-            except ValueError:
-                raise _FieldError("voice.max_turns", "Max turns must be a whole number.")
-            if n < 1:
-                raise _FieldError("voice.max_turns", "Max turns must be at least 1.")
-            if n > 100:
-                raise _FieldError("voice.max_turns", "Max turns is capped at 100.")
-            set_map["VOICE_MAX_TURNS"] = str(n)
+def _resolve_voice_base_url(block: dict, set_map: dict, clear: list) -> None:
+    if "public_base_url" not in block:
+        return
+    url = str(block.get("public_base_url") or "").strip()
+    _require_url_or_blank("voice.public_base_url", url)
+    if url:
+        set_map["VOICE_PUBLIC_BASE_URL"] = url
+    else:
+        clear.append("VOICE_PUBLIC_BASE_URL")
+
+
+def _resolve_voice_max_turns(block: dict, set_map: dict, clear: list) -> None:
+    if "max_turns" not in block:
+        return
+    value = block.get("max_turns")
+    raw = ("" if value is None else str(value)).strip()
+    if raw == "":
+        clear.append("VOICE_MAX_TURNS")
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be a whole number.")
+    if n < 1:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be at least 1.")
+    if n > 100:
+        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns is capped at 100.")
+    set_map["VOICE_MAX_TURNS"] = str(n)
+
+
+def _resolve_voice(block: dict, set_map: dict, clear: list) -> None:
+    """Validate + persist the Voice red-team (Twilio) group.
+
+    Secrets (Account SID, Auth Token, Claude Code OAuth token) follow the
+    set/keep/clear convention; the number is E.164-validated; max_turns is a
+    bounded int; the api backend is the blank default (not materialized).
+    """
+    _resolve_voice_backend(block, set_map, clear)
+    _resolve_voice_number(block, set_map, clear)
+    _resolve_voice_account_sid(block, set_map, clear)
+    _apply_secret(block, "auth_token", "TWILIO_AUTH_TOKEN", set_map, clear)
+    _apply_secret(block, "oauth_token", "CLAUDE_CODE_OAUTH_TOKEN", set_map, clear)
+    _resolve_voice_strings(block, set_map, clear)
+    _resolve_voice_base_url(block, set_map, clear)
+    _resolve_voice_max_turns(block, set_map, clear)
 
 
 # ── voice bridge lifecycle (Start/Stop the uvicorn subprocess) ────────────────
@@ -605,7 +629,7 @@ def _resolve_full(body: dict, env: dict) -> tuple[dict, list]:
     if "platform" in body:
         _resolve_platform(_block(body["platform"], "platform"), env, set_map, clear)
     if "voice" in body:
-        _resolve_voice(_block(body["voice"], "voice"), env, set_map, clear)
+        _resolve_voice(_block(body["voice"], "voice"), set_map, clear)
     return set_map, clear
 
 

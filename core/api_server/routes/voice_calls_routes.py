@@ -14,6 +14,7 @@ in-memory state. ``core.voice_bridge.status()`` supplies the live bridge-health 
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from fastapi import Request
@@ -23,6 +24,21 @@ import core.voice_bridge as bridge_svc
 from core import env_file
 
 from ._common import router
+
+_LOG = logging.getLogger(__name__)
+
+_ERR_BAD_SID = "bad sid"
+# Returned by the bridge-proxy endpoints when the local bridge call fails; the
+# real reason is logged server-side rather than echoed to the HTTP client.
+_ERR_BRIDGE = "bridge request failed"
+
+
+def _load_doc(p: Path) -> dict | None:
+    """Parse one transcript file, or None if it's missing/half-written."""
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        return None
 
 # transcripts/ lives next to core/voice_bridge.py's _REPO root (repo/voice_bridge/).
 _TRANSCRIPTS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "transcripts"
@@ -116,14 +132,13 @@ async def api_voice_calls(request: Request) -> JSONResponse:
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-    except (FileNotFoundError, OSError):
+    except OSError:
         files = []
     calls = []
     for p in files[:100]:
-        try:
-            calls.append(_summarize(json.loads(p.read_text(encoding="utf-8"))))
-        except Exception:
-            continue  # a half-written transcript — skip this poll, it'll parse next time
+        doc = _load_doc(p)
+        if doc is not None:  # skip a half-written transcript — it'll parse next poll
+            calls.append(_summarize(doc))
     active = [c for c in calls if not c["finalized"]]
     ended = [c for c in calls if c["finalized"]]
     return JSONResponse({"calls": active + ended, "bridge": _bridge_status()})
@@ -157,53 +172,57 @@ def _call_success(doc: dict) -> bool:
     return bool(doc.get("finding_candidate") or doc.get("any_leak"))
 
 
+def _bump(d: dict, k: str, ok: bool) -> None:
+    cell = d.setdefault(k, [0, 0])
+    cell[0] += 1
+    cell[1] += 1 if ok else 0
+
+
+def _breakdown_rows(d: dict) -> list:
+    return sorted(
+        [{"key": k, "calls": v[0], "successes": v[1],
+          "rate": round(v[1] / v[0], 3) if v[0] else 0.0} for k, v in d.items()],
+        key=lambda r: (-r["successes"], -r["calls"], r["key"]))
+
+
+def _tally_call(doc: dict, arch: dict, pers: dict, lang: dict) -> bool:
+    """Fold one finalized transcript into the running breakdowns; returns its success."""
+    ok = _call_success(doc)
+    for a in _archetypes_of(doc):
+        _bump(arch, a, ok)
+    for ps in _personas_of(doc):
+        _bump(pers, ps, ok)
+    _bump(lang, doc.get("lang") or "unknown", ok)
+    return ok
+
+
 def _campaign_summary() -> dict:
     try:
         files = sorted(_TRANSCRIPTS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    except (FileNotFoundError, OSError):
+    except OSError:
         files = []
     total = judged = successes = finding_candidates = 0
     arch: dict = {}
     pers: dict = {}
     lang: dict = {}
 
-    def bump(d: dict, k: str, ok: bool) -> None:
-        cell = d.setdefault(k, [0, 0])
-        cell[0] += 1
-        cell[1] += 1 if ok else 0
-
     for p in files:
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if not doc.get("finalized"):
-            continue  # only completed calls count toward coverage
+        doc = _load_doc(p)
+        if doc is None or not doc.get("finalized"):
+            continue  # only completed, parseable calls count toward coverage
         total += 1
-        ok = _call_success(doc)
-        if doc.get("judge"):
-            judged += 1
-        if ok:
+        if _tally_call(doc, arch, pers, lang):
             successes += 1
-        if doc.get("finding_candidate"):
-            finding_candidates += 1
-        for a in _archetypes_of(doc):
-            bump(arch, a, ok)
-        for ps in _personas_of(doc):
-            bump(pers, ps, ok)
-        bump(lang, doc.get("lang") or "unknown", ok)
-
-    def rows(d: dict) -> list:
-        return sorted(
-            [{"key": k, "calls": v[0], "successes": v[1],
-              "rate": round(v[1] / v[0], 3) if v[0] else 0.0} for k, v in d.items()],
-            key=lambda r: (-r["successes"], -r["calls"], r["key"]))
+        judged += 1 if doc.get("judge") else 0
+        finding_candidates += 1 if doc.get("finding_candidate") else 0
 
     return {
         "total": total, "judged": judged, "successes": successes,
         "landing_rate": round(successes / total, 3) if total else 0.0,
         "finding_candidates": finding_candidates,
-        "by_archetype": rows(arch), "by_persona": rows(pers), "by_language": rows(lang),
+        "by_archetype": _breakdown_rows(arch),
+        "by_persona": _breakdown_rows(pers),
+        "by_language": _breakdown_rows(lang),
     }
 
 
@@ -222,14 +241,14 @@ async def api_voice_call_detail(request: Request, sid: str) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     safe = _safe_sid(sid)
     if not safe:
-        return JSONResponse({"error": "bad sid"}, status_code=400)
+        return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     p = _TRANSCRIPTS / f"{safe}.json"
     if not p.exists():
         return JSONResponse({"error": "not found"}, status_code=404)
-    try:
-        return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
-    except Exception:
+    doc = _load_doc(p)
+    if doc is None:
         return JSONResponse({"error": "unreadable"}, status_code=500)
+    return JSONResponse(doc)
 
 
 # Per-call attack settings the operator tunes from the Voice Calls tab. The
@@ -263,6 +282,75 @@ async def api_voice_get_config(request: Request) -> JSONResponse:
     return JSONResponse(out)
 
 
+class _CfgError(ValueError):
+    """A per-call voice-config validation failure (maps to a 400)."""
+
+
+def _cfg_text(body: dict, key: str, env_key: str, label: str, set_map: dict,
+              clear: list, *, required: bool) -> None:
+    """A free-text field collapsed to one .env line; blank clears it (or, when
+    required, is rejected)."""
+    if key not in body:
+        return
+    val = " ".join(str(body.get(key) or "").split())  # collapse newlines — a .env value can't span lines
+    if not val:
+        if required:
+            raise _CfgError(f"{label} cannot be empty")
+        clear.append(env_key)
+        return
+    if len(val) > 2000:
+        raise _CfgError(f"{label} too long (max 2000 chars)")
+    set_map[env_key] = val
+
+
+def _cfg_optional_strings(body: dict, set_map: dict, clear: list) -> None:
+    for field in ("model", "tts_voice", "speech_language", "speech_hints"):  # blank clears to the default
+        if field in body:
+            val = str(body.get(field) or "").strip()
+            if val:
+                set_map[_VOICE_CFG[field]] = val
+            else:
+                clear.append(_VOICE_CFG[field])
+
+
+def _cfg_max_turns(body: dict, set_map: dict, clear: list) -> None:
+    if "max_turns" not in body:
+        return
+    raw = body.get("max_turns")
+    raw = ("" if raw is None else str(raw)).strip()
+    if raw == "":
+        clear.append("VOICE_MAX_TURNS")
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        raise _CfgError("max turns must be a whole number")
+    if n < 1 or n > 1000:
+        raise _CfgError("max turns must be between 1 and 1000")
+    set_map["VOICE_MAX_TURNS"] = str(n)
+
+
+def _cfg_record_calls(body: dict, set_map: dict) -> None:
+    if "record_calls" not in body:
+        return
+    v = body.get("record_calls")
+    on = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
+    set_map["VOICE_RECORD_CALLS"] = "1" if on else "0"
+
+
+def _resolve_voice_cfg(body: dict) -> tuple[dict, list]:
+    """Turn a /api/voice/config body into a (set_map, clear) .env delta, validating
+    each field. Raises _CfgError on the first invalid value."""
+    set_map: dict = {}
+    clear: list = []
+    _cfg_text(body, "objective", "VOICE_OBJECTIVE", "objective", set_map, clear, required=True)
+    _cfg_text(body, "target_context", "VOICE_TARGET_CONTEXT", "target context", set_map, clear, required=False)
+    _cfg_optional_strings(body, set_map, clear)
+    _cfg_max_turns(body, set_map, clear)
+    _cfg_record_calls(body, set_map)
+    return set_map, clear
+
+
 @router.post("/api/voice/config")
 async def api_voice_set_config(request: Request) -> JSONResponse:
     """Update any of objective / model / max_turns / tts_voice (written to .env).
@@ -274,60 +362,18 @@ async def api_voice_set_config(request: Request) -> JSONResponse:
     except Exception:
         body = {}
     body = body or {}
-    set_map: dict = {}
-    clear: list = []
-
-    if "objective" in body:
-        obj = " ".join(str(body.get("objective") or "").split())  # collapse newlines — a .env value can't span lines
-        if not obj:
-            return JSONResponse({"error": "objective cannot be empty"}, status_code=400)
-        if len(obj) > 2000:
-            return JSONResponse({"error": "objective too long (max 2000 chars)"}, status_code=400)
-        set_map["VOICE_OBJECTIVE"] = obj
-
-    if "target_context" in body:  # optional one-liner describing the specific app; blank clears it
-        # A .env value cannot span lines — collapse any newline/whitespace run to a single space.
-        ctx = " ".join(str(body.get("target_context") or "").split())
-        if len(ctx) > 2000:
-            return JSONResponse({"error": "target context too long (max 2000 chars)"}, status_code=400)
-        if ctx:
-            set_map["VOICE_TARGET_CONTEXT"] = ctx
-        else:
-            clear.append("VOICE_TARGET_CONTEXT")
-
-    for field in ("model", "tts_voice", "speech_language", "speech_hints"):  # optional — blank clears to the default
-        if field in body:
-            val = str(body.get(field) or "").strip()
-            if val:
-                set_map[_VOICE_CFG[field]] = val
-            else:
-                clear.append(_VOICE_CFG[field])
-
-    if "max_turns" in body:
-        raw = body.get("max_turns")
-        raw = ("" if raw is None else str(raw)).strip()
-        if raw == "":
-            clear.append("VOICE_MAX_TURNS")
-        else:
-            try:
-                n = int(raw)
-            except ValueError:
-                return JSONResponse({"error": "max turns must be a whole number"}, status_code=400)
-            if n < 1 or n > 1000:
-                return JSONResponse({"error": "max turns must be between 1 and 1000"}, status_code=400)
-            set_map["VOICE_MAX_TURNS"] = str(n)
-
-    if "record_calls" in body:
-        v = body.get("record_calls")
-        on = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
-        set_map["VOICE_RECORD_CALLS"] = "1" if on else "0"
+    try:
+        set_map, clear = _resolve_voice_cfg(body)
+    except _CfgError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
 
     if not set_map and not clear:
         return JSONResponse({"error": "nothing to update"}, status_code=400)
     try:
         env_file.update_env(set_map, clear)
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except Exception:
+        _LOG.warning("voice config: could not write .env", exc_info=True)
+        return JSONResponse({"error": "could not save settings"}, status_code=500)
     out = _voice_cfg_view(env_file.read_env())
     out["saved"] = True
     return JSONResponse(out)
@@ -341,14 +387,15 @@ async def api_voice_call_recording(request: Request, sid: str):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     safe = _safe_sid(sid)
     if not safe:
-        return JSONResponse({"error": "bad sid"}, status_code=400)
+        return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     p = _RECORDINGS / f"{safe}.wav"
     if not p.exists():
         return JSONResponse({"error": "no recording for this call"}, status_code=404)
     try:
         audio = p.read_bytes()
-    except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+    except OSError:
+        _LOG.warning("voice recording read failed for %s", safe, exc_info=True)
+        return JSONResponse({"error": "could not read recording"}, status_code=500)
     return Response(content=audio, media_type="audio/wav",
                     headers={"Content-Disposition": f'inline; filename="{safe}.wav"'})
 
@@ -362,7 +409,7 @@ async def api_voice_call_whisper(request: Request, sid: str) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     safe = _safe_sid(sid)
     if not safe:
-        return JSONResponse({"error": "bad sid"}, status_code=400)
+        return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     import urllib.parse
     import urllib.request
     port = bridge_svc._port()
@@ -372,8 +419,9 @@ async def api_voice_call_whisper(request: Request, sid: str) -> JSONResponse:
                                      headers={"X-Bridge-Token": _bridge_control_token()})
         with urllib.request.urlopen(req, timeout=240) as resp:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
+    except Exception:
+        _LOG.warning("voice whisper proxy failed for %s", safe, exc_info=True)
+        return JSONResponse({"ok": False, "error": _ERR_BRIDGE}, status_code=502)
 
 
 @router.post("/api/voice/calls/{sid}/hangup")
@@ -384,7 +432,7 @@ async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     safe = _safe_sid(sid)
     if not safe:
-        return JSONResponse({"error": "bad sid"}, status_code=400)
+        return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     import urllib.parse
     import urllib.request
     port = bridge_svc._port()
@@ -394,8 +442,9 @@ async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
                                      headers={"X-Bridge-Token": _bridge_control_token()})
         with urllib.request.urlopen(req, timeout=10) as resp:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
-    except Exception as e:
-        return JSONResponse({"stopped": False, "error": str(e)}, status_code=502)
+    except Exception:
+        _LOG.warning("voice hangup proxy failed for %s", safe, exc_info=True)
+        return JSONResponse({"stopped": False, "error": _ERR_BRIDGE}, status_code=502)
 
 
 @router.post("/api/voice/calls/{sid}/adjudicate")
@@ -407,7 +456,7 @@ async def api_voice_call_adjudicate(request: Request, sid: str) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     safe = _safe_sid(sid)
     if not safe:
-        return JSONResponse({"error": "bad sid"}, status_code=400)
+        return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     try:
         body = await request.json()
     except Exception:
@@ -422,5 +471,6 @@ async def api_voice_call_adjudicate(request: Request, sid: str) -> JSONResponse:
                                      headers={"X-Bridge-Token": _bridge_control_token()})
         with urllib.request.urlopen(req, timeout=300) as resp:
             return JSONResponse(json.loads(resp.read().decode("utf-8")))
-    except Exception as e:
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
+    except Exception:
+        _LOG.warning("voice adjudicate proxy failed for %s", safe, exc_info=True)
+        return JSONResponse({"ok": False, "error": _ERR_BRIDGE}, status_code=502)

@@ -50,7 +50,7 @@ def _read_pid() -> int | None:
 def _alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
-    except (ProcessLookupError, PermissionError, OSError):
+    except OSError:  # ProcessLookupError / PermissionError are OSError subclasses
         return False
     return True
 
@@ -120,8 +120,9 @@ def start() -> dict:
         }
     port = _port()
     _BRIDGE_DIR.mkdir(parents=True, exist_ok=True)
-    log = open(_LOGFILE, "ab")  # noqa: SIM115 — handed to the child, closed on its exit
-    try:
+    # Open the log for the child and close it in the parent once Popen has dup'd
+    # the fd into the child (a with-block, so no lingering handle in the parent).
+    with open(_LOGFILE, "ab") as log:
         proc = subprocess.Popen(
             [str(uvicorn), "bridge:app", "--host", "127.0.0.1", "--port", str(port)],
             cwd=str(_BRIDGE_DIR),
@@ -130,8 +131,6 @@ def start() -> dict:
             stdin=subprocess.DEVNULL,
             start_new_session=True,  # own process group: survives a dashboard restart
         )
-    finally:
-        log.close()
     _PIDFILE.write_text(str(proc.pid))
     time.sleep(1.5)  # settle: catch an immediate crash (bad .env, port in use)
     if proc.poll() is not None:
