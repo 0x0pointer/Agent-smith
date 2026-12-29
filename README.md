@@ -10,12 +10,12 @@
 [![Quality Gate Status](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_agent-smith&metric=alert_status)](https://sonarcloud.io/summary/new_code?id=0x0pointer_agent-smith) [![Bugs](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_agent-smith&metric=bugs)](https://sonarcloud.io/summary/new_code?id=0x0pointer_agent-smith) [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=0x0pointer_agent-smith&metric=coverage)](https://sonarcloud.io/summary/new_code?id=0x0pointer_agent-smith)
 
 **The pentest framework built for the tester who wants to think, not babysit.**
-You bring the expertise. agent-smith brings 50+ tools, the methodology, and the execution — and the two of you close findings that neither could reach alone.
+You bring the expertise. **Smith** brings 50+ containerized tools, 36 self-chaining skills and the execution — recon through reporting — and the two of you close findings that neither could reach alone. Drive it from a web dashboard or your terminal; steer every step or walk away and let it run.
 
 > ⚠️ **Authorized testing only.** Use against systems you own or have explicit written permission to test. Unauthorized access is illegal.
 
 <p align="center">
-  <img src="docs/gifs/pen-final.gif" alt="agent-smith running a full /pentester scan from recon through reporting" width="900">
+  <img src="docs/img/platform-home.png" alt="Smith's Home screen — type a target, pick a depth, and Smith plans, runs and reports the test" width="900">
 </p>
 
 ---
@@ -56,15 +56,41 @@ Open `<dashboard_url>/#k=<operator_token>` (for example `http://127.0.0.1:7777/#
 
 ## What it can do
 
+<p align="center">
+  <img src="docs/gifs/pen-final.gif" alt="agent-smith running a full /pentester scan from recon through reporting" width="900">
+</p>
+
 - **Full pentests, black-box or white-box.** Recon → exploitation → post-exploitation, at four depths from *Recon* to *Danger*. Give it the app's source folder and it reviews the code first, then confirms on the live target.
-- **35+ skills that chain themselves.** Web, API, business logic, AI/LLM red-teaming, cloud, Active Directory, network, containers and Kubernetes, mobile, OSINT, TLS, email. Skills teach methodology; the LLM invents the attacks. → [docs/skills.md](docs/skills.md)
-- **Several scans side by side.** Each scan has its own agent, tool server, containers and Docker network.
+- **36 skills that chain themselves.** Web, API, business logic, AI/LLM red-teaming, cloud, Active Directory, network, lateral movement, containers and Kubernetes, mobile, OSINT, TLS, email. Skills teach methodology; the LLM invents the attacks. → [docs/skills.md](docs/skills.md)
 - **Bring your own LLM.** Claude, GPT, Gemini, or a model on your own GPU, chosen per scan.
 - **With you or without you.** Steer a running scan, answer its pauses and shift scope, or tick *Run fully autonomously*. → [docs/operating.md](docs/operating.md)
 - **Evidence, not guesses.** Every finding is backed by a stored artifact and passes a review gate. Blind vulnerabilities are confirmed out-of-band, and a coverage matrix shows what was and was not tested.
+- **Deep pivots.** On an RCE or SSRF foothold, Smith's deterministic pivot engine tunnels *through* the target to scan internal hosts and reach segmented services — no hand-rolled chisel setup. → [docs/tools.md](docs/tools.md)
 - **Deliverables.** Findings as Markdown, CSV or JSON, Burp-ready `.http` PoCs, PDF report, GitHub issues, code patches, threat models, CVE request packages.
 - **Memory.** Bind a notes vault so Smith consults and extends what earlier engagements learned, or resume a stopped scan where it left off.
-- **Sandboxed tools.** Every scanner runs in a Docker container: 50+ tools across nmap, nuclei, Kali and Metasploit. → [docs/tools.md](docs/tools.md)
+- **Sandboxed tools.** Every scanner runs in a Docker container: 50+ tools across nmap, nuclei, ffuf, Kali, Metasploit, MobSF and garak, driven by **8 MCP tools**. → [docs/tools.md](docs/tools.md)
+
+Every finding is evidence-backed — severity, endpoint, the tool that found it and a re-test status — and the coverage matrix tracks the thousands of cells behind the test:
+
+<p align="center">
+  <img src="docs/img/platform-findings.png" alt="A running scan: live findings grouped by severity, the exploitation → coverage → synthesis phases, and the Instruct Smith steering box" width="900">
+</p>
+
+### Several scans, side by side
+
+Each scan gets its own agent, tool server, containers and Docker network, so you can run many at once — different targets, depths, and even different LLMs — and watch them from one dashboard.
+
+<p align="center">
+  <img src="docs/img/platform-scans.png" alt="The Scans page: three scans running in parallel against different targets, with per-scan model and depth" width="900">
+</p>
+
+### Voice red-team
+
+Beyond web and network, Smith can red-team **any conversational voice bot** over a real phone channel. A Twilio bridge runs an **LLM-attacker-in-the-loop** (STT → attacker → TTS) driven by a target-agnostic attack library — identity bypass, PII extraction, policy and prompt-leak probing — while Smith plays campaign manager: it sets the objective, scores each transcript and files findings with k/N reproducibility. Live calls stream to the **Voice Calls** page. → [voice_bridge/README.md](voice_bridge/README.md)
+
+<p align="center">
+  <img src="docs/img/platform-voice.png" alt="The Voice Calls monitor: live and recent red-team calls with the full attacker↔operator transcript and per-call scores" width="900">
+</p>
 
 | Skill | What it does |
 |---|---|
@@ -87,6 +113,7 @@ Open `<dashboard_url>/#k=<operator_token>` (for example `http://127.0.0.1:7777/#
 | [production-isolation.md](docs/production-isolation.md) | Running Smith sandboxed for real engagements |
 | [architecture.md](docs/architecture.md) | How the pieces fit, project layout, what a scan produces |
 | [skills.md](docs/skills.md) · [tools.md](docs/tools.md) · [kali-toolchain.md](docs/kali-toolchain.md) | Skill catalog, MCP tools, Kali commands |
+| [voice_bridge/README.md](voice_bridge/README.md) | The voice red-team bridge, end to end |
 | [dashboard-api.md](docs/dashboard-api.md) | REST API |
 | [training-data.md](docs/training-data.md) | The dataset every scan produces, and distilling a local model from it |
 | [extending.md](docs/extending.md) · [testing.md](docs/testing.md) | Adding tools and skills, running the tests |
