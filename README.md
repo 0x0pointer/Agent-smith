@@ -56,8 +56,10 @@ Open `<dashboard_url>/#k=<operator_token>` (for example `http://127.0.0.1:7777/#
 
 ## What it can do
 
+A whole scan from one screen — findings by severity, the exploitation → coverage → synthesis phases, and an *Instruct Smith* box to steer it live:
+
 <p align="center">
-  <img src="docs/gifs/pen-final.gif" alt="agent-smith running a full /pentester scan from recon through reporting" width="900">
+  <img src="docs/img/platform-findings.png" alt="A running scan: live findings grouped by severity, the exploitation → coverage → synthesis phases, and the Instruct Smith steering box" width="900">
 </p>
 
 - **Full pentests, black-box or white-box.** Recon → exploitation → post-exploitation, at four depths from *Recon* to *Danger*. Give it the app's source folder and it reviews the code first, then confirms on the live target.
@@ -69,12 +71,6 @@ Open `<dashboard_url>/#k=<operator_token>` (for example `http://127.0.0.1:7777/#
 - **Deliverables.** Findings as Markdown, CSV or JSON, Burp-ready `.http` PoCs, PDF report, GitHub issues, code patches, threat models, CVE request packages.
 - **Memory.** Bind a notes vault so Smith consults and extends what earlier engagements learned, or resume a stopped scan where it left off.
 - **Sandboxed tools.** Every scanner runs in a Docker container: 50+ tools across nmap, nuclei, ffuf, Kali, Metasploit, MobSF and garak, driven by **8 MCP tools**. → [docs/tools.md](docs/tools.md)
-
-Every finding is evidence-backed — severity, endpoint, the tool that found it and a re-test status — and the coverage matrix tracks the thousands of cells behind the test:
-
-<p align="center">
-  <img src="docs/img/platform-findings.png" alt="A running scan: live findings grouped by severity, the exploitation → coverage → synthesis phases, and the Instruct Smith steering box" width="900">
-</p>
 
 ### Several scans, side by side
 
@@ -91,15 +87,6 @@ Beyond web and network, Smith can red-team **any conversational voice bot** over
 <p align="center">
   <img src="docs/img/platform-voice.png" alt="The Voice Calls monitor: live and recent red-team calls with the full attacker↔operator transcript and per-call scores" width="900">
 </p>
-
-| Skill | What it does |
-|---|---|
-| `/pentester` | Full engagement; this is what a scan started from the platform runs |
-| `/codebase` | White-box OWASP ASVS 5.0 source review |
-| `/ai-redteam` | OWASP LLM Top 10 + AITG + MCP Top 10 attacks on an AI endpoint |
-| `/analyze-cve` | Is this CVE exploitable in your code? Traces it and writes a Burp PoC |
-| `/threat-modeling` | PASTA + STRIDE threat model with diagrams |
-| `/remediate` | Writes a patch for each confirmed finding |
 
 ---
 
