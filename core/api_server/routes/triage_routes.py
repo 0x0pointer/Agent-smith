@@ -17,13 +17,22 @@ _TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "limit_
 _TRIAGE_CANCELLED_REASON = "triage cancelled by operator"
 
 
-def _save_run_session(run_id: str, session_doc: dict) -> None:
+def _load_run_session(run_id: str):
+    """(doc, path, error) for a run via the shared run-session helper. ``error`` is a
+    JSONResponse (doc/path None) when the DB is down or the run_id fails the workdir
+    containment check."""
+    from control_plane import orchestrator
     from core import db as _db
-    repo = _db.get_repository()
-    if repo is None:
-        raise RuntimeError(_ERR_DB_UNAVAILABLE)
-    repo.upsert_run(run_id, session_doc, session_doc.get("workdir", ""))
-    repo.save_snapshot(run_id, "session", session_doc)
+
+    from . import _run_session
+
+    if _db.get_repository() is None:
+        return None, None, JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
+    try:
+        doc, path = _run_session.load_run_session(run_id)
+    except orchestrator.UnsafeRunPath:
+        return None, None, JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
+    return doc, path, None
 
 
 def _terminal_scan(sess: dict) -> bool:
@@ -94,17 +103,20 @@ def _cancel_triage_directives(run_id: str | None = None) -> int:
 def _run_scoped_triage(run_id: str) -> JSONResponse:
     from core import db as _db
 
-    repo = _db.get_repository()
-    if repo is None:
-        return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
-    sess = repo.load_snapshot(run_id, "session") or {}
-    pending = _pending_triage_findings(repo.load_snapshot(run_id, "findings") or {"findings": []})
+    from . import _run_session
+
+    # The worker's terminal-scan gate reads triage_requested from its WORKDIR
+    # session.json, so the flag must land there (plus the runs row + snapshot).
+    sess, path, error = _load_run_session(run_id)
+    if error is not None:
+        return error
+    pending = _pending_triage_findings(_db.load_snapshot("findings", run_id=run_id) or {"findings": []})
     if not pending:
         return JSONResponse({"ok": True, "status": "nothing_to_triage", "pending_adjudication": 0})
     if not sess.get("target"):
         return JSONResponse({"ok": False, "error": "no scan to triage"}, status_code=409)
     sess["triage_requested"] = True
-    _save_run_session(run_id, sess)
+    _run_session.write_run_session(run_id, sess, path)
     _enqueue_triage_directive(pending, terminal=_terminal_scan(sess), run_id=run_id)
     return JSONResponse({
         "ok": True,
@@ -137,14 +149,14 @@ async def _single_run_triage() -> JSONResponse:
 
 
 def _run_scoped_triage_cancel(run_id: str) -> JSONResponse:
-    from core import db as _db
+    from . import _run_session
 
-    repo = _db.get_repository()
-    if repo is None:
-        return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
-    sess = repo.load_snapshot(run_id, "session") or {"run_id": run_id}
+    sess, path, error = _load_run_session(run_id)
+    if error is not None:
+        return error
+    sess = sess or {"run_id": run_id}
     sess["triage_requested"] = False
-    _save_run_session(run_id, sess)
+    _run_session.write_run_session(run_id, sess, path)
     removed = 0
     try:
         removed = _cancel_triage_directives(run_id)

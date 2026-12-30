@@ -26,6 +26,11 @@ _BRIDGE_DIR = _REPO / "voice_bridge"
 _PIDFILE = _BRIDGE_DIR / ".bridge.pid"
 _LOGFILE = _BRIDGE_DIR / "bridge.log"
 _DEFAULT_PORT = 8080
+# Upper bound for VOICE_MAX_TURNS, shared by every dashboard validator (Settings
+# page + Voice Calls tab, whose input also caps at 1000) so the two can't drift.
+# The bridge itself applies whatever integer is saved; the stall guard and
+# farewell detection end a stuck call long before a high cap matters.
+MAX_TURNS_CAP = 1000
 
 
 def _port() -> int:

@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from control_plane import orchestrator
+from control_plane import orchestrator, scheduler
 from core import dashboard_auth
 from core import db as _db
 from core.scheduling import duration, recurrence
@@ -199,20 +199,10 @@ def _set_next_fire(repo, sched: dict) -> dict:
 
 
 async def _fire_now(repo, sched: dict) -> dict:
-    """Create an immediate occurrence and launch it now. Returns {occurrence_id, run_id}."""
-    now = datetime.now(UTC)
-    occ_for = now.isoformat()
-    occ_id = repo.upsert_occurrence(sched["id"], occ_for)
-    if occ_id is None:                                   # same-second collision
-        occ_for = (now + timedelta(seconds=1)).isoformat()
-        occ_id = repo.upsert_occurrence(sched["id"], occ_for)
-    payload = dict(sched.get("payload") or {})
-    payload["producer"] = "scheduler"
-    payload["scheduled_occurrence_id"] = occ_id
-    run = await asyncio.to_thread(orchestrator.create_run, payload)
-    repo.set_occurrence(occ_id, status="running", run_id=str(run.get("run_id") or ""),
-                        started_at=now.isoformat())
-    return {"occurrence_id": occ_id, "run_id": run.get("run_id")}
+    """Create an immediate occurrence and launch it now via the scheduler's single
+    launch path (claimed → create_run → running/failed, last_fired_at). Returns
+    {occurrence_id, run_id}."""
+    return await asyncio.to_thread(scheduler.fire_now, repo, sched)
 
 
 def _edit_payload_timing(repo, sched: dict, body: dict):
@@ -389,6 +379,9 @@ async def api_run_now(sched_id: str, request: Request) -> JSONResponse:
     except ValueError as exc:
         _log.info("run-now rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
+    except orchestrator.AtCapacityError as exc:        # operator-safe message by contract
+        _log.info("run-now deferred: %s", exc)
+        return JSONResponse({"error": str(exc)}, status_code=503)
     except RuntimeError as exc:
         _log.warning("run-now launch failed: %s", exc)
         return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)
@@ -414,6 +407,9 @@ async def api_reschedule(occ_id: int, request: Request) -> JSONResponse:
     except ValueError as exc:
         _log.info("reschedule rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
+    except orchestrator.AtCapacityError as exc:        # operator-safe message by contract
+        _log.info("reschedule deferred: %s", exc)
+        return JSONResponse({"error": str(exc)}, status_code=503)
     except RuntimeError as exc:
         _log.warning("reschedule launch failed: %s", exc)
         return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)

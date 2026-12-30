@@ -99,9 +99,10 @@ def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
             "They sit on the pod/cluster network, reachable only through the foothold — a direct scan "
             "from Kali WILL time out, so do NOT retry them individually. Do ONE of: "
             "(a) if no foothold supports a tunnel (no shell / NAT-blocked), probe them ALL in ONE kali "
-            "command (a shell loop: `for h in <hosts>; do nc -zv -w2 $h <port>; done`) — the timeouts "
-            "auto-record every host as a documented dead-end in a single artifact, clearing the pivot "
-            "obligation without a per-host retry loop; or "
+            "command (a shell loop: `for h in <hosts>; do nc -zv -w2 $h <port>; done`) — each per-host "
+            "timeout / no-route line is attributable negative evidence and auto-records that host as a "
+            "documented dead-end in a single artifact (a refused/open line records it reached), clearing "
+            "the pivot obligation without a per-host retry loop; or "
             "(b) stand up a SINGLE pivot — kali: `chisel server` + a client launched via your RCE/SSRF "
             "foothold, or `ssh -D 1080 user@PIVOT` + proxychains4 — then scan THROUGH it. "
             "(depth=danger / benchmark only.)"
@@ -110,8 +111,12 @@ def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
         f"DEEP-PIVOT — {len(pending)} discovered internal host(s) not yet scanned: {shown}. "
         "A pivot path EXISTS (a host was reached), so scan each THROUGH it with /network-assess: "
         "naabu/nmap top-ports -> httpx -> nuclei, then spider + register endpoints (pass host=) for any "
-        "web service found. A host clears when a scan actually REACHES it; a genuinely unreachable host "
-        "is auto-recorded a documented dead-end and no longer blocks. (depth=danger / benchmark only.)"
+        "web service found. A host clears when a scan actually REACHES it. A dead-end is recorded only "
+        "from attributable negative evidence (a per-host timeout/no-route/filtered line, or a "
+        "single-host port scan with no open port and no error) — empty or multi-host output with "
+        "nothing naming the host leaves it PENDING. For silent hosts use `nmap -Pn -sT -p <ports> <host>` "
+        "or the per-host nc loop (`for h in <hosts>; do nc -zv -w2 $h <port>; done`). "
+        "(depth=danger / benchmark only.)"
     )
 
 

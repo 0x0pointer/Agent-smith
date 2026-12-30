@@ -57,12 +57,17 @@ def _integrity_blockers(all_cells: list[dict], enforce_cov: bool, ctf_mode: bool
 
 
 def _na_untooled_blocker(cells: list[dict], bypass_types: dict) -> str | None:
-    """Return a blocker string if any bypass-type N/A cells cite no test evidence."""
-    from core.coverage import cell_has_test_evidence
+    """Return a blocker string if any bypass-type N/A cells cite no test evidence.
+
+    Uses ``na_is_evidenced`` (WS-A4), NOT ``cell_has_test_evidence``: free-text
+    ``tested_by`` on an N/A is a claim, not evidence, so it must not slip this gate.
+    Only a probe artifact or a system ``na_basis`` evidences an N/A — the same rule
+    the dashboard's ``na_untooled`` counter applies."""
+    from core.coverage import na_is_evidenced
     na_untooled = [
         c for c in cells
         if c["status"] == "not_applicable"
-        and not cell_has_test_evidence(c)
+        and not na_is_evidenced(c)
         and c.get("injection_type") in bypass_types
     ]
     if not na_untooled:

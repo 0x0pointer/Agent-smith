@@ -75,13 +75,15 @@ def _credit_reach(results: dict) -> dict:
     credited = {"reached": [], "dead_end": []}
     try:
         from core.session import surface_ledger as _ledger
-        for host, rec in (results or {}).items():
-            if not isinstance(rec, dict):
-                continue
+        recs = [(h, r) for h, r in (results or {}).items() if isinstance(r, dict)]
+        # Reached first: a NEW reach re-opens earlier dead-ends (record_host_scanned), so a
+        # dead-end from this same probe must be recorded after it or it would be undone.
+        for host, rec in recs:
             if rec.get("reached"):
                 _ledger.record_host_scanned(host, True)
                 credited["reached"].append(host)
-            elif _is_dead_end(rec):
+        for host, rec in recs:
+            if not rec.get("reached") and _is_dead_end(rec):
                 _ledger.record_host_scanned(host, False)
                 credited["dead_end"].append(host)
     except Exception:
@@ -277,18 +279,18 @@ async def _do_tunnel_scan(opts: dict) -> dict:
 
 
 def _parse_nmap_reach(out: str, hosts) -> dict:
-    """Per-host reach from nmap -sT output: a host with a scan report AND an open port (or an
-    explicit 'Host is up') was reached; a 'host seems down'/'0 hosts up' host is a dead-end."""
+    """Per-host reach from nmap -sT -Pn output over the tunnel, attributed per
+    ``Nmap scan report for`` block (``-Pn`` prints 'Host is up' for EVERY host, so it is no
+    evidence). An open port ⇒ reached; only filtered/down ⇒ dead-end; anything else is left
+    unknown (not credited either way). ``proxied=True``: over SOCKS a 'closed' port is the
+    proxy's own refusal, not a target RST."""
+    from mcp_server.pivot.reach import reach_verdicts, REACHED, DEAD_END
+    verdicts = reach_verdicts(out or "", hosts, proxied=True)
     results = {}
-    low = (out or "").lower()
     for h in hosts:
-        hl = str(h).lower()
-        reported = f"report for {hl}" in low
-        up = reported and ("tcp open" in low or "host is up" in low)
-        down = (hl in low and ("host seems down" in low or "0 hosts up" in low)
-                and "tcp open" not in low)
-        rec = {"open": [], "reached": bool(up)}
-        if not up and down:
+        v = verdicts.get(str(h).strip())
+        rec = {"open": [], "reached": v == REACHED}
+        if v == DEAD_END:
             rec["timeout"] = [1]  # affirmative negative evidence → dead-end via _is_dead_end
         results[h] = rec
     return results

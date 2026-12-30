@@ -163,6 +163,10 @@ def _lead_dicts(f: dict) -> list:
         return [l for l in raw if isinstance(l, dict)] if isinstance(raw, list) else []
 
 
+# Public name for cross-module callers (completion gate); _lead_dicts kept as the alias.
+lead_dicts = _lead_dicts
+
+
 def _pursued(f: dict, chain_fids: set) -> bool:
     """A high-value finding is 'pursued' when it has been driven onward: it's part of a
     proven chain, carries a done/dismissed escalation_lead (a documented dead-end), or is

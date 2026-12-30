@@ -129,8 +129,9 @@ def _internal_network_dismiss_refusal(gate_id: str) -> str | None:
         return (
             f"REFUSED: cannot dismiss 'internal_network' — {len(pend)} discovered internal "
             f"host(s) are still unscanned: {shown}. A scan that REACHES a host clears it; a host "
-            "you cannot reach (no route / no pivot foothold) is auto-recorded as a documented "
-            "unreachable dead-end once you actually attempt it (naabu/nmap/httpx against it). "
+            "you cannot reach (no route / no pivot foothold) is recorded as a documented dead-end "
+            "once a probe of THAT host returns negative evidence naming it (per-host nmap -Pn "
+            "filtered/down, or an nc timeout for it); silent or timed-out scans leave it pending. "
             "Attempt each host, then this gate clears on its own — don't dismiss discovered hosts "
             "as 'no internal network access'.")
     except Exception:

@@ -11,6 +11,9 @@ Verdicts
                 → cell stays pending; the model confirms, files a finding, closes
   blocked       401/403 — auth blocked the payload, the server never evaluated it
                 → cell stays pending (matches the injection-cell closure gate)
+  unevaluated   405/429 — the probe was bounced (wrong method / throttled) before
+                the app's handler ran it; for sqli, sqlmap's own output reports
+                405/429 HTTP errors → cell stays pending (a bounce is not clean)
   inconclusive  couldn't judge honestly (5xx, empty body, unhandled type)
                 → cell stays pending; no false-clean is emitted
 
@@ -38,6 +41,23 @@ _SQLMAP_CLEAN_RE = re.compile(r"all tested parameters do not appear to be inject
                               re.IGNORECASE)
 
 
+# A 405 (Method Not Allowed) / 429 (Too Many Requests) means the transport bounced
+# the probe before the app's handler ran it — the payload was never evaluated, so the
+# response is not evidence of anything. Mirrors validation._validate_method_response,
+# which only screens http_request_* artifacts (sweep_* artifacts bypass it). These are
+# NOT used by the cross-cutting oracles: 405 is method_tampering's clean signal and 429
+# is rate_limit's.
+_NON_EVALUATING_STATUSES = (405, 429)
+
+# sqlmap reports bounced requests in its end-of-run summary ("HTTP error codes detected
+# during run:\n405 (Method Not Allowed) - N times") and in per-request errors
+# ("... error code (429) ..."). sqlmap runs with status=0, so this is the sqli analogue
+# of the status gate above.
+_SQLMAP_BOUNCE_RE = re.compile(
+    r"\b(405) \(Method Not Allowed\)|\b(429) \(Too Many Requests\)|"
+    r"error code \((405|429)\)", re.IGNORECASE)
+
+
 def _verdict(v: str, basis: str) -> dict:
     return {"verdict": v, "basis": basis}
 
@@ -46,6 +66,12 @@ def _eval_sqli(body: str) -> dict:
     """sqlmap carries its own verdict in stdout — trust it over a hand oracle."""
     if _SQLMAP_VULN_RE.search(body):
         return _verdict("candidate", "sqlmap reported the parameter injectable")
+    bounced = sorted({next(g for g in m.groups() if g)
+                      for m in _SQLMAP_BOUNCE_RE.finditer(body)})
+    if bounced:
+        return _verdict("unevaluated",
+                        f"sqlmap requests bounced (HTTP {'/'.join(bounced)}) before the "
+                        f"app evaluated them — a 'not injectable' verdict is not evidence")
     if _SQLMAP_CLEAN_RE.search(body):
         return _verdict("clean", "sqlmap: no parameter appears injectable")
     return _verdict("inconclusive", "sqlmap output inconclusive")
@@ -78,9 +104,16 @@ def evaluate_ssti_differential(probes: list[dict]) -> dict:
       inconclusive  exactly one product appears (coincidence or filtered), or no
                     usable pair (5xx / empty) → stays pending, the model decides.
       blocked       any probe auth-blocked (401/403).
+      unevaluated   any probe bounced with 405/429 — the payload never ran.
     """
     if any(p.get("status") in (401, 403) for p in probes):
         return _verdict("blocked", "auth blocked a differential probe")
+    bounced = sorted({p.get("status") for p in probes
+                      if p.get("status") in _NON_EVALUATING_STATUSES})
+    if bounced:
+        return _verdict("unevaluated",
+                        f"differential probe bounced (HTTP {'/'.join(map(str, bounced))}) "
+                        f"before the app evaluated it")
     usable = [p for p in probes
               if 0 < p.get("status", 0) < 500 and p.get("body")]
     if len(usable) < 2:
@@ -126,6 +159,9 @@ def evaluate_probe(inj_type: str, payload: str, status: int, body: str) -> dict:
     # HTTP-payload oracles below need a response to judge.
     if status in (401, 403):
         return _verdict("blocked", f"auth blocked the payload (HTTP {status})")
+    if status in _NON_EVALUATING_STATUSES:
+        return _verdict("unevaluated",
+                        f"probe bounced (HTTP {status}) before the app evaluated it")
     if status >= 500 or not body:
         return _verdict("inconclusive", f"no usable response (HTTP {status})")
 

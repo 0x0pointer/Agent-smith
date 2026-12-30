@@ -60,6 +60,25 @@ def _cancel_triage_directive(run_id: str | None = None) -> None:
         pass
 
 
+def _persist_run_triage(run_id: str, mutate) -> None:
+    """Apply ``mutate`` to the run's session doc and write it to ALL its stores.
+
+    The worker owns ``<workdir>/session.json`` and flushes it back over the DB, so a
+    triage-field change made only to the snapshot + runs row would be undone on the
+    worker's next write (it would keep ``triage_requested=True`` forever). Route it
+    through the shared run-session writer instead."""
+    from control_plane import orchestrator
+    from ._run_session import load_run_session, write_run_session
+
+    try:
+        doc, path = load_run_session(run_id)
+    except orchestrator.UnsafeRunPath:
+        _log.warning("triage refresh: unsafe run path for %r; not persisted", run_id)
+        return
+    mutate(doc)
+    write_run_session(run_id, doc, path)
+
+
 def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     import time
     from core import db as _db
@@ -77,17 +96,15 @@ def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     data["pending_adjudication"] = len(pending)
     if not pending:
         _clear_triage_fields(data)
-        repo.upsert_run(run_id, data, data.get("workdir", ""))
-        repo.save_snapshot(run_id, "session", data)
+        _persist_run_triage(run_id, _clear_triage_fields)
         _cancel_triage_directive(run_id)
         return data
 
     last = data.get("triage_pending_last")
     if last is None or len(pending) < last:
-        data["triage_pending_last"] = len(pending)
-        data["triage_progress_at"] = time.time()
-        repo.upsert_run(run_id, data, data.get("workdir", ""))
-        repo.save_snapshot(run_id, "session", data)
+        progress = {"triage_pending_last": len(pending), "triage_progress_at": time.time()}
+        data.update(progress)
+        _persist_run_triage(run_id, lambda doc: doc.update(progress))
     progressed_at = data.get("triage_progress_at") or data.get("triage_requested_at")
     if progressed_at:
         data["triage_idle_s"] = int(time.time() - progressed_at)

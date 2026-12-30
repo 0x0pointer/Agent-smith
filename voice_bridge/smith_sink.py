@@ -43,14 +43,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# Keys owned by the post-call judge (merge_judge), not the live session: a snapshot
+# write must carry them over, or a late write would silently drop the verdict.
+_JUDGE_KEYS = ("judge", "finding_candidate")
+
+
 def write(callsid: str, session: dict) -> Path:
-    """Persist the full session snapshot (idempotent, overwrites in place)."""
+    """Persist the full session snapshot (idempotent, overwrites in place). Judge
+    keys already on disk are preserved."""
     p = _path(callsid)
     doc = {
         "call_sid": callsid,
         "from": session.get("from"),
         "to": session.get("to"),
         "objective": session.get("objective"),
+        "context": session.get("context"),
         "model": session.get("model"),
         "lang": session.get("lang"),
         "started": session.get("started"),
@@ -62,6 +69,10 @@ def write(callsid: str, session: dict) -> Path:
         "landed": any(v.get("complied") for v in session.get("turns_meta", [])),
         "finalized": session.get("finalized", False),
     }
+    prior = load(callsid) or {}
+    for k in _JUDGE_KEYS:
+        if k in prior:
+            doc[k] = prior[k]
     p.write_text(json.dumps(doc, indent=2, ensure_ascii=False))
     return p
 

@@ -129,9 +129,12 @@ def isolate_api_runtime_files(tmp_path, monkeypatch):
                         ("_STEERING_FILE", "steering_queue.json"),
                         ("_SMITH_PID_FILE", "smith.pid"),
                         ("_SMITH_CLIENT_FILE", "smith.client"),
-                        ("_SMITH_IDLE_FILE", "smith.idle")):
+                        ("_SMITH_IDLE_FILE", "smith.idle"),
+                        ("_METRICS_FILE", "pentest_metrics.jsonl")):
         if hasattr(_api, _name):
             monkeypatch.setattr(_api, _name, guard / _rel, raising=False)
+    import core.paths as _core_paths
+    monkeypatch.setattr(_core_paths, "RECOVERY_SNAP_FILE", guard / "recovery_latest.json")
     monkeypatch.setattr(_logger, "_LOG_DIR", guard, raising=False)
     monkeypatch.setattr(_coverage, "COVERAGE_FILE", tmp_path / "coverage_matrix.json", raising=False)
     monkeypatch.setattr(_findings, "FINDINGS_FILE", tmp_path / "findings.json", raising=False)

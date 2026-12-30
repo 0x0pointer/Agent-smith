@@ -639,7 +639,10 @@ def test_voice_max_turns_bounds(env):
     client, op = _client_and_operator(env)
     assert _save_voice(client, op, {"max_turns": "abc"}).status_code == 400
     assert _save_voice(client, op, {"max_turns": "0"}).status_code == 400
-    assert _save_voice(client, op, {"max_turns": "101"}).status_code == 400
+    assert _save_voice(client, op, {"max_turns": "1001"}).status_code == 400
+    # Same cap as the Voice Calls tab (which owns max_turns in the UI) — a value
+    # saved there must not make a later Settings save fail.
+    assert _save_voice(client, op, {"max_turns": "1000"}).status_code == 200
     assert _save_voice(client, op, {"max_turns": "10"}).status_code == 200
     assert env_file.read_env(env)["VOICE_MAX_TURNS"] == "10"
 

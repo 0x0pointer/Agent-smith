@@ -129,3 +129,49 @@ def test_invalid_rule_does_not_break_the_tick(repo, fired):
     good = _once(repo)
     S.tick(now=dt("2026-03-02T02:00:30+00:00"))          # must still fire the good one
     assert repo.list_occurrences(schedule_id=good["id"])[0]["status"] == "running"
+
+
+def test_in_flight_claim_is_not_recovered_but_a_stale_one_is(repo, fired):
+    """A claim stamped moments ago is a launch in flight (e.g. run-now's create_run
+    in a worker thread) — resetting it would let fire launch it twice. Only a claim
+    older than the stale threshold is a crash orphan."""
+    s = _once(repo)
+    occ = repo.upsert_occurrence(s["id"], "2026-03-02T02:00:00+00:00")
+    repo.claim_occurrence(occ, started_at="2026-03-02T02:00:00+00:00")
+    S.tick(now=dt("2026-03-02T02:00:30+00:00"))           # 30s later: in flight
+    assert repo.get_occurrence(occ)["status"] == "queued" and len(fired) == 0
+    S.tick(now=dt("2026-03-02T02:20:00+00:00"))           # 20 min later: stale -> recovered, fired
+    assert repo.get_occurrence(occ)["status"] == "running" and len(fired) == 1
+
+
+def test_crash_orphan_is_retried_within_a_short_grace(repo, fired):
+    """A crash between claim and create_run must be retried inside the grace window,
+    not sit 'queued' until the window has passed and then be skipped. With
+    grace=300 the orphan must be recovered and fired well before 300s."""
+    s = _once(repo, grace_seconds=300)
+    occ = repo.upsert_occurrence(s["id"], "2026-03-02T02:00:00+00:00")
+    repo.claim_occurrence(occ, started_at="2026-03-02T02:00:00+00:00")   # then the process died
+    S.tick(now=dt("2026-03-02T02:03:00+00:00"))           # 180s: stale, still inside grace
+    o = repo.get_occurrence(occ)
+    assert o["status"] == "running" and len(fired) == 1
+
+
+def test_claim_stale_threshold_is_bounded_by_grace():
+    assert S._claim_stale_seconds({"grace_seconds": 7200}, 7200) == S._CLAIM_STALE_SECONDS
+    assert S._claim_stale_seconds({"grace_seconds": 100}, 7200) == 50
+    assert S._claim_stale_seconds({"grace_seconds": 10}, 7200) == S._CLAIM_STALE_FLOOR_SECONDS
+
+
+def test_capacity_defer_clears_the_claim_stamp(repo, monkeypatch):
+    """When create_run reports capacity full the occurrence goes back to 'scheduled'
+    — with no stale claim timestamp left on it."""
+    from control_plane import orchestrator
+
+    def full(payload):
+        raise orchestrator.AtCapacityError("full")
+
+    monkeypatch.setattr("control_plane.orchestrator.create_run", full)
+    s = _once(repo)
+    S.tick(now=dt("2026-03-02T02:00:30+00:00"))
+    occ = repo.list_occurrences(schedule_id=s["id"])[0]
+    assert occ["status"] == "scheduled" and (occ.get("started_at") or "") == ""

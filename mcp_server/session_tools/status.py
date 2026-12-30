@@ -205,7 +205,8 @@ def _add_status_uncovered_surface(result: dict) -> None:
 def _add_status_qa_alerts(result: dict) -> None:
     """Append QA alerts and active steering directives to the status result dict."""
     import os as _os
-    _qa_path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))), _st._QA_STATE_FILENAME)
+    from .completion_gates import _qa_state_path
+    _qa_path = _qa_state_path()
     try:
         if _os.path.exists(_qa_path):
             with open(_qa_path) as _fh:

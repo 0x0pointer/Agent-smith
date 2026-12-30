@@ -71,8 +71,11 @@ async def api_clear() -> JSONResponse:
     except Exception:
         pass
 
-    _RECOVERY_SNAP = _api._REPO_ROOT / "recovery_latest.json"
-    _METRICS_FILE  = _api._REPO_ROOT / "pentest_metrics.jsonl"
+    # Resolve via core.paths (RUNTIME_ROOT), where the envelope writes them — not
+    # _REPO_ROOT, which differs under SMITH_WORKDIR and would miss the real files.
+    from core import paths as _paths
+    _RECOVERY_SNAP = _paths.RECOVERY_SNAP_FILE
+    _METRICS_FILE  = _api._METRICS_FILE
     # _COVERAGE_FILE is intentionally omitted — reset() above already wrote the empty state.
     # Deleting it would cause /api/coverage to return {} instead of an empty-but-valid matrix.
     # _SMITH_PID_FILE + _SMITH_CLIENT_FILE are scan-tied pointers — a stale
@@ -305,34 +308,28 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     """Advance a control-plane RUN's phase forward. The worker owns its session, so
     we write the phase into its workdir session.json (the worker reconciles it on its
     next tool call, exactly like single-run), mirror it into the DB snapshot for the
-    dashboard, and queue a steering directive so the agent actually transitions."""
-    import json
-    import os
-    from core import db as _db
+    dashboard and the runs row, and queue a steering directive so the agent actually
+    transitions."""
+    from control_plane import orchestrator
     from core.session import phases as _phases
     from core.steering import steering_queue, RESUME_REQUIRED
-    snap = _db.load_snapshot("session", run_id=run_id) or {}
-    cur = _phases.current_phase(snap)
+
+    from . import _run_session
+    try:                                   # workdir session.json (worker's truth), snapshot fallback
+        doc, path = _run_session.load_run_session(run_id)
+    except orchestrator.UnsafeRunPath:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
+    cur = _phases.current_phase(doc)
     tgt = _PHASE_ALIAS.get(str(target or "").strip().lower()) if target else _phases.forced_next(cur)
     if not tgt or tgt not in _phases.PHASES:
         return JSONResponse({"ok": False, "error": "unknown phase"}, status_code=400)
     if _phases.PHASES.index(tgt) <= _phases.PHASES.index(cur):
         return JSONResponse({"ok": False, "error": "phase only moves forward"}, status_code=400)
     label = _phases.phase_label(tgt)
-    repo = _db.get_repository()
-    row = repo.get_run(run_id) if repo else None
-    wd = (row or {}).get("workdir") or os.path.join("runs", run_id)
-    try:                                   # the worker's own source of truth -> it reconciles
-        sp = os.path.join(wd, "session.json")
-        doc = json.load(open(sp)) if os.path.exists(sp) else {}
-        doc["scan_phase"] = tgt
-        with open(sp, "w") as fh:
-            json.dump(doc, fh)
-    except Exception:
-        _log.exception("phase advance: could not write run session.json for %s", run_id)
-    snap["scan_phase"] = tgt               # immediate dashboard reflection
-    if repo is not None:
-        repo.save_snapshot(run_id, "session", snap)
+    doc["scan_phase"] = tgt
+    # One writer for all three stores: the worker reconciles session.json, the dashboard
+    # reflects the snapshot immediately, and the runs row stays in lockstep.
+    _run_session.write_run_session(run_id, doc, path)
     steering_queue.add_directive(          # reliable cross-process transition signal
         code=RESUME_REQUIRED,
         message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "

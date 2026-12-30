@@ -7,7 +7,7 @@ import json
 from typing import Any
 
 from mcp_server.scan_engine.budget import get_profile
-from mcp_server.scan_engine.envelope._common import Envelope, _REPO_ROOT, _RECOVERY_SNAP_FILE
+from mcp_server.scan_engine.envelope._common import Envelope, _RUNTIME_ROOT, _RECOVERY_SNAP_FILE
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +84,7 @@ def _maybe_write_recovery_snapshot(scan_session: Any) -> None:
         from mcp_server.session_tools import _do_recovery
         from core.coverage import get_matrix
         snap = _RECOVERY_SNAP_FILE.resolve()
-        if _REPO_ROOT.resolve() not in snap.parents:
+        if _RUNTIME_ROOT.resolve() not in snap.parents:
             return
 
         # Build structured checkpoint enriched with coverage state

@@ -2,14 +2,24 @@
 import json
 import os
 
+from core import paths as _paths
 from core import session as scan_session
 
 import mcp_server.session_tools as _st
 
+# Runtime QA state (SMITH_WORKDIR-aware via core.paths) — a control-plane worker must read
+# ITS run's qa_state.json, not the repo-root one of the local scan. The filename still comes
+# from _st._QA_STATE_FILENAME so tests patching that name keep working.
+_QA_STATE_FILE = _paths.QA_STATE_FILE
+
+
+def _qa_state_path() -> str:
+    return os.path.join(os.path.dirname(str(_QA_STATE_FILE)), _st._QA_STATE_FILENAME)
+
 
 def _qa_blockers() -> list[str]:
     """Return completion blockers from open high-urgency, blocking QA alerts."""
-    qa_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), _st._QA_STATE_FILENAME)
+    qa_path = _qa_state_path()
     try:
         if os.path.exists(qa_path):
             with open(qa_path) as _fh:
@@ -44,10 +54,17 @@ def _gate_blockers() -> list[str]:
 
 def _escalation_lead_blockers(data: dict) -> list[str]:
     """Return completion blockers for pending escalation leads."""
+    # Normalise through phases._lead_dicts so a free-text STRING lead (the form models
+    # actually emit) is judged by the same rule the phase gate uses — otherwise a
+    # string "will try X next" lead is invisible here while phases sees it pending.
+    # A dismissed false positive owes no follow-up (same filter as high_findings below).
+    from core.session.phases import lead_dicts
     pending_leads: list[str] = []
     for f in data.get("findings", []):
-        for lead in f.get("escalation_leads", []):
-            if isinstance(lead, dict) and lead.get("status") == "pending":
+        if f.get("status", "confirmed") == "false_positive":
+            continue
+        for lead in lead_dicts(f):
+            if lead.get("status") == "pending":
                 # AR-B9: finding titles + leads are target-derived — fence them
                 # so a reflected/crafted string can't inject into this directive.
                 from core.prompt_fence import fence as _fence
@@ -187,7 +204,11 @@ def _collect_completion_blockers(data: dict, effective: set) -> list[str]:
     # The failure is still recorded in the spider_failures registry + the
     # Phase 4 tool_failures registry so it's visible to QA + dashboards.
 
-    high_findings = [f for f in data.get("findings", []) if f.get("severity") in ("high", "critical")]
+    # A dismissed false positive owes no PoC / evidence — exclude it the same way
+    # core/session/phases.py does, so a dismissed FP can't wedge completion.
+    high_findings = [f for f in data.get("findings", [])
+                     if f.get("severity") in ("high", "critical")
+                     and f.get("status", "confirmed") != "false_positive"]
     missing_poc = [f for f in high_findings if not f.get("poc_files")]
     if missing_poc:
         titles = ", ".join(f["title"] for f in missing_poc[:5])

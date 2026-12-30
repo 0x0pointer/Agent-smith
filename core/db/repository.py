@@ -360,13 +360,14 @@ class DatabaseRepository:
         return dict(row)
 
     def upsert_occurrence(self, schedule_id: str, scheduled_for: str,
-                          status: str = "scheduled") -> int | None:
+                          status: str = "scheduled", started_at: str = "") -> int | None:
         """Materialise one occurrence. Returns its id, or None if it already
-        exists (idempotent via uq_occ) — so the tick can re-materialise freely."""
+        exists (idempotent via uq_occ) — so the tick can re-materialise freely.
+        ``status='queued'`` + ``started_at`` inserts it already claimed (run-now)."""
         row = {
             "schedule_id": schedule_id, "scheduled_for": scheduled_for, "status": status,
             "skip_reason": "", "run_id": "", "created_at": self._now(),
-            "started_at": "", "finished_at": "",
+            "started_at": started_at, "finished_at": "",
         }
         try:
             with self._engine.begin() as conn:
@@ -423,8 +424,13 @@ class DatabaseRepository:
         with self._engine.begin() as conn:
             return [self._occ_row(r) for r in conn.execute(query).mappings().all()]
 
-    def claim_occurrence(self, occ_id: int) -> bool:
-        """Atomically flip scheduled -> queued so two ticks never double-fire."""
+    def claim_occurrence(self, occ_id: int, started_at: str = "") -> bool:
+        """Atomically flip scheduled -> queued so two ticks never double-fire.
+        ``started_at`` stamps the claim time, so orphan recovery can tell an
+        in-flight launch from a crashed one."""
+        vals = {"status": "queued"}
+        if started_at:
+            vals["started_at"] = started_at
         with self._engine.begin() as conn:
             res = conn.execute(
                 update(scheduled_occurrences)
@@ -432,7 +438,7 @@ class DatabaseRepository:
                     (scheduled_occurrences.c.id == occ_id)
                     & (scheduled_occurrences.c.status == "scheduled")
                 )
-                .values(status="queued")
+                .values(**vals)
             )
         return res.rowcount == 1
 

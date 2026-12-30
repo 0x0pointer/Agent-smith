@@ -556,8 +556,8 @@ def _resolve_voice_max_turns(block: dict, set_map: dict, clear: list) -> None:
         raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be a whole number.")
     if n < 1:
         raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns must be at least 1.")
-    if n > 100:
-        raise _FieldError(_F_VOICE_MAX_TURNS, "Max turns is capped at 100.")
+    if n > bridge_svc.MAX_TURNS_CAP:
+        raise _FieldError(_F_VOICE_MAX_TURNS, f"Max turns is capped at {bridge_svc.MAX_TURNS_CAP}.")
     set_map["VOICE_MAX_TURNS"] = str(n)
 
 

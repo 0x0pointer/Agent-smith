@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 from control_plane import orchestrator
 from core import run_context as _run_context
 
+from . import _run_session
 from ._common import router
 
 _LOG = logging.getLogger(__name__)
@@ -171,61 +172,10 @@ _RUN_TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "li
 _TERMINAL_CHOICES = ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT")
 
 
-def _load_run_session(run_id: str):
-    """(session_doc, session_path) for a run. The workdir session.json is the worker's
-    live source of truth; the DB snapshot is the fallback. Raises UnsafeRunPath on a
-    crafted run_id (the orchestrator's containment check)."""
-    from core import db as _db
-
-    repo = _db.get_repository()
-    recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
-    workdir = orchestrator._contained_workdir(run_id, recorded)
-    path = workdir / "session.json"
-    doc: dict = {}
-    try:
-        if path.exists():
-            doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        doc = {}
-    if not isinstance(doc, dict) or not doc:
-        snap = _db.load_snapshot("session", run_id=run_id)
-        doc = snap if isinstance(snap, dict) else {}
-    return doc, path
-
-
-def _write_run_session(run_id: str, doc: dict, path) -> None:
-    """Persist a run's session doc to its workdir (worker reconciles) + the DB snapshot
-    AND the runs-table row, best-effort.
-
-    The runs-table row's ``status`` is what list_runs/get_run return — and the
-    supervisor keys its WORKING/DEAD/paused classification on exactly that. Writing only
-    session.json + the snapshot left the row stale: after an operator resolved an HIR
-    here (status → running in the doc), the row still said 'intervention_required', so
-    the supervisor routed the run to the paused branch and NEVER respawned its dead
-    worker — the resolved scan sat idle with its steering directive unread. upsert_run
-    keeps the row in lockstep with the doc so the supervisor sees the resume."""
-    from core import db as _db
-
-    # CWE-117 / Sonar S5145: run_id originates from a URL path param. Sanitize it to
-    # the run-id charset ([a-z0-9-]) before it reaches any log line or the run store,
-    # so a crafted value (encoded CR/LF, path chars) can't forge log entries. A real
-    # run-<hex> id is unchanged.
-    run_id = _run_context.sanitize_run_id(run_id)
-    try:
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh)
-    except OSError:
-        _LOG.exception("run intervention: could not write session.json for %s", run_id)
-    repo = _db.get_repository()
-    if repo is not None:
-        try:
-            repo.upsert_run(run_id, doc, str(getattr(path, "parent", "") or ""))
-        except Exception:
-            _LOG.debug("run intervention: run-row update failed for %s", run_id, exc_info=True)
-        try:
-            repo.save_snapshot(run_id, "session", doc)
-        except Exception:
-            _LOG.debug("run intervention: snapshot mirror failed for %s", run_id, exc_info=True)
+# One shared writer for a run's session (workdir session.json + runs row + DB
+# snapshot) — also used by triage and phase-advance. See _run_session.
+_load_run_session = _run_session.load_run_session
+_write_run_session = _run_session.write_run_session
 
 
 @router.get("/api/runs/{run_id}/intervention")

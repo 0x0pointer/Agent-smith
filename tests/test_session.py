@@ -1002,9 +1002,11 @@ def test_na_untooled_blocker_fires():
     assert "artifact_id" in result
 
 
-def test_na_untooled_blocker_with_tested_by_ok():
+def test_na_untooled_blocker_free_text_tested_by_not_evidence():
+    # WS-A4: free-text tested_by on an N/A is a claim, not evidence — only an
+    # artifact or na_basis (na_is_evidenced) clears the gate.
     cells = [_cell("ep1", "q", "query", "sqli", status="not_applicable", tested_by="sqlmap")]
-    assert _na_untooled_blocker(cells, {"sqli": "blind bypass"}) is None
+    assert _na_untooled_blocker(cells, {"sqli": "blind bypass"}) is not None
 
 
 def test_na_untooled_blocker_with_artifact_only_ok():

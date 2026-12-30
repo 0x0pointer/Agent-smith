@@ -11,7 +11,7 @@ async def _handle_nmap(target, flags, options):
     _record("nmap", target)
     raw = await _run("nmap", host=_strip_scheme(target), ports=options.get("ports", "top-1000"), flags=flags)
     from mcp_server.scan_engine import wrap
-    return wrap("nmap", raw, {"host": _strip_scheme(target)})
+    return wrap("nmap", raw, {"host": _strip_scheme(target), "flags": flags or ""})
 
 
 async def _handle_naabu(target, flags, options):

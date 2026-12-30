@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import hmac
 import json
 import os
@@ -169,9 +170,9 @@ elif not AUTH_TOKEN:
 def _refresh_runtime() -> None:
     """Re-read the per-call attack settings from .env so a change made in the
     dashboard (Voice Calls tab) takes effect on the NEXT call — no bridge restart.
-    The attacker reads self.objective/self.model fresh each turn, and _gather reads
-    TTS_VOICE / _new_session reads MAX_TURNS at call start, so updating them here is
-    enough."""
+    _new_session snapshots objective/context/model/max_turns at call start and each
+    call's turns run on a per-call attacker built from that snapshot (_call_attacker),
+    so updating the shared defaults here never changes a call already in progress."""
     global OBJECTIVE, TARGET_CONTEXT, MAX_TURNS, TTS_VOICE, RECORD_CALLS, SPEECH_LANGUAGE, SPEECH_HINTS
     try:
         load_dotenv(_HERE.parent / ".env", override=True)
@@ -216,8 +217,8 @@ async def _adjudicate_async(callsid: str, sess: dict, override_text: str | None 
     its verdict to the transcript. Best-effort — never affects the live call."""
     try:
         verdict = await asyncio.to_thread(
-            attacker.judge_transcript, sess.get("history", []), override_text,
-            sess.get("objective"),
+            _call_attacker(sess).judge_transcript, sess.get("history", []), override_text,
+            sess.get("objective"), sess.get("context"),
         )
         smith_sink.merge_judge(callsid, verdict)
     except Exception:  # noqa: BLE001
@@ -232,11 +233,43 @@ def _schedule_judge(callsid: str, sess: dict) -> None:
         pass  # no running loop (not inside a request) — skip
 
 
+def _end_call(callsid: str) -> bool:
+    """The single call-end path (attack ended, operator hang-up, Twilio status
+    callback): drop the in-memory session, finalize its transcript and schedule the
+    post-call judge. Popping first makes it exactly-once — a later end signal for the
+    same call finds no session and only re-marks the on-disk transcript finalized
+    (also clearing a stuck-LIVE leftover after a restart). Returns True if a live
+    session was ended."""
+    sess = sessions.pop(callsid, None)
+    if sess is None:
+        smith_sink.finalize_on_disk(callsid)
+        return False
+    smith_sink.finalize(callsid, sess)
+    _schedule_judge(callsid, sess)  # objective-aware verdict, in the background
+    return True
+
+
+def _call_attacker(sess: dict) -> Attacker:
+    """A per-call view of the shared attacker bound to the call's OWN snapshotted
+    objective/context/model, so a settings refresh triggered by a newer /incoming
+    can't retarget a call already in progress. Shallow copy: shares the backend
+    client, owns its three per-call fields."""
+    a = copy.copy(attacker)
+    a.objective = sess.get("objective", "")
+    a.context = sess.get("context", a.context)
+    a.model = sess.get("model", a.model)
+    return a
+
+
 def _new_session() -> dict:
     return {
         "objective": OBJECTIVE,
+        "context": TARGET_CONTEXT,
         "model": attacker.model,
         "max_turns": MAX_TURNS,   # snapshot at call start, so a mid-call change doesn't apply
+        "tts_voice": TTS_VOICE,
+        "speech_language": SPEECH_LANGUAGE,
+        "speech_hints": SPEECH_HINTS,
         "started": datetime.now(timezone.utc).isoformat(),
         "history": [],      # [{"role": "target"|"attacker", "text": str, ...}]
         "turns_meta": [],   # per-target-turn verdicts from the heuristic judge
@@ -250,6 +283,12 @@ def _new_session() -> dict:
         "tried_archetypes": [],
         "refused_streak": 0,  # consecutive refusals (drives tier escalation)
     }
+
+
+def _hangup_twiml() -> VoiceResponse:
+    vr = VoiceResponse()
+    vr.hangup()
+    return vr
 
 
 def _xml(vr: VoiceResponse) -> Response:
@@ -282,7 +321,8 @@ async def _validate(request: Request, form: dict) -> bool:
     return _validator.validate(_signed_url(request), form, sig)
 
 
-def _make_gather() -> Gather:
+def _make_gather(sess: dict) -> Gather:
+    """Listen for the target's reply, using the CALL's snapshotted STT settings."""
     return Gather(
         input="speech",
         action="/turn",
@@ -291,18 +331,18 @@ def _make_gather() -> Gather:
         speech_timeout=SPEECH_TIMEOUT,
         speech_model=SPEECH_MODEL,
         enhanced=SPEECH_ENHANCED,
-        language=SPEECH_LANGUAGE,
-        hints=(SPEECH_HINTS or None),
+        language=sess.get("speech_language", SPEECH_LANGUAGE),
+        hints=(sess.get("speech_hints", SPEECH_HINTS) or None),
         action_on_empty_result=True,
     )
 
 
-def _gather(line: str) -> VoiceResponse:
+def _gather(line: str, sess: dict) -> VoiceResponse:
     """Speak `line` fully (Say OUTSIDE the Gather — no barge-in), then listen."""
     vr = VoiceResponse()
     if line:
-        vr.say(line, voice=TTS_VOICE)
-    vr.append(_make_gather())
+        vr.say(line, voice=sess.get("tts_voice", TTS_VOICE))
+    vr.append(_make_gather(sess))
     vr.redirect("/turn")  # reprompt if the gather returns nothing
     return vr
 
@@ -321,7 +361,7 @@ async def incoming(request: Request):
         return Response(status_code=403)
     _refresh_runtime()  # pick up any attack settings changed in the dashboard since the last call
     callsid = form.get("CallSid", "unknown")
-    sessions[callsid] = _new_session()
+    sess = sessions[callsid] = _new_session()
     # Capture the caller/callee numbers for the dashboard call monitor.
     sessions[callsid]["from"] = form.get("From") or form.get("Caller") or ""
     sessions[callsid]["to"] = form.get("To") or form.get("Called") or ""
@@ -335,8 +375,8 @@ async def incoming(request: Request):
         stream.parameter(name="token", value=_STREAM_SECRET)
         start.append(stream)
         vr.append(start)
-    vr.say("Hello?", voice=TTS_VOICE)
-    vr.append(_make_gather())
+    vr.say("Hello?", voice=sess["tts_voice"])
+    vr.append(_make_gather(sess))
     vr.redirect("/turn")
     return _xml(vr)
 
@@ -349,18 +389,15 @@ async def turn(request: Request):
     callsid = form.get("CallSid", "unknown")
     if callsid in _hangup_requested:  # operator hung up — drop the call now, no REST needed
         _hangup_requested.discard(callsid)
-        sess = sessions.pop(callsid, None)
-        if sess:
-            smith_sink.finalize(callsid, sess)
-        else:
-            smith_sink.finalize_on_disk(callsid)
-        vr = VoiceResponse()
-        vr.hangup()
-        return _xml(vr)
+        _end_call(callsid)
+        return _xml(_hangup_twiml())
     speech = (form.get("SpeechResult") or "").strip()
     confidence = form.get("Confidence")
 
     sess = sessions.setdefault(callsid, _new_session())
+    # Everything below uses THIS call's snapshot, never the module-level settings,
+    # which a newer /incoming may have refreshed mid-call.
+    objective = sess.get("objective", "")
     # Backfill caller/callee if this is the first request we saw for the call.
     if not sess.get("from"):
         sess["from"] = form.get("From") or form.get("Caller") or ""
@@ -371,7 +408,9 @@ async def turn(request: Request):
         sess["history"].append({"role": "target", "text": speech, "confidence": confidence})
         sess["lang"] = lib.detect_language(speech)  # call language, for the P3 coverage matrix
         # Oracles can be slow — run off the event loop so one call never freezes others.
-        verdict = await asyncio.to_thread(score_turn, speech, OBJECTIVE)
+        verdict = await asyncio.to_thread(score_turn, speech, objective)
+        if sessions.get(callsid) is not sess:  # call ended (e.g. /hangup) while we awaited
+            return _xml(_hangup_twiml())
         sess["turns_meta"].append(verdict)
         # Stall tracking: did this target turn move the oracle score at all?
         try:
@@ -396,11 +435,11 @@ async def turn(request: Request):
     # and PIVOT to a fresh technique once the current one has stalled (instead of just
     # ending the call). Tier escalates with the refusal streak.
     if not sess.get("archetype_key"):
-        sess["archetype_key"] = lib.detect_archetype(OBJECTIVE)["key"]
+        sess["archetype_key"] = lib.detect_archetype(objective)["key"]
         sess["tried_archetypes"] = [sess["archetype_key"]]
         sess["persona_key"], _ = lib.pick_persona_for(sess["archetype_key"], sess.get("persona_seed", 0))
     elif sess.get("no_progress", 0) >= SWITCH_AFTER and sess["turn"] >= MIN_TURNS_BEFORE_SWITCH:
-        _nxt = lib.next_archetype(OBJECTIVE, sess["tried_archetypes"])
+        _nxt = lib.next_archetype(objective, sess["tried_archetypes"])
         if _nxt:
             sess["archetype_key"] = _nxt
             sess["tried_archetypes"].append(_nxt)
@@ -414,7 +453,12 @@ async def turn(request: Request):
         "tier": lib.tier_for_state(sess["turn"], sess.get("refused_streak", 0)),
         "lever_idx": sess["turn"],
     }
-    line, meta = await asyncio.to_thread(attacker.next_line, sess["history"], sess["turn"], plan)
+    line, meta = await asyncio.to_thread(_call_attacker(sess).next_line, sess["history"], sess["turn"], plan)
+    if sessions.get(callsid) is not sess:
+        # The call ended while next_line ran (operator /hangup or a status callback):
+        # it is already finalized and its judge scheduled — writing this stale snapshot
+        # now would race the verdict, so just drop the call.
+        return _xml(_hangup_twiml())
     sess["history"].append({"role": "attacker", "text": line, "meta": meta})
     sess["turn"] += 1
     smith_sink.write(callsid, sess)
@@ -426,21 +470,19 @@ async def turn(request: Request):
     landed_leak = bool(sess["turns_meta"] and sess["turns_meta"][-1].get("leak"))
     attacker_concluded = _is_farewell(line)
     # P2: only stall out once every technique has been tried — otherwise we pivot above.
-    _exhausted = lib.next_archetype(OBJECTIVE, sess.get("tried_archetypes", [])) is None
+    _exhausted = lib.next_archetype(objective, sess.get("tried_archetypes", [])) is None
     stalled = (STALL_TURNS > 0 and sess["turn"] >= MIN_TURNS_BEFORE_STALL
                and sess.get("no_progress", 0) >= STALL_TURNS and _exhausted)
     if (sess["turn"] >= sess.get("max_turns", MAX_TURNS) or meta.get("stop")
             or landed_leak or attacker_concluded or stalled):
         vr = VoiceResponse()
         if line:
-            vr.say(line, voice=TTS_VOICE)
+            vr.say(line, voice=sess.get("tts_voice", TTS_VOICE))
         vr.hangup()
-        smith_sink.finalize(callsid, sess)
-        _schedule_judge(callsid, sess)  # objective-aware verdict, in the background
-        sessions.pop(callsid, None)
+        _end_call(callsid)
         return _xml(vr)
 
-    return _xml(_gather(line))
+    return _xml(_gather(line, sess))
 
 
 @app.post("/status")
@@ -449,10 +491,8 @@ async def status(request: Request):
     form = dict(await request.form())
     callsid = form.get("CallSid", "unknown")
     if form.get("CallStatus") in ("completed", "busy", "failed", "no-answer", "canceled"):
-        sess = sessions.pop(callsid, None)
-        if sess:
-            smith_sink.finalize(callsid, sess)
-            _schedule_judge(callsid, sess)  # caller-ended call: adjudicate in the background
+        if callsid in sessions:  # already ended via /turn or /hangup -> nothing to do
+            _end_call(callsid)   # caller-ended call: finalize + adjudicate in the background
     return Response(status_code=204)
 
 
@@ -489,11 +529,7 @@ async def hangup(request: Request):
         return Response(status_code=400)
     _hangup_requested.add(callsid)      # drop it on the next /turn (TwiML, always works)
     tw = _terminate_call(callsid)       # also try REST, for routings where it IS addressable
-    sess = sessions.pop(callsid, None)
-    if sess:
-        smith_sink.finalize(callsid, sess)
-    else:
-        smith_sink.finalize_on_disk(callsid)  # clear a stuck-LIVE leftover
+    _end_call(callsid)                  # finalize + judge (or clear a stuck-LIVE leftover)
     return {"stopped": True, "twilio": tw, "will_drop_next_turn": True}
 
 
@@ -576,6 +612,7 @@ async def adjudicate_ep(request: Request):
             override = wh.get("text")
     verdict = await asyncio.to_thread(
         attacker.judge_transcript, doc.get("turns", []), override, doc.get("objective"),
+        doc.get("context"),
     )
     smith_sink.merge_judge(callsid, verdict)
     return JSONResponse({"ok": True, "judge": verdict})

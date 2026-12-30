@@ -39,6 +39,16 @@ _TERMINAL = {
 }
 
 
+# A 'queued' occurrence with no run whose claim is younger than this is a launch in
+# flight, not a crash orphan. create_run seeds a workdir + spawns the worker — seconds,
+# not minutes — so 120s is a wide margin while still leaving a crash orphan time to be
+# retried. It is further capped at half the schedule's grace (see _claim_stale_seconds)
+# so a short-grace schedule's orphan is retried inside its window instead of ending
+# 'skipped (missed window)'; the floor keeps a tiny grace from racing a live launch.
+_CLAIM_STALE_SECONDS = 120
+_CLAIM_STALE_FLOOR_SECONDS = 15
+
+
 def _int_env(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, "").strip() or default)
@@ -64,6 +74,13 @@ def _grace(sch: dict, default: int) -> int:
         return default
 
 
+def _claim_stale_seconds(sch: dict | None, grace_default: int) -> int:
+    """How old a claim must be before orphan recovery resets it: min(threshold,
+    grace/2), floored so a launch actually in flight is never reset."""
+    grace = _grace(sch or {}, grace_default)
+    return max(_CLAIM_STALE_FLOOR_SECONDS, min(_CLAIM_STALE_SECONDS, grace // 2))
+
+
 def tick(now: datetime | None = None) -> None:
     """One scheduler pass. Fail-soft: each phase is isolated so one bad schedule
     never stalls the rest, and a DB hiccup is a no-op (like supervisor.tick)."""
@@ -79,7 +96,7 @@ def tick(now: datetime | None = None) -> None:
     except Exception:
         _log.exception("scheduler: materialise failed")
     try:
-        _reconcile(repo, now)
+        _reconcile(repo, now, grace_default)
     except Exception:
         _log.exception("scheduler: reconcile failed")
     try:
@@ -109,7 +126,7 @@ def _materialise(repo, now: datetime, grace_default: int, horizon_days: int) -> 
             repo.update_schedule(sch["id"], next_fire_at=nxt_iso)
 
 
-def _reconcile(repo, now: datetime) -> None:
+def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
     now_iso = now.isoformat()
     # a) finalise running occurrences whose run has terminated.
     for occ in repo.list_occurrences(status="running"):
@@ -124,10 +141,19 @@ def _reconcile(repo, now: datetime) -> None:
         if term:
             repo.set_occurrence(occ["id"], status=term, finished_at=now_iso)
     # b) crash recovery: an occurrence left 'queued' with no run (claimed, then the
-    #    process died before create_run) goes back to 'scheduled' to retry.
+    #    process died before create_run) goes back to 'scheduled' to retry. A claim
+    #    younger than _claim_stale_seconds() is a launch still in flight (e.g. a run-now
+    #    whose create_run is running in a worker thread) — resetting it would let the
+    #    fire phase launch the same occurrence a second time.
     for occ in repo.list_occurrences(status="queued"):
-        if not (occ.get("run_id") or ""):
-            repo.set_occurrence(occ["id"], status="scheduled")
+        if occ.get("run_id") or "":
+            continue
+        claimed_at = recurrence.parse_dt(occ.get("started_at") or "")
+        if claimed_at is not None:
+            stale = _claim_stale_seconds(repo.get_schedule(occ["schedule_id"]), grace_default)
+            if claimed_at > now - timedelta(seconds=stale):
+                continue
+        repo.set_occurrence(occ["id"], status="scheduled", started_at="")
 
 
 def _fire(repo, now: datetime, max_conc: int, grace_default: int) -> None:
@@ -147,26 +173,75 @@ def _fire(repo, now: datetime, max_conc: int, grace_default: int) -> None:
             continue
         if active >= max_conc:
             break                                 # capacity full — leave scheduled, retry next tick
-        if not repo.claim_occurrence(occ["id"]):  # atomic scheduled -> queued
+        if not repo.claim_occurrence(occ["id"], started_at=now_iso):  # atomic scheduled -> queued
             continue
         try:
-            payload = dict(sch.get("payload") or {})
-            payload["producer"] = "scheduler"
-            payload["scheduled_occurrence_id"] = occ["id"]
-            run = orchestrator.create_run(payload)
+            launch_occurrence(repo, sch, occ["id"], now, defer_on_capacity=True)
         except orchestrator.AtCapacityError:
-            # Capacity filled between the pre-check and create_run — defer, don't fail.
-            repo.set_occurrence(occ["id"], status="scheduled")
-            break
-        except Exception as exc:                  # noqa: BLE001 — never let one bad launch stall the rest
-            _log.exception("scheduler: create_run failed for occurrence %s", occ["id"])
-            repo.set_occurrence(occ["id"], status="failed",
-                                skip_reason=f"launch failed: {exc}"[:400], finished_at=now_iso)
-            continue
-        repo.set_occurrence(occ["id"], status="running",
-                            run_id=str(run.get("run_id") or ""), started_at=now_iso)
-        repo.update_schedule(sch["id"], last_fired_at=now_iso)
+            break                                 # deferred (back to 'scheduled') — retry next tick
+        except Exception:                         # noqa: BLE001 — never let one bad launch stall the rest
+            continue                              # marked 'failed' by launch_occurrence
         active += 1
+
+
+def launch_occurrence(repo, sch: dict, occ_id: int, now: datetime, *,
+                      defer_on_capacity: bool) -> dict:
+    """THE launch path for a scheduled occurrence — used by the tick and by the
+    operator's run-now / reschedule. The occurrence must already be CLAIMED
+    ('queued', so neither the fire phase nor orphan recovery will touch it).
+
+    create_run → on success mark it 'running' with the run id and stamp the
+    schedule's ``last_fired_at``; returns the run dict. On failure the occurrence is
+    finalised and the exception re-raised for the caller:
+      * AtCapacityError + ``defer_on_capacity`` → back to 'scheduled' (the tick
+        retries it next pass);
+      * AtCapacityError otherwise (an explicit run-now) → 'skipped', so it is not
+        silently launched later behind the operator's back;
+      * anything else → 'failed'.
+    """
+    from control_plane import orchestrator
+
+    now_iso = now.isoformat()
+    try:
+        payload = dict(sch.get("payload") or {})
+        payload["producer"] = "scheduler"
+        payload["scheduled_occurrence_id"] = occ_id
+        run = orchestrator.create_run(payload)
+    except orchestrator.AtCapacityError as exc:
+        if defer_on_capacity:
+            # Capacity filled between the pre-check and create_run — defer, don't fail.
+            repo.set_occurrence(occ_id, status="scheduled", started_at="")
+        else:
+            repo.set_occurrence(occ_id, status="skipped",
+                                skip_reason=f"at capacity: {exc}"[:400], finished_at=now_iso)
+        raise
+    except Exception as exc:
+        _log.exception("scheduler: create_run failed for occurrence %s", occ_id)
+        repo.set_occurrence(occ_id, status="failed",
+                            skip_reason=f"launch failed: {exc}"[:400], finished_at=now_iso)
+        raise
+    repo.set_occurrence(occ_id, status="running",
+                        run_id=str(run.get("run_id") or ""), started_at=now_iso)
+    repo.update_schedule(sch["id"], last_fired_at=now_iso)
+    return run
+
+
+def fire_now(repo, sch: dict, now: datetime | None = None) -> dict:
+    """Launch a schedule immediately (operator run-now / reschedule). The new
+    occurrence is inserted already claimed, then goes through launch_occurrence —
+    the same path the tick uses. Returns {occurrence_id, run_id}; a launch failure
+    re-raises (AtCapacityError / ValueError / RuntimeError) after the occurrence is
+    finalised, so it never lingers as a due 'scheduled' row."""
+    now = now or datetime.now(UTC)
+    now_iso = now.isoformat()
+    occ_id = repo.upsert_occurrence(sch["id"], now_iso, status="queued", started_at=now_iso)
+    if occ_id is None:                                   # same-second collision
+        occ_id = repo.upsert_occurrence(sch["id"], (now + timedelta(seconds=1)).isoformat(),
+                                        status="queued", started_at=now_iso)
+    if occ_id is None:
+        raise RuntimeError("could not record the run-now occurrence")
+    run = launch_occurrence(repo, sch, occ_id, now, defer_on_capacity=False)
+    return {"occurrence_id": occ_id, "run_id": run.get("run_id")}
 
 
 def summary() -> dict:

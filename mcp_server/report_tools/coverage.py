@@ -827,18 +827,29 @@ async def _run_crosscutting_probe(c, ep, target):
     return None
 
 
-def _format_sweep_report(cells, applied, candidates, blocked, inconclusive, oob_note) -> str:
+def _format_sweep_report(cells, applied, candidates, blocked, inconclusive, oob_note,
+                         unevaluated=None) -> str:
     """Render the operator-facing sweep summary + the CANDIDATES to confirm."""
     from core.prompt_fence import fence as _fence
     lines = [
         f"🧹 SWEEP: probed {len(cells)} pending cell(s) — "
         f"{applied.get('updated', 0)} auto-closed tested_clean, {len(candidates)} candidate(s), "
-        f"{blocked} auth-blocked, {inconclusive} inconclusive."
+        f"{blocked} auth-blocked, {len(unevaluated or [])} not evaluated (405/429), "
+        f"{inconclusive} inconclusive."
     ]
     if oob_note:
         lines.append(oob_note)
     if blocked:
         lines.append("Auth-blocked cells stayed pending — re-run the sweep once authenticated.")
+    if unevaluated:
+        lines.append(
+            f"{len(unevaluated)} cell(s) not evaluated — the probe was bounced with HTTP "
+            f"405 (wrong method) / 429 (throttled) before the app ran it, so they stayed "
+            f"pending (a bounce is not evidence of clean). Re-test with the endpoint's real "
+            f"method / after backing off: "
+            + "; ".join(f"cell {u['cell_id']} [{u['injection']}] — {u['basis']}"
+                        for u in unevaluated[:10])
+            + (" …" if len(unevaluated) > 10 else ""))
     if not candidates:
         lines.append("No exploitable candidates surfaced by the sweep on these cells.")
         return "\n".join(lines)
@@ -903,6 +914,7 @@ async def _do_coverage_sweep(data, cov):
     closures: list[dict] = []
     candidates: list[dict] = []
     blocked = inconclusive = 0
+    unevaluated: list[dict] = []
 
     async def _consume(c, outcome):
         nonlocal blocked, inconclusive
@@ -921,6 +933,9 @@ async def _do_coverage_sweep(data, cov):
                                "artifact_id": artifact_id, "basis": v["basis"]})
         elif verdict == "blocked":
             blocked += 1
+        elif verdict == "unevaluated":  # 405/429 bounce — payload never ran, stays pending
+            unevaluated.append({"cell_id": c["id"], "injection": c["injection_type"],
+                                "basis": v["basis"]})
         else:
             inconclusive += 1
 
@@ -939,7 +954,8 @@ async def _do_coverage_sweep(data, cov):
     oob_note = await _sweep_oob_ssrf(target, m, eps, ep_filter, max_cells, candidates)
 
     return _format_sweep_report(cells, applied, candidates, blocked, inconclusive,
-                                (oob_note + struct_note) if oob_note else struct_note.strip())
+                                (oob_note + struct_note) if oob_note else struct_note.strip(),
+                                unevaluated)
 
 
 def _phase_a_deepwork_redirect(cov_type: str) -> str:

@@ -53,9 +53,23 @@ def _pending_steer_block() -> str:
 # Priority for surfacing ONE blocker at a time under condensed (small/medium)
 # profiles — lower number = fix first. Concrete data prerequisites and required
 # verdicts come before the "re-run deeper" iteration brief.
+#
+# Phase / deep-pivot / surface-cover blockers sit right after QA/GATE:
+#  - DEEP-PIVOT (1): a hard wall on every profile and phase, discharged only by
+#    reaching (or one-probe dead-ending) the discovered internal hosts — nothing
+#    else the agent fixes moves it, so surface it before data-hygiene blockers.
+#  - PHASE A NOT COMPLETE (1): the depth pass must finish (terminal or dismissed
+#    lead) before breadth work counts; it auto-advances, so it is the next action.
+#  - PHASE B NOT COMPLETE (2) / COVER UNCOVERED SURFACE (2): both are "drain the
+#    remaining coverage" — the same tier as EMPTY/LOW COVERAGE.
+# Without these entries they defaulted to 5 and tied with NO POC FILES.
 _BLOCKER_PRIORITY = (
     ("QA BLOCKER", 0),
     ("GATE [", 1),
+    ("DEEP-PIVOT", 1),
+    ("PHASE A NOT COMPLETE", 1),
+    ("PHASE B NOT COMPLETE", 2),
+    ("COVER UNCOVERED SURFACE", 2),
     ("EMPTY COVERAGE MATRIX", 2),
     ("LOW COVERAGE", 2),
     ("INJECTION BREADTH", 3),
@@ -67,12 +81,18 @@ _BLOCKER_PRIORITY = (
     ("NO SPIDER", 7),
     ("NO DIAGRAM", 8),
     ("ITERATION GATE", 9),
+    ("WHITEBOX ITERATION GATE", 9),
 )
 
 
 def _blocker_priority(b: str) -> int:
+    # Match the blocker's LEADING family tag only: several blockers embed finding titles /
+    # leads (attacker-controlled target content), so a substring match anywhere would let a
+    # title containing e.g. 'DEEP-PIVOT' or 'GATE [' reorder the condensed blocker view.
+    # Leading decoration (whitespace, '⛔ ') is stripped before matching.
+    head = str(b).lstrip().lstrip("⛔").lstrip()
     for key, pri in _BLOCKER_PRIORITY:
-        if key in b:
+        if head.startswith(key):
             return pri
     return 5
 

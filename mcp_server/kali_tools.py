@@ -4,7 +4,7 @@ Consolidated kali tool — replaces the kali_exec part of exploitation.py
 from core import cost as cost_tracker
 from core import logger as log
 from core import session as scan_session
-from mcp_server._app import mcp, _clip, _record, _inject_qa_alerts
+from mcp_server._app import mcp, _clip, _record
 
 
 # A request/command that hit its time bound is a LEAD, not just wasted wall-clock —
@@ -80,9 +80,9 @@ async def _kali_run_and_wrap(command: str, timeout: int, proxy: str | None = Non
 
     from mcp_server.scan_engine import wrap
     tool_key = "kali_sqlmap" if command.strip().startswith("sqlmap") else "kali"
-    return _inject_qa_alerts(wrap(
+    return wrap(
         tool_key, raw_output,
-        {"command": command, "_tool": tool_key, "timed_out": timed_out, "proxy": proxy}))
+        {"command": command, "_tool": tool_key, "timed_out": timed_out, "proxy": proxy})
 
 
 @mcp.tool()

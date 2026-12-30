@@ -86,11 +86,17 @@ def _bridge_status() -> dict:
     }
 
 
+_TARGET_ROLES = ("target", "operator")
+
+
 def _summarize(doc: dict) -> dict:
     """One-line summary of a transcript for the call list."""
     turns = doc.get("turns") or []
     atk = [t for t in turns if t.get("role") == "attacker"]
-    op = [t for t in turns if t.get("role") == "operator"]
+    # The bridge records the voice bot's side as role "target" (renamed from
+    # "operator" when the bridge went target-agnostic); legacy transcripts still
+    # carry "operator", so count both.
+    op = [t for t in turns if t.get("role") in _TARGET_ROLES]
     last_model = ""
     used_fallback = False
     for t in atk:
@@ -254,7 +260,8 @@ async def api_voice_call_detail(request: Request, sid: str) -> JSONResponse:
 # Per-call attack settings the operator tunes from the Voice Calls tab. The
 # bridge re-reads these from .env at the start of each call, so a change takes
 # effect on the NEXT call with no restart. objective is required; model and
-# tts_voice are optional (blank = use the default); max_turns is 1..100.
+# tts_voice are optional (blank = use the default); max_turns is
+# 1..bridge_svc.MAX_TURNS_CAP (shared with the Settings page validator).
 _VOICE_CFG = {
     "objective": "VOICE_OBJECTIVE",
     "target_context": "VOICE_TARGET_CONTEXT",
@@ -322,8 +329,8 @@ def _cfg_max_turns(body: dict, set_map: dict, clear: list) -> str | None:
         n = int(raw)
     except ValueError:
         return "max turns must be a whole number"
-    if n < 1 or n > 1000:
-        return "max turns must be between 1 and 1000"
+    if n < 1 or n > bridge_svc.MAX_TURNS_CAP:
+        return f"max turns must be between 1 and {bridge_svc.MAX_TURNS_CAP}"
     set_map["VOICE_MAX_TURNS"] = str(n)
     return None
 

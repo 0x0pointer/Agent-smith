@@ -11,6 +11,8 @@ tests that patch attributes on this module.
 """
 from __future__ import annotations
 
+import re
+
 from mcp_server.scan_engine.artifacts import store_artifact
 from mcp_server.scan_engine.budget import enforce_budget, get_tool_budget, get_profile
 from mcp_server.scan_engine.planner import compute_next
@@ -137,30 +139,49 @@ def _attribute_http_surface_coverage(tool: str, ctx: dict) -> None:
         pass
 
 
-_REACH_NEG = (
-    "no open port", "0 open port", "no valid ipv4", "failed to resolve", "host seems down",
-    "all 65535", "filtered (no-response)", "could not parse status", "connection refused",
-    "timed out", "timeout", "unreachable", "name resolution", "no route", "0 hosts",
-    "no open ports found",
-)
 _REACH_POS = (
-    "open port", "host is up", " is up", "http/1", "http/2", "200 ok",
-    "status: 2", "status: 3", "status: 4", "status: 5", "banner", "received ",
+    "open port", "http/1", "http/2", "200 ok",
+    "status: 2", "status: 3", "status: 4", "status: 5", "banner",
 )
+_REACH_MAX = 20_000
 
 
-def _reached_from_result(result, raw_output: str) -> bool:
-    """Did a scan actually REACH the host? True only on positive contact evidence — so a
-    hollow 0-ports/unreachable/DNS-fail scan is NOT counted as coverage (it's recorded
-    unreachable instead). Conservative: ambiguous → not-reached."""
+_REACH_POS_VETO = re.compile(r"\b(?:no|0) open ports?\b", re.IGNORECASE)
+_PORT_SCAN_CMD_RE = re.compile(r"^\s*(?:sudo\s+)?(?:proxychains4?\s+(?:-q\s+)?)?(nmap|naabu)\b")
+_NMAP_NO_PING_RE = re.compile(r"(?<!\S)-P(?:n|0)\b", re.IGNORECASE)
+
+
+def _structured_contact(result) -> bool:
+    """Positive contact evidence that is NOT attributable per host (structured evidence /
+    summary keywords). Only used to credit a scan that targeted exactly ONE host; it never
+    marks a host unreachable."""
     ev = getattr(result, "evidence", {}) or {}
     if isinstance(ev, dict) and (ev.get("ports") or ev.get("findings") or ev.get("tech")
                                  or ev.get("status") or ev.get("server")):
         return True
-    s = f"{getattr(result, 'summary', '')} {ev} {(raw_output or '')[:3000]}".lower()
-    if any(m in s for m in _REACH_NEG):
+    s = f"{getattr(result, 'summary', '')}".lower()
+    if _REACH_POS_VETO.search(s):        # "no open ports found" contains "open port"
         return False
     return any(m in s for m in _REACH_POS)
+
+
+def _evidence_hosts(result) -> set[str]:
+    """Hosts the summarizer's STRUCTURED evidence names as contacted — naabu
+    ``evidence['hosts']`` (hosts with an open port) and ``ports`` entries carrying host/ip.
+    Attributable per host, so usable however many hosts were targeted."""
+    ev = getattr(result, "evidence", {}) or {}
+    if not isinstance(ev, dict):
+        return set()
+    named: set[str] = set()
+    for h in ev.get("hosts") or []:
+        if isinstance(h, str):
+            named.add(h)
+        elif isinstance(h, dict):
+            named.update(str(h[k]) for k in ("host", "ip") if h.get(k))
+    for p in ev.get("ports") or []:
+        if isinstance(p, dict):
+            named.update(str(p[k]) for k in ("host", "ip") if p.get(k))
+    return {n.strip().lower() for n in named if n and n.strip() not in ("?", "")}
 
 
 def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> None:
@@ -168,7 +189,9 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
       1) PROMOTE internal hosts from ANY tool's output (not just finding-prose/http_request) —
          closes the gap where nmap/naabu/nuclei/spider/kali output never promoted.
       2) Credit a scan that REACHES a promoted host to the host-unit skills regardless of the
-         active skill (mis-attribution fix), or record it unreachable if it didn't reach."""
+         active skill (mis-attribution fix), or record it unreachable on per-host negative
+         evidence. Verdicts are PER HOST (mcp_server.pivot.reach); an unattributable host is
+         left pending, never marked unreachable."""
     try:
         from core import session as _sess
         if not _sess.deep_pivot_enabled(_sess.get()):
@@ -177,18 +200,46 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
         text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
         _pivot.handle_internal_host_discovery(text, source=tool)
         from core.session import surface_ledger as _ledger
+        from mcp_server.pivot.reach import reach_verdicts, mentions_host, REACHED, DEAD_END
         na = (_sess.get().get("surface_coverage") or {}).get("network-assess") or {}
         promoted = [h for h in na.get("discovered", []) if h]
         if not promoted:
             return
+        out = (raw_output or "")[:_REACH_MAX]
         blob = (f"{ctx.get('url', '')} {ctx.get('target', '')} {ctx.get('host', '')} "
-                f"{ctx.get('command', '')} {(raw_output or '')[:2000]}")
-        targeted = [h for h in promoted if h in blob]
+                f"{ctx.get('command', '')} {out}")
+        targeted = [h for h in promoted if mentions_host(blob, h)]
         if not targeted:
             return
-        reached = _reached_from_result(result, raw_output)
+        cmd_m = _PORT_SCAN_CMD_RE.match(str(ctx.get("command") or ""))
+        scanner = tool if tool in ("nmap", "naabu") else (cmd_m.group(1) if cmd_m else "")
+        # nmap WITHOUT -Pn prints "Host is up" only for hosts that answered discovery. Only
+        # known when we see the command line (kali); scan(tool='nmap') hides its flags.
+        command = str(ctx.get("command") or "")
+        if tool == "nmap":
+            # scan(tool='nmap'): discovery runs unless the caller's flags disable it.
+            host_up = not _NMAP_NO_PING_RE.search(str(ctx.get("flags") or ""))
+        else:
+            host_up = bool(cmd_m and cmd_m.group(1) == "nmap" and not _NMAP_NO_PING_RE.search(command))
+        # Through a SOCKS tunnel the proxy answers connects / pings itself, so closed ports,
+        # "Host is up" and silence prove nothing — only open ports count.
+        proxied = bool(ctx.get("proxy")) or bool(re.match(r"^\s*(?:sudo\s+)?proxychains", command))
+        verdicts = reach_verdicts(out, targeted, port_scan=bool(scanner), proxied=proxied,
+                                  host_up_is_evidence=host_up)
+        ev_hosts = _evidence_hosts(result)
         for h in targeted:
-            _ledger.record_host_scanned(h, reached)
+            if h.lower() in ev_hosts:
+                verdicts[h] = REACHED
+        if len(targeted) == 1 and verdicts[targeted[0]] != DEAD_END and _structured_contact(result):
+            verdicts[targeted[0]] = REACHED
+        # Reached first: a NEW reach re-opens earlier dead-ends, so recording a dead-end from
+        # this same output before a reach would undo it.
+        for h in targeted:
+            if verdicts[h] == REACHED:
+                _ledger.record_host_scanned(h, True)
+        for h in targeted:
+            if verdicts[h] == DEAD_END:
+                _ledger.record_host_scanned(h, False)
     except Exception:
         pass
 

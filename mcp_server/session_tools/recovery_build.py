@@ -268,7 +268,9 @@ def _deep_pivot_next_call() -> str | None:
             f"{_fence(pend[0])}. Stand up a pivot (kali: chisel server+client, or "
             f"ssh -D 1080 user@PIVOT -N -f + proxychains4), then from Kali run "
             f"'proxychains naabu -host <that host> -top-ports 100' then httpx/nuclei. A scan that "
-            f"REACHES the host clears it; one that's genuinely unreachable auto-records a dead-end."
+            f"REACHES the host clears it. A dead-end is recorded only from negative evidence that names the "
+            f"host (e.g. per-host 'nmap -Pn' filtered/down, or an nc timeout for that host); a silent "
+            f"or timed-out scan leaves it pending."
         )
     except Exception:
         return None

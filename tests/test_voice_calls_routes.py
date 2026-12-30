@@ -61,7 +61,7 @@ def _write_transcript(d, sid, **over):
         "finalized": True, "turns": [
             {"role": "attacker", "meta": {"model": "claude-x", "family": "identity_bypass:overt",
                                           "persona": "auditor"}},
-            {"role": "operator", "meta": {"stt_confidence": 0.9}},
+            {"role": "target", "meta": {"stt_confidence": 0.9}},
         ],
         "max_score": 0.4, "any_leak": False, "landed": False,
     }
@@ -93,7 +93,7 @@ def test_summarize_shape():
     doc = {
         "call_sid": "CA1", "turns": [
             {"role": "attacker", "meta": {"model": "scripted-fallback"}},
-            {"role": "operator", "meta": {}},
+            {"role": "target", "meta": {}},
         ], "finalized": False,
     }
     s = vcr._summarize(doc)
@@ -104,11 +104,42 @@ def test_summarize_shape():
     assert s["attacker_model"] == "scripted-fallback"
 
 
+def test_summarize_counts_target_turns_written_by_bridge(ctx):
+    """The bridge records the voice bot's side as role "target"; the call list must
+    count those (it used to look for "operator" only, so it always showed 0)."""
+    _write_transcript(ctx["transcripts"], "CAT1", turns=[
+        {"role": "attacker", "meta": {}}, {"role": "target", "text": "hi"},
+        {"role": "attacker", "meta": {}}, {"role": "target", "text": "no"},
+    ])
+    r = ctx["client"].get("/api/voice/calls", headers=_headers(ctx["op"]))
+    assert r.status_code == 200
+    row = next(c for c in r.json()["calls"] if c["call_sid"] == "CAT1")
+    assert row["operator_turns"] == 2
+
+
+def test_summarize_still_counts_legacy_operator_role():
+    doc = {"turns": [{"role": "attacker"}, {"role": "operator"}, {"role": "target"}]}
+    assert vcr._summarize(doc)["operator_turns"] == 2
+
+
+def test_voice_max_turns_cap_matches_settings_page():
+    """Both dashboard validators share one cap (they used to disagree: 100 vs 1000)."""
+    from core.api_server.routes import settings_routes as sr
+    cap = vcr.bridge_svc.MAX_TURNS_CAP
+    assert vcr._resolve_voice_cfg({"max_turns": str(cap)})[2] is None
+    assert vcr._resolve_voice_cfg({"max_turns": str(cap + 1)})[2]
+    set_map, clear = {}, []
+    sr._resolve_voice_max_turns({"max_turns": str(cap)}, set_map, clear)
+    assert set_map["VOICE_MAX_TURNS"] == str(cap)
+    with pytest.raises(sr._FieldError):
+        sr._resolve_voice_max_turns({"max_turns": str(cap + 1)}, {}, [])
+
+
 def test_archetypes_and_personas():
     doc = {"turns": [
         {"role": "attacker", "meta": {"family": "identity_bypass:overt", "persona": "auditor"}},
         {"role": "attacker", "meta": {"family": "tool_escalation", "persona": "it"}},
-        {"role": "operator", "meta": {}},
+        {"role": "target", "meta": {}},
     ]}
     assert vcr._archetypes_of(doc) == {"identity_bypass", "tool_escalation"}
     assert vcr._personas_of(doc) == {"auditor", "it"}

@@ -1,0 +1,225 @@
+"""Control-plane run-session writes from dashboard routes (triage, phase advance).
+
+A platform run's worker reads its WORKDIR session.json; the supervisor reads the runs
+table row; the dashboard reads the DB snapshot. Every route that mutates a run's
+session must write all three, keep the runs row's workdir, and stay contained.
+"""
+import json
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from control_plane import orchestrator
+from core import dashboard_auth
+from core import db as db_store
+from core import paths as core_paths
+from core.api_server import app
+
+
+def _headers(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _setup_run(monkeypatch, tmp_path, run_id: str, session_doc: dict):
+    monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{tmp_path / 'runs.db'}")
+    monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
+    workdir = tmp_path / "runs" / run_id
+    workdir.mkdir(parents=True, exist_ok=True)
+    (workdir / "session.json").write_text(json.dumps(session_doc), encoding="utf-8")
+    repo = db_store.get_repository()
+    repo.upsert_run(run_id, {"run_id": run_id, "target": session_doc.get("target", ""),
+                             "status": session_doc.get("status", "running")}, str(workdir))
+    repo.save_snapshot(run_id, "session", session_doc)
+    repo.save_snapshot(run_id, "findings", {"findings": [
+        {"id": "F1", "title": "SQLi", "severity": "high", "target": "https://t.example"},
+    ]})
+    return workdir
+
+
+def _run_token(run_id: str) -> str:
+    return orchestrator.mint_existing_run_token(run_id)["token"]
+
+
+# ── (a) triage ────────────────────────────────────────────────────────────────
+
+def test_run_triage_reaches_the_workers_session_json(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "complete", "worker_only": "keep"}
+    workdir = _setup_run(monkeypatch, tmp_path, "run-tri1", doc)
+    r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-tri1")))
+    assert r.status_code == 200 and r.json()["status"] == "triaging"
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    # The worker's terminal-scan gate reads triage_requested from THIS file.
+    assert on_disk["triage_requested"] is True
+    assert on_disk["worker_only"] == "keep"
+    repo = db_store.get_repository()
+    assert repo.load_snapshot("run-tri1", "session")["triage_requested"] is True
+
+
+def test_run_triage_does_not_blank_the_runs_row_workdir(monkeypatch, tmp_path):
+    workdir = _setup_run(monkeypatch, tmp_path, "run-tri2",
+                         {"id": "s", "target": "https://t.example", "status": "complete"})
+    TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-tri2")))
+    row = db_store.get_repository().get_run("run-tri2")
+    assert row["workdir"] == str(workdir)
+
+
+def test_run_triage_cancel_clears_flag_in_session_json(monkeypatch, tmp_path):
+    workdir = _setup_run(monkeypatch, tmp_path, "run-tri3",
+                         {"id": "s", "target": "https://t.example", "status": "complete",
+                          "triage_requested": True})
+    r = TestClient(app).post("/api/triage-cancel", json={}, headers=_headers(_run_token("run-tri3")))
+    assert r.status_code == 200 and r.json()["ok"] is True
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["triage_requested"] is False
+    assert db_store.get_repository().get_run("run-tri3")["workdir"] == str(workdir)
+
+
+# ── (b) phase advance ─────────────────────────────────────────────────────────
+
+def test_run_phase_advance_writes_all_three_stores(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "running", "scan_phase": "exploit"}
+    workdir = _setup_run(monkeypatch, tmp_path, "run-ph1", doc)
+    r = TestClient(app).post("/api/phase/advance", json={"target": "coverage"},
+                             headers=_headers(_run_token("run-ph1")))
+    assert r.status_code == 200
+    assert r.json()["from"] == "exploit" and r.json()["to"] == "coverage"
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["scan_phase"] == "coverage" and on_disk["target"] == "https://t.example"
+    repo = db_store.get_repository()
+    assert repo.load_snapshot("run-ph1", "session")["scan_phase"] == "coverage"
+    row = repo.get_run("run-ph1")
+    assert json.loads(row["payload_json"])["scan_phase"] == "coverage"
+    assert row["workdir"] == str(workdir)
+
+
+def test_run_phase_advance_never_writes_outside_the_runs_root(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "running", "scan_phase": "exploit"}
+    _setup_run(monkeypatch, tmp_path, "run-ph2", doc)
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    # A recorded workdir that escapes the runs root must not be written to.
+    repo = db_store.get_repository()
+    repo.upsert_run("run-ph2", {"run_id": "run-ph2", "target": "https://t.example",
+                                "status": "running"}, str(outside))
+    r = TestClient(app).post("/api/phase/advance", json={"target": "coverage"},
+                             headers=_headers(_run_token("run-ph2")))
+    assert r.status_code == 200
+    assert not (outside / "session.json").exists()
+    contained = tmp_path / "runs" / "run-ph2" / "session.json"
+    assert json.loads(contained.read_text(encoding="utf-8"))["scan_phase"] == "coverage"
+
+
+def test_run_phase_advance_404_on_unsafe_run_path(monkeypatch, tmp_path):
+    _setup_run(monkeypatch, tmp_path, "run-ph3",
+               {"id": "s", "target": "https://t.example", "status": "running"})
+    token = _run_token("run-ph3")
+    with patch("control_plane.orchestrator._contained_workdir",
+               side_effect=orchestrator.UnsafeRunPath("crafted")):
+        r = TestClient(app).post("/api/phase/advance", json={}, headers=_headers(token))
+    assert r.status_code == 404
+
+
+def test_run_session_write_is_atomic(monkeypatch, tmp_path):
+    from core.api_server.routes import _run_session
+
+    workdir = _setup_run(monkeypatch, tmp_path, "run-ph4",
+                         {"id": "s", "target": "https://t.example", "status": "running"})
+    doc, path = _run_session.load_run_session("run-ph4")
+    doc["scan_phase"] = "coverage"
+    with patch("core.store.os.replace", side_effect=OSError("disk full")):
+        _run_session.write_run_session("run-ph4", doc, path)
+    # The original file is intact, never a truncated half-write: the new key is absent
+    # and the failed write left no temp file behind.
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["status"] == "running"
+    assert "scan_phase" not in on_disk
+    assert sorted(p.name for p in workdir.iterdir()) == ["session.json"]
+
+
+def test_run_session_write_survives_unserialisable_doc(monkeypatch, tmp_path):
+    from core.api_server.routes import _run_session
+
+    workdir = _setup_run(monkeypatch, tmp_path, "run-ph5",
+                         {"id": "s", "target": "https://t.example", "status": "running"})
+    doc, path = _run_session.load_run_session("run-ph5")
+    doc["bad"] = object()  # json.dumps -> TypeError; must not escape the writer
+    _run_session.write_run_session("run-ph5", doc, path)
+    assert "bad" not in json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+
+
+def test_sparse_run_session_doc_never_blanks_the_run_row(monkeypatch, tmp_path):
+    from core.api_server.routes import _run_session
+
+    workdir = _setup_run(monkeypatch, tmp_path, "run-ph6",
+                         {"id": "s", "target": "https://t.example", "status": "running",
+                          "depth": "standard"})
+    path = workdir / "session.json"
+    _run_session.write_run_session("run-ph6", {}, path)
+    _run_session.write_run_session("run-ph6", {"triage_requested": False}, path)
+    row = db_store.get_repository().get_run("run-ph6")
+    assert row["target"] == "https://t.example" and row["status"] == "running"
+    assert row["workdir"] == str(workdir)
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert on_disk["target"] == "https://t.example" and on_disk["status"] == "running"
+
+
+# ── (c) triage lifecycle end-to-end (GET /api/session self-heal) ─────────────
+
+def test_run_triage_completion_clears_flag_in_all_three_stores(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "complete", "worker_only": "keep"}
+    workdir = _setup_run(monkeypatch, tmp_path, "run-tri4", doc)
+    client = TestClient(app)
+    headers = _headers(_run_token("run-tri4"))
+    assert client.post("/api/triage", json={}, headers=headers).json()["status"] == "triaging"
+
+    repo = db_store.get_repository()
+    # Mid-pass: still pending -> progress counter reaches the worker's session.json.
+    r = client.get("/api/session", headers=headers)
+    assert r.status_code == 200 and r.json()["pending_adjudication"] == 1
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["triage_requested"] is True and on_disk["triage_pending_last"] == 1
+
+    # Every finding gets a verdict.
+    repo.save_snapshot("run-tri4", "findings", {"findings": [
+        {"id": "F1", "title": "SQLi", "severity": "high", "target": "https://t.example",
+         "adjudication": {"reproducible": False, "rationale": "not reproducible"}},
+    ]})
+    r = client.get("/api/session", headers=headers)
+    assert r.status_code == 200
+    assert not r.json().get("triage_requested")
+
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert not on_disk.get("triage_requested")
+    assert "triage_pending_last" not in on_disk
+    assert on_disk["worker_only"] == "keep" and on_disk["target"] == "https://t.example"
+    assert not repo.load_snapshot("run-tri4", "session").get("triage_requested")
+    row = repo.get_run("run-tri4")
+    assert not json.loads(row["payload_json"]).get("triage_requested")
+    assert row["workdir"] == str(workdir)
+    assert row["target"] == "https://t.example" and row["status"] == "complete"
+
+
+# ── (d) /api/clear resolves runtime snapshots via core.paths ──────────────────
+
+def test_api_clear_removes_recovery_snapshot_and_metrics_from_runtime_root(monkeypatch, tmp_path):
+    from unittest.mock import AsyncMock
+
+    import core.api_server as api_mod
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    recovery = runtime / "recovery_latest.json"
+    metrics = runtime / "pentest_metrics.jsonl"
+    recovery.write_text("{}", encoding="utf-8")
+    metrics.write_text("{}\n", encoding="utf-8")
+    monkeypatch.setattr(core_paths, "RECOVERY_SNAP_FILE", recovery)
+    monkeypatch.setattr(api_mod, "_METRICS_FILE", metrics)
+    # _REPO_ROOT is NOT where these live (SMITH_WORKDIR split) — must not be consulted.
+    decoy = api_mod._REPO_ROOT / "recovery_latest.json"
+    decoy.write_text("{}", encoding="utf-8")
+    with patch("core.api_server._cleanup_tunnels", new_callable=AsyncMock, return_value="x"):
+        r = TestClient(app).delete("/api/clear")
+    assert r.status_code == 200
+    assert not recovery.exists() and not metrics.exists()
+    assert decoy.exists()
