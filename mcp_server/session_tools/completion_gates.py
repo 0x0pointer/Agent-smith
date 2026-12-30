@@ -34,13 +34,31 @@ def _qa_blockers() -> list[str]:
     return []
 
 
-def _gate_blockers() -> list[str]:
-    """Return completion blockers for unsatisfied gates."""
+def _gate_blockers(r=None) -> list[str]:
+    """Return completion blockers for unsatisfied gates. The missing skills come from the
+    readiness ``skill_owed`` obligations (F4 — the SAME per-skill bar Phase A's exit uses,
+    ``gates.skill_worked_in``), grouped per non-deferred gate in session order. ``r`` is the
+    ``Readiness`` complete() assessed after its reconcile + advance (assessed live when omitted)."""
+    from core.prompt_fence import fence as _fence
+    from mcp_server.session_tools import readiness_render as _render
+    if r is None:
+        from core.session import readiness as _readiness
+        r = _readiness.assess()
+    owed = _render.owed_skills_by_gate(r)
+    if not owed:
+        return []
+    sess = scan_session.get() or {}
     blockers: list[str] = []
-    for gate in scan_session.pending_gates():
-        missing = sorted(set(gate["required_skills"]) - set(gate.get("satisfied_skills", [])))
+    for gate in sess.get("gates", []) or []:
+        if not isinstance(gate, dict):
+            continue
+        missing = owed.get(str(gate.get("id", "") or ""))
+        if not missing:
+            continue
         blockers.append(
-            f"GATE [{gate['id']}]: {gate['trigger']} — "
+            # The trigger is built from target-derived text (URLs, hosts, scanner output): fence
+            # it. The gate id is code-owned, so the leading 'GATE [<id>]' tag is unchanged.
+            f"GATE [{gate['id']}]: {_fence(gate.get('trigger', ''))} — "
             f"required skill(s) not yet invoked: {', '.join(missing)}. "
             f"Chain into these skills and do their work (a tool firing under the skill clears it). "
             f"If a required skill genuinely CANNOT run on this target — the trigger was a false "
@@ -99,31 +117,25 @@ def _finding_quality_blockers(high_findings: list[dict]) -> str | None:
         f"Add evidence and reproduction steps before completing:\n    {sample}{more}"
     )
 
-def _phase_completion_blocker() -> str | None:
-    """Advance the scan phase to saturation, then return a completion blocker if the scan is
-    not yet in SYNTHESIS (Phase C). Ensures the deep pass (A) → coverage (B) → synthesis (C)
-    all run before completion, instead of finishing early in Phase A. None once in C."""
+def _phase_completion_blocker(r=None) -> str | None:
+    """Return a completion blocker while the scan is not yet in SYNTHESIS (Phase C), None once in
+    C. Ensures the deep pass (A) → coverage (B) → synthesis (C) all run before completion,
+    instead of finishing early in Phase A.
+
+    A pure read: the phase is NOT advanced here — complete() advances once (``readiness.advance``)
+    before the blockers are collected and threads the resulting ``Readiness`` in as ``r``; when
+    called without one, the live readiness is assessed."""
     from core import session as _sess
-    from core.session import phases as _phases
-    _sess.maybe_advance_phase()   # catch the phase up before we judge completion
-    cur = _sess.get()
-    if not cur:
+    if not _sess.get():
         return None
-    ph = _phases.current_phase(cur)
-    if ph == _phases.SYNTHESIS:
-        return None
-    if ph == _phases.EXPLOIT:
-        return (
-            "PHASE A NOT COMPLETE — you can't finish yet. Drive EVERY high/critical finding to a "
-            "terminal (RCE / pivot / takeover) or a documented dead-end (dismissed escalation_lead), "
-            "and attempt every provable exploit bridge. The scan AUTO-ADVANCES to Phase B (coverage) "
-            "the moment depth saturates — keep hunting, don't stop to summarise."
-        )
-    return (
-        "PHASE B NOT COMPLETE — drain the pending coverage cells (report(action='coverage', "
-        "data={type:'sweep'}) / bulk_tested). The scan AUTO-ADVANCES to Phase C (synthesis) at 0 "
-        "pending, where you compose the final kill-chains and then complete."
-    )
+    if r is None:
+        from core.session import readiness as _readiness
+        r = _readiness.assess()
+    # All wording lives in the renderer: the leading 'PHASE A/B NOT COMPLETE' tags stay
+    # byte-identical (blocker_response._blocker_priority keys on them), the body names what the
+    # phase still owes (fenced evidence, no method), and Phase C returns None.
+    from mcp_server.session_tools import readiness_render as _render
+    return _render.phase_blocker(r)
 
 
 def _deep_pivot_host_blocker() -> str | None:
@@ -152,8 +164,10 @@ def _deep_pivot_host_blocker() -> str | None:
         return None
 
 
-def _collect_completion_blockers(data: dict, effective: set) -> list[str]:
-    """Run all completion gate checks and return the list of blocker strings."""
+def _collect_completion_blockers(data: dict, effective: set, r=None) -> list[str]:
+    """Run all completion gate checks and return the list of blocker strings. ``r`` is the
+    ``Readiness`` complete() assessed right after its single phase advance, so every blocker sees
+    the same phase state (assessed live when omitted)."""
     blockers: list[str] = []
 
     # Skill-chain gates HARD-BLOCK completion only on the enforcing (full / capable
@@ -163,14 +177,14 @@ def _collect_completion_blockers(data: dict, effective: set) -> list[str]:
     # not formally running each skill workflow (the game-then-stall failure).
     from mcp_server.scan_engine.budget import get_profile
     if get_profile().get("enforce_coverage", True):
-        blockers.extend(_st._gate_blockers())
-        # Three-phase: advance the phase to saturation first, then block completion until
-        # SYNTHESIS (Phase C) so all three phases actually run — a run can't finish early in
+        blockers.extend(_st._gate_blockers(r))
+        # Three-phase: complete() has already advanced the phase on saturation; block completion
+        # until SYNTHESIS (Phase C) so all three phases actually run — a run can't finish early in
         # the deep pass (A) and skip breadth (B) + synthesis (C). Dischargeable by progressing
         # (each phase saturates); the operator's force-complete still bypasses it. CTF/benchmark
         # runs are exempt (single-flag goal — phase bookkeeping is overhead, same as coverage).
         if not _st._has_ctf_flag(data):
-            phase_blocker = _phase_completion_blocker()
+            phase_blocker = _phase_completion_blocker(r)
             if phase_blocker:
                 blockers.append(phase_blocker)
     blockers.extend(_st._qa_blockers())

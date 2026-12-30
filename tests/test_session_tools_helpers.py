@@ -1755,15 +1755,27 @@ def test_concrete_next_call_depth_resume_beats_breadth(monkeypatch):
 
 
 def test_depth_resume_call_none_without_bridge(monkeypatch):
+    # F2: the depth-resume line is the first bridge_open obligation (phantom-filtered, discharged,
+    # fenced) — not the raw candidate_chains head. Non-bridge chain kinds never qualify.
+    import core.session as scan_session
+    import core.findings as findings
     import mcp_server.session_tools.recovery_build as rb
+    from core.prompt_fence import fence
+    monkeypatch.setattr(scan_session, "get", lambda: {"status": "running",
+                                                      "scan_phase": "coverage"})
+    monkeypatch.setattr(findings, "_load", lambda: {"findings": [
+        {"id": "a", "title": "LFI", "severity": "high", "status": "confirmed"},
+        {"id": "b", "title": "Upload", "severity": "high", "status": "confirmed"}],
+        "chains": []})
     monkeypatch.setattr("core.graph.build_graph", lambda: object())
     monkeypatch.setattr("core.graph.candidate_chains", lambda g: [{"kind": "cred_leak"}])
-    assert rb._depth_resume_call() is None            # only primitive_unblock bridges qualify
+    assert rb._depth_resume_call() is None            # only bridge kinds qualify
     monkeypatch.setattr("core.graph.candidate_chains",
                         lambda g: [{"kind": "primitive_unblock", "provider_id": "a",
                                     "blocked_id": "b", "primitive": "file_read"}])
     out = rb._depth_resume_call()
-    assert out and "RESUME DEPTH" in out and "file_read" in out
+    assert out and "RESUME DEPTH" in out and fence("file_read") in out
+    assert "report(" not in out
 
 
 def test_concrete_next_call_all_done_completes(monkeypatch):

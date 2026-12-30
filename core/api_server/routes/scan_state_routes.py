@@ -279,6 +279,28 @@ def _phase_session(request: Request) -> dict:
     return scan_session.get() or {}
 
 
+def _phase_hint(request: Request, cur: dict) -> str | None:
+    """The 'looks saturated — advance when ready' hint. On an OPERATOR-GATED single-process run it
+    is computed LIVE (``readiness.assess().next_phase`` — a pure read, never written back): the
+    persisted ``phase_advice`` is only refreshed by write paths (complete / recovery / the Phase-A
+    drain gate) that a gated run is steered away from, so it can be missing or stale, and this hint
+    is the operator's only cue to advance. An autonomous run moves the phase itself, and a
+    control-plane run (``run_id``) has no in-process findings/graph to assess, so both keep the
+    persisted value. Fail-soft → the persisted value."""
+    stored = cur.get("phase_advice")
+    if cur.get("status") != "running" or getattr(getattr(request, "state", None), "run_id", None):
+        return stored
+    try:
+        from core.session import gates as _gates
+        if not _gates._phases_operator_gated(cur):
+            return stored
+        from core.session import readiness as _readiness
+        return _readiness.assess().next_phase
+    except Exception:
+        _log.debug("live phase hint failed", exc_info=True)
+        return stored
+
+
 @router.get("/api/phase")
 async def api_phase(request: Request) -> JSONResponse:
     """Current scan phase + advisory hint, for the dashboard's phase control."""
@@ -289,7 +311,7 @@ async def api_phase(request: Request) -> JSONResponse:
         return JSONResponse({
             "phase": phase,
             "label": _phases.phase_label(phase),
-            "advice": cur.get("phase_advice"),         # phase it COULD advance to (advisory only)
+            "advice": _phase_hint(request, cur),        # phase it COULD advance to (advisory only)
             "next": _phases.forced_next(phase),         # the next forward phase (for the button)
             "phases": list(_phases.PHASES),
             "running": cur.get("status") == "running",
@@ -309,9 +331,13 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     we write the phase into its workdir session.json (the worker reconciles it on its
     next tool call, exactly like single-run), mirror it into the DB snapshot for the
     dashboard and the runs row, and queue a steering directive so the agent actually
-    transitions."""
+    transitions. The state change is ``readiness.apply_transition`` — the same one the
+    in-process ``gates._apply_phase_transition`` applies — so the stale advisory
+    ``phase_advice`` is cleared here too, and a ``PHASE_ADVANCE … (operator)`` note is
+    appended to the run's own pentest.log."""
     from control_plane import orchestrator
     from core.session import phases as _phases
+    from core.session.readiness import apply_transition
     from core.steering import steering_queue, RESUME_REQUIRED
 
     from . import _run_session
@@ -326,10 +352,11 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     if _phases.PHASES.index(tgt) <= _phases.PHASES.index(cur):
         return JSONResponse({"ok": False, "error": "phase only moves forward"}, status_code=400)
     label = _phases.phase_label(tgt)
-    doc["scan_phase"] = tgt
+    apply_transition(doc, tgt)
     # One writer for all three stores: the worker reconciles session.json, the dashboard
     # reflects the snapshot immediately, and the runs row stays in lockstep.
     _run_session.write_run_session(run_id, doc, path)
+    _run_session.append_run_note(run_id, path, f"PHASE_ADVANCE {cur} → {tgt} (operator): {label}")
     steering_queue.add_directive(          # reliable cross-process transition signal
         code=RESUME_REQUIRED,
         message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "
@@ -344,10 +371,12 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
 
 @router.post("/api/phase/advance")
 async def api_phase_advance(request: Request) -> JSONResponse:
-    """Operator advances the scan phase FORWARD (dashboard button). Phases never auto-advance —
-    Phase A runs as thorough/long as you want, and you move to the Phase-B sweep fallback and
-    Phase-C synthesis by hand. Body (optional): {"target": "coverage"|"synthesis"|"b"|"c"};
-    omit target = next phase forward."""
+    """Operator advances the scan phase FORWARD (dashboard button), IGNORING saturation — the
+    human can move on EARLY at any time. Phases also auto-advance on genuine saturation
+    (``readiness.advance``) unless the run is operator-gated (per-scan wizard flag or
+    ``SMITH_OPERATOR_GATED_PHASES``), in which case this button is the only way forward.
+    Body (optional): {"target": "coverage"|"synthesis"|"b"|"c"}; omit target = next phase
+    forward."""
     try:
         try:
             body = await request.json()

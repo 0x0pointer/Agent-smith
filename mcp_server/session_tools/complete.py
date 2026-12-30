@@ -51,13 +51,12 @@ def _fully_saturated(current: dict, findings_data: dict) -> bool:
     also advance early), so reaching synthesis means A and B were each saturated or operator-advanced;
     we re-check all three predicates defensively before an autonomous finalize. Returns False (keep
     digging) until the whole A→B→C pipeline is done."""
-    from core.session import phases as _phases
     from core.coverage import get_matrix
-    if _phases.current_phase(current) != _phases.SYNTHESIS:
-        return False
-    return (_phases.depth_saturated(current, findings_data)
-            and _phases.coverage_saturated(get_matrix())
-            and _phases.synthesis_saturated(findings_data))
+    from core.session import phases as _phases
+    from core.session import readiness as _readiness
+    snap = _readiness.Snapshot(sess=current or {}, findings_data=findings_data or {},
+                               matrix=get_matrix(), enforce_deep=_phases.enforce_deep_safe())
+    return _readiness.assess(snap).finalize_eligible
 
 
 def _operator_signed_off_complete(current: dict) -> bool:
@@ -71,6 +70,17 @@ def _operator_signed_off_complete(current: dict) -> bool:
         choice = str((iv.get("resolution") or {}).get("choice") or "").strip().upper()
         return choice.startswith("COMPLETE")
     return False
+
+
+def _signoff_facts() -> list[str]:
+    """Factual one-liners for the sign-off HIR, rendered from the live readiness (phase reached,
+    blocking / advisory obligations still owed) instead of hard-coded claims. Fail-soft."""
+    try:
+        from core.session import readiness as _readiness
+        from .readiness_render import signoff_summary
+        return signoff_summary(_readiness.assess())
+    except Exception:
+        return []
 
 
 def _completion_held_for_operator(current: dict) -> str | None:
@@ -106,10 +116,7 @@ def _completion_held_for_operator(current: dict) -> str | None:
              "this operator-attended run never self-marks complete. Review the findings and "
              "the coverage matrix, then finalize from the dashboard (Complete Scan), or resume "
              "it to keep hunting / widen coverage."),
-            ["auto-advanced A→B→C on genuine saturation",
-             "every applicable hunt skill mined; every high/critical finding pursued",
-             "every confirmed foothold class weaponized or documented as a dead-end",
-             "coverage matrix drained; every provable exploit chain pursued or dismissed"],
+            _signoff_facts(),
             ["COMPLETE — finalize the scan (dashboard Complete Scan button)",
              "KEEP_GOING — resume and keep hunting / widen coverage"],
         )
@@ -154,20 +161,26 @@ def _autonomous_finalize(reason: str) -> str:
     )
 
 
-def _thorough_keep_working_response(current: dict) -> str:
+def _thorough_keep_working_response(current: dict, r=None) -> str:
     """Directive returned to the AGENT when it calls complete() but the scan is NOT yet fully
-    saturated — it keeps working (never finishes early). PHASE-AWARE: Phase A hands back the deep
-    hunt (not 'burn cells'), Phase B drains the matrix, Phase C composes. Phases auto-advance on
-    saturation (maybe_advance_phase), and once the whole A→B→C pipeline is saturated the caller
-    finalizes autonomously — so this directive is only ever the 'still work to do' branch."""
+    saturated — it keeps working (never finishes early). PHASE-AWARE: each phase's text names what
+    that phase still owes (rendered from the readiness obligations — fenced evidence, no method),
+    plus, in B and C, any obligation an earlier phase left behind (F7: it still holds the final
+    completion). Prescriptive hints are a separate, OPTIONAL block. The phase was already advanced
+    on saturation by the caller (one ``readiness.advance`` per complete() path — this function
+    never advances), and once the whole A→B→C pipeline is saturated it finalizes autonomously —
+    so this directive is only ever the 'still work to do' branch. ``r`` is the caller's
+    post-advance ``Readiness`` (assessed live when omitted)."""
     from core import session as _sess
     from core.session import phases as _phases
     from core import findings as _findings
-    _sess.maybe_advance_phase()   # progress through the phases on each complete() call (on saturation)
     now = _sess.get() or current
-    # Genuinely exhausted after that advance? Finalize instead of looping on 'keep working'.
+    # Genuinely exhausted? Finalize instead of looping on 'keep working'.
     if _fully_saturated(now, _findings._load()):
         return _autonomous_finalize("autonomous_saturated")
+    from .recovery_build import (_SUGGESTED_HEADING, _exploit_hunt_call, _live_readiness,
+                                 _owed_block, _residue_block, _synthesis_call)
+    r = _live_readiness(r)
     phase = _phases.current_phase(now)
     header = (
         "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
@@ -186,13 +199,32 @@ def _thorough_keep_working_response(current: dict) -> str:
             header += "\n" + _adv
     except Exception:
         pass
-    from .recovery_build import _exploit_hunt_call, _synthesis_call
     if phase == _phases.EXPLOIT:
-        return header + "\n\n" + _exploit_hunt_call()
+        return header + "\n\n" + _exploit_hunt_call(r)
     if phase == _phases.SYNTHESIS:
-        return header + "\n\n" + _synthesis_call()
-    # COVERAGE (Phase B) — drain the matrix.
+        return header + "\n\n" + _synthesis_call(r)
+    # COVERAGE (Phase B) — what the matrix still owes, plus any Phase-A residue (F7).
     lines = [header]
+    lines.extend(_owed_block(r, _phases.COVERAGE, "Phase B still owes:"))
+    lines.extend(_residue_block(r))
+    # F4: owed skills come from the readiness skill_owed obligations (non-deferred gates). The
+    # blocking ones are already named by the Phase-A residue above, so only the advisory ones
+    # (weak profiles) are listed here — never the same skill twice.
+    missing: list[str] = []
+    if r is not None:
+        try:
+            from mcp_server.session_tools import readiness_render as _render
+            missing = sorted({s for skills in _render.owed_skills_by_gate(
+                r, advisory_only=True).values() for s in skills})
+        except Exception:
+            missing = []
+    if missing:
+        lines.append(
+            f"  • Skills not yet run: {', '.join(missing)} — chain each APPLICABLE one and do its "
+            "work. If one cannot run here (false-positive trigger / absent precondition, e.g. "
+            "reverse-shell with no RCE), dismiss its gate with a documented dead-end instead of "
+            "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
+    lines.append(_SUGGESTED_HEADING)
     try:
         from core.coverage import get_matrix
         pending = sum(1 for c in get_matrix().get("matrix", []) if c.get("status") == "pending")
@@ -203,15 +235,6 @@ def _thorough_keep_working_response(current: dict) -> str:
                 "report(action='coverage', data={type:'auto_crosscutting'}), then next_batch/bulk_tested.")
     except Exception:
         pass
-    gates = [g for g in (current.get("gates") or []) if g.get("status") == "pending"]
-    missing = sorted({s for g in gates
-                      for s in (set(g.get("required_skills", [])) - set(g.get("satisfied_skills", [])))})
-    if missing:
-        lines.append(
-            f"  • Skills not yet run: {', '.join(missing)} — chain each APPLICABLE one and do its "
-            "work. If one cannot run here (false-positive trigger / absent precondition, e.g. "
-            "reverse-shell with no RCE), dismiss its gate with a documented dead-end instead of "
-            "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
     lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
@@ -246,10 +269,13 @@ def _thorough_gate(current: dict) -> str:
     _st._analysis_passes += 1
     current["analysis_passes"] = _st._analysis_passes
     _st.scan_session._flush()
-    _st.scan_session.maybe_advance_phase()   # thorough progresses through the phases too
     # Evaluate skill-chain gates honestly so unrun mandatory skills surface in the brief.
     _st.scan_session.restore_gates()
     _st.scan_session.reconcile_worked_gates()
+    # The ONE phase advance of the thorough path (after the gates are reconciled, like
+    # _do_complete): up to A→B→C in a single call when both phases are saturated.
+    from core.session import readiness as _readiness
+    _readiness.advance(max_steps=2)
     min_passes = _st._min_iterations()
     if _st._analysis_passes < min_passes:
         brief = (
@@ -288,12 +314,13 @@ def _surface_cover_nudge():
     return None
 
 
-def _blocker_response_or_none(data):
+def _blocker_response_or_none(data, r=None):
     """Evaluate completion blockers with the progress-aware HIR accounting; return a
     blocker response to send back, or None when the scan is clear to complete. Extracted
-    from _do_complete to keep its cognitive complexity bounded."""
+    from _do_complete to keep its cognitive complexity bounded. ``r`` is the post-advance
+    ``Readiness`` threaded through to the phase blocker."""
     effective = _st._effective_tools()
-    blockers = _st._collect_completion_blockers(data, effective)
+    blockers = _st._collect_completion_blockers(data, effective, r=r)
     # Progress-aware HIR (condensed profiles): blockers surfaced one at a time, so a model
     # clearing them across several complete() calls is progressing, not stalling. When the
     # count DROPS, refund the attempt budget; HIR still fires when the count is stuck.
@@ -384,19 +411,26 @@ def _do_complete():
     _st.scan_session.restore_gates()
     _st.scan_session.reconcile_worked_gates()
 
-    resp = _blocker_response_or_none(data)
+    # The ONE phase advance of this complete() call — after the gates are reconciled and BEFORE
+    # the blockers, so every blocker, the finalize decision and the keep-working text see the
+    # same phase state. Moves up to A→B→C when both phases are saturated (as the three
+    # single-step advances it replaces could).
+    from core.session import readiness as _readiness
+    _readiness.advance(max_steps=2)
+    r = _readiness.assess()
+
+    resp = _blocker_response_or_none(data, r)
     if resp is not None:
         return resp
 
     _schedule_digest_writeback_best_effort()   # progress digest to Source on each clean complete()
 
-    # Quality gates pass. Walk the phase forward on saturation, then decide: FINISH only when
+    # Quality gates pass. Decide (the phase was already walked forward above): FINISH only when
     # the whole A→B→C pipeline is genuinely exhausted (_fully_saturated) — otherwise there is
     # still a phase to drain, so keep digging. This is what stops a scan ending early on a thin
     # surface: passing the blocker gates is necessary but not sufficient; the systematic coverage
     # (Phase B) and synthesis (Phase C) sweeps must also saturate first. Applies to every scan
     # type, so an autonomous run self-completes instead of hanging on a human sign-off.
-    scan_session.maybe_advance_phase()
     current_now = scan_session.get() or current0
     if _fully_saturated(current_now, data):
         return _autonomous_finalize("autonomous_saturated")
@@ -405,7 +439,7 @@ def _do_complete():
 
     # Surface any active steering directives inline (session() bypasses the envelope pipeline),
     # then send the agent back to the work still owed in the current phase.
-    keep_working = _thorough_keep_working_response(current_now)
+    keep_working = _thorough_keep_working_response(current_now, r)
     try:
         from core.steering import steering_queue
         active = steering_queue.get_active()

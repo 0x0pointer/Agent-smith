@@ -17,12 +17,15 @@ def _phase_label(current: dict) -> str:
 def _do_status():
     summary = cost_tracker.get_summary()
     data = findings_store._load()
-    scan_session.maybe_advance_phase()   # saturation-driven exploit → coverage → synthesis
+    # READ-ONLY (F3): status never advances the phase or writes phase_advice — it reports the
+    # live phase readiness instead. The phase moves only on write paths (complete, recovery,
+    # the Phase-A drain gate) via core.session.readiness.advance.
     current = scan_session.get() or {}
     remaining = scan_session.remaining(summary) if current else {}
     from core.coverage import get_matrix
     cov = get_matrix()
     result = _build_status_base(current, summary, remaining, cov, data)
+    _add_status_phase_readiness(result, current)
     _add_status_work_queue(result, cov)
     _add_status_uncovered_surface(result)
     _add_status_qa_alerts(result)
@@ -133,6 +136,21 @@ def _build_status_base(
     if current.get("source_instance"):
         result["source_instance"] = current["source_instance"]
     return result
+
+
+def _add_status_phase_readiness(result: dict, current: dict) -> None:
+    """Append the live (never persisted) phase readiness: what the current phase still owes,
+    whether it is ready to advance, residue from earlier phases. Output field only; fail-soft.
+    Only for a RUNNING scan: ``assess()`` evaluates nothing otherwise (e.g. paused under an HIR),
+    and an empty Readiness would falsely report 'nothing owed / ready to advance'."""
+    if not current or current.get("status") != "running":
+        return
+    try:
+        from core.session import readiness as _readiness
+        from . import readiness_render as _render
+        result["phase_readiness"] = _render.status_block(_readiness.assess())
+    except Exception:
+        pass
 
 
 def _add_status_work_queue(result: dict, cov: dict) -> None:

@@ -193,7 +193,7 @@ def _do_recovery():
     # from the coverage floor too, so telling the agent to "drain ALL pending" over
     # cells nothing can close contradicts the gate and sends it chasing uncloseable
     # work. Aligns recovery with coverage_gates._floor_view.
-    from mcp_server.session_tools.coverage_gates import _NO_AUTOCLOSER_TYPES
+    from core.session.phases import NO_AUTOCLOSER_TYPES as _NO_AUTOCLOSER_TYPES
     pending_count = sum(
         1 for c in cov.get("matrix", [])
         if c["status"] == "pending" and c.get("injection_type") not in _NO_AUTOCLOSER_TYPES

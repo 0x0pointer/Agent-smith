@@ -223,3 +223,47 @@ def test_api_clear_removes_recovery_snapshot_and_metrics_from_runtime_root(monke
     assert r.status_code == 200
     assert not recovery.exists() and not metrics.exists()
     assert decoy.exists()
+
+
+# ── F9: the control-plane phase writer uses readiness.apply_transition ────────────────────
+
+def test_F9_run_phase_advance_clears_phase_advice_and_logs(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "running",
+           "scan_phase": "exploit", "phase_advice": "coverage"}
+    workdir = _setup_run(monkeypatch, tmp_path, "run-f9a", doc)
+    r = TestClient(app).post("/api/phase/advance", json={},
+                             headers=_headers(_run_token("run-f9a")))
+    assert r.status_code == 200 and r.json()["to"] == "coverage"
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    # The stale advisory hint is cleared exactly as the in-process transition clears it.
+    assert on_disk["scan_phase"] == "coverage" and on_disk["phase_advice"] is None
+    snap = db_store.get_repository().load_snapshot("run-f9a", "session")
+    assert snap["phase_advice"] is None
+    log = (workdir / "logs" / "pentest.log").read_text(encoding="utf-8")
+    assert "NOTE         PHASE_ADVANCE exploit → coverage (operator): " in log
+    assert "[run-f9a]" in log
+
+
+def test_F9_run_phase_advance_goes_through_apply_transition(monkeypatch, tmp_path):
+    from core.session import readiness
+
+    doc = {"id": "s", "target": "https://t.example", "status": "running", "scan_phase": "coverage"}
+    _setup_run(monkeypatch, tmp_path, "run-f9b", doc)
+    calls = []
+    real = readiness.apply_transition
+    monkeypatch.setattr(readiness, "apply_transition",
+                        lambda d, nxt: calls.append(nxt) or real(d, nxt))
+    r = TestClient(app).post("/api/phase/advance", json={"target": "c"},
+                             headers=_headers(_run_token("run-f9b")))
+    assert r.status_code == 200 and calls == ["synthesis"]
+
+
+def test_F9_rejected_advance_writes_no_log(monkeypatch, tmp_path):
+    doc = {"id": "s", "target": "https://t.example", "status": "running", "scan_phase": "coverage"}
+    workdir = _setup_run(monkeypatch, tmp_path, "run-f9c", doc)
+    r = TestClient(app).post("/api/phase/advance", json={"target": "exploit"},
+                             headers=_headers(_run_token("run-f9c")))
+    assert r.status_code == 400
+    assert not (workdir / "logs" / "pentest.log").exists()
+    on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert on_disk["scan_phase"] == "coverage" and "phase_advice" not in on_disk

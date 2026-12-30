@@ -38,6 +38,14 @@ def phase_label(phase: str) -> str:
     return _LABEL.get(phase, phase)
 
 
+def phase_index(phase: str | None) -> int:
+    """Position of ``phase`` in A→B→C; an unknown phase sorts after every real one."""
+    try:
+        return PHASES.index(phase)
+    except ValueError:
+        return len(PHASES)
+
+
 # ── Saturation predicates (each dischargeable via documented dead-ends) ──────────
 
 def _tools_run(sess: dict) -> set:
@@ -77,10 +85,11 @@ _RECON_TOOLS = frozenset({
     "testssl", "garak", "transform", "semgrep", "trufflehog",
 })
 
-# Cell types with no auto-closer — expected to linger pending; must not pin Phase B (mirrors
-# mcp_server.session_tools.coverage_gates._NO_AUTOCLOSER_TYPES; duplicated so core stays free
-# of an mcp_server import).
-_NO_AUTOCLOSER_TYPES = frozenset({"rate_limit", "method_tampering", "jwt", "race", "bfla"})
+# Cell types with no auto-closer — expected to linger pending; must not pin Phase B. THE single
+# copy: mcp_server.session_tools.coverage_gates._NO_AUTOCLOSER_TYPES and recovery import this same
+# object (core stays free of an mcp_server import). _NO_AUTOCLOSER_TYPES is kept as the alias.
+NO_AUTOCLOSER_TYPES = frozenset({"rate_limit", "method_tampering", "jwt", "race", "bfla"})
+_NO_AUTOCLOSER_TYPES = NO_AUTOCLOSER_TYPES
 
 
 def _recon_done(sess: dict) -> bool:
@@ -96,13 +105,6 @@ def _hunt_attempted(sess: dict) -> bool:
                for s in (sess or {}).get("skill_history", []) or [])
 
 
-def _worked_skills(sess: dict) -> set:
-    """The set of skills that have done attributable WORK (a tool fired while active), by the
-    same `worked` flag _hunt_attempted uses."""
-    return {e.get("skill") for e in (sess or {}).get("skill_history", []) or []
-            if isinstance(e, dict) and e.get("worked")}
-
-
 def _enforce_deep_skills() -> bool:
     """Whether A→B requires the WHOLE applicable-skill sweep (full/enforcing profile) or just
     the single-skill bar (weak local profiles). Forcing the full sweep on a small model
@@ -115,37 +117,27 @@ def _enforce_deep_skills() -> bool:
         return True
 
 
-def _skills_exhausted(sess: dict) -> bool:
-    """Every APPLICABLE hunt skill has actually WORKED — the deep-skill sweep is done, so Phase A
-    ran all its skills (web-exploit AND param-fuzz AND business-logic AND credential-audit AND the
-    conditional post-exploit/cloud/container/lateral ones), not just one. The mandatory
-    skill-chain gates ARE the applicability logic: each is opened by a real trigger (an endpoint
-    type discovered, or a confirmed RCE / IMDS / container / internal reach), so 'all gates
-    satisfied' == 'all applicable skills ran' — no hand-kept list to drift. Reads the per-skill
-    `worked` flags directly (not gate.status) so it doesn't depend on reconcile_worked_gates
-    having run this cycle. DISCHARGEABLE and never a deadlock: a skill blocked by the environment
-    still 'works' by running and documenting the dead-end, and the operator can N/A a gate. On
-    weak profiles it delegates to the single-skill bar (already checked by depth_saturated)."""
-    if not _enforce_deep_skills():
-        return True
-    worked = _worked_skills(sess)
-    for g in (sess or {}).get("gates", []) or []:
-        if g.get("status") in ("satisfied", "not_applicable"):
-            continue  # not_applicable = an operator/agent-documented dead-end (dismiss_gate)
-        req = set(g.get("required_skills", []) or [])
-        if req and not req.issubset(worked):
-            return False
-    return True
+def chain_finding_ids(findings_data: dict) -> frozenset:
+    """THE canonical set of finding ids that appear in any filed chain step. Malformed entries
+    (a non-dict chain or step) are skipped — they are not chains — and ``None`` ends are dropped
+    (a missing step end never matches a real finding id). Re-exported as
+    ``core.session.readiness.chain_finding_ids``."""
+    out: set = set()
+    for ch in (findings_data or {}).get("chains", []) or []:
+        if not isinstance(ch, dict):
+            continue
+        for s in ch.get("steps", []) or []:
+            if isinstance(s, dict):
+                for k in ("from_finding_id", "to_finding_id"):
+                    v = s.get(k)
+                    if v is not None:
+                        out.add(v)
+    return frozenset(out)
 
 
 def _chain_fids(findings_data: dict) -> set:
-    out: set = set()
-    for ch in findings_data.get("chains", []) or []:
-        for s in ch.get("steps", []) or []:
-            if isinstance(s, dict):
-                out.add(s.get("from_finding_id"))
-                out.add(s.get("to_finding_id"))
-    return out
+    """Mutable copy of ``chain_finding_ids`` (the lenient 'part of a filed chain' bar)."""
+    return set(chain_finding_ids(findings_data))
 
 
 def _lead_dicts(f: dict) -> list:
@@ -235,10 +227,17 @@ _NONFOOTHOLD_TITLE_MARKERS: tuple[str, ...] = (
 # cannot stand a confirmed foothold down with a sentence.
 
 
-def _artifact_on_disk(artifact_id: str) -> bool:
+def _artifact_on_disk(artifact_id: str, artifact_exists=None) -> bool:
     """True if ``artifacts/<artifact_id>.txt`` exists — the same disk-existence convention as
     mcp_server.scan_engine.artifacts.artifact_exists, replicated here via core.paths so this core
-    predicate never imports mcp_server. Fail-soft → False."""
+    predicate never imports mcp_server. ``artifact_exists`` (optional) replaces the disk check —
+    the injection seam a pure snapshot uses. Fail-soft → False (a raising checker counts as
+    'not on disk', so the STRICT bar never loosens on an error)."""
+    if artifact_exists is not None:
+        try:
+            return bool(artifact_exists(artifact_id))
+        except Exception:
+            return False
     try:
         from core import paths as _paths
         aid = (artifact_id or "").strip()
@@ -250,14 +249,24 @@ def _artifact_on_disk(artifact_id: str) -> bool:
 _ARTIFACT_ID_RE = None  # lazily compiled
 
 
-def _lead_has_proof(lead: dict) -> bool:
+def _check_artifact(check, artifact_id: str) -> bool:
+    """Apply an artifact-existence checker fail-soft (an error → not on disk, keeping STRICT)."""
+    try:
+        return bool(check(artifact_id))
+    except Exception:
+        return False
+
+
+def _lead_has_proof(lead: dict, artifact_exists=None) -> bool:
     """A resolution is PROVEN when it carries a weaponization-attempt artifact that EXISTS on
     disk — evidence the model actually tried (a failed exec_sandbox, an OOB poll with no
     callback, an http attempt the target refused), not a free-text 'RCE path blocked'. This is
     the teeth behind Fix 1: a critical foothold can only be written off as a dead-end once a real
     attempt is on record, so a model can no longer stand a primitive down with a sentence.
     Sources: an explicit artifact_id field on the lead, or an artifact-id token embedded in the
-    lead / result / evidence prose (the forgiving path for the bare-dict form models emit)."""
+    lead / result / evidence prose (the forgiving path for the bare-dict form models emit).
+    ``artifact_exists`` (optional) replaces the disk check; ``None`` resolves the module's
+    ``_artifact_on_disk`` AT CALL TIME (so a monkeypatched one-arg stub is honoured)."""
     if not isinstance(lead, dict):
         return False
     global _ARTIFACT_ID_RE
@@ -272,20 +281,21 @@ def _lead_has_proof(lead: dict) -> bool:
             cands.append(v.strip())
     blob = " ".join(str(lead.get(k, "") or "") for k in ("lead", "result", "evidence", "note"))
     cands.extend(_ARTIFACT_ID_RE.findall(blob))
-    return any(_artifact_on_disk(a) for a in cands)
+    check = artifact_exists if artifact_exists is not None else _artifact_on_disk
+    return any(_check_artifact(check, a) for a in cands)
 
 
-def _resolved_lead_proven(f: dict) -> bool:
+def _resolved_lead_proven(f: dict, artifact_exists=None) -> bool:
     """STRICT foothold discharge (Fix 1): a done/dismissed escalation_lead counts ONLY when it is
     backed by a weaponization-attempt artifact on disk (_lead_has_proof). Genuine weaponization
     files a code-exec CHAIN (the other discharge path in unweaponized_foothold_classes), so this
     predicate is the honest-dead-end lane: you may write a foothold off, but only after a proven
     attempt. Deliberately NOT used for the synthesis bridge discharge, which stays lenient."""
-    return any(l.get("status") in ("done", "dismissed") and _lead_has_proof(l)
+    return any(l.get("status") in ("done", "dismissed") and _lead_has_proof(l, artifact_exists)
                for l in _lead_dicts(f))
 
 
-def _foothold_class(f: dict) -> str | None:
+def foothold_class(f: dict) -> str | None:
     """The foothold CLASS of a finding (sqli / file_read / cmdi / ssti / deser / upload), or
     None. Generic vuln-class tradecraft, not a per-target rule. Resolution order:
 
@@ -317,6 +327,9 @@ def _foothold_class(f: dict) -> str | None:
     return None
 
 
+_foothold_class = foothold_class   # legacy private alias (phases' own unit tests)
+
+
 def _code_exec_chain_fids(findings_data: dict) -> set:
     """Finding ids in a FILED chain whose terminal is real code-exec — the terminal finding
     PROVIDES code_exec, or the chain's terminal_impact reads as RCE/shell. App-layer takeover
@@ -325,9 +338,12 @@ def _code_exec_chain_fids(findings_data: dict) -> set:
     to RCE. Chains require on-disk transition artifacts to be filed, so this signal is hard to
     fake."""
     from core.graph import primitives as prim
-    findings = {f.get("id"): f for f in findings_data.get("findings", [])}
+    findings = {f.get("id"): f for f in findings_data.get("findings", []) or []
+                if isinstance(f, dict)}
     out: set = set()
     for ch in findings_data.get("chains", []) or []:
+        if not isinstance(ch, dict):
+            continue   # malformed entry — not a chain (never hides the real ones)
         steps = ch.get("steps", []) or []
         if not steps:
             continue
@@ -347,27 +363,28 @@ def _code_exec_chain_fids(findings_data: dict) -> set:
     return out
 
 
-def unweaponized_foothold_classes(findings_data: dict) -> set:
+def unweaponized_foothold_classes(findings_data: dict, artifact_exists=None) -> set:
     """Foothold CLASSES among confirmed high/critical findings that are neither weaponized (a
     proven code-exec chain covers a finding of the class) nor dismissed (a done/dismissed
-    escalation_lead on any finding of the class). Deduped by class. Fail-soft → empty set
-    (never wedges a transition on a read error)."""
+    escalation_lead on any finding of the class). Deduped by class. ``artifact_exists`` is the
+    optional disk-check seam (see _lead_has_proof). Fail-soft → empty set (never wedges a
+    transition on a read error)."""
     try:
         weaponized = _code_exec_chain_fids(findings_data)
         by_class: dict[str, list] = {}
-        for f in findings_data.get("findings", []):
-            if f.get("severity") not in ("high", "critical"):
+        for f in findings_data.get("findings", []) or []:
+            if not isinstance(f, dict) or f.get("severity") not in ("high", "critical"):
                 continue
             if f.get("status", "confirmed") == "false_positive":
                 continue
-            cls = _foothold_class(f)
+            cls = foothold_class(f)
             if cls:
                 by_class.setdefault(cls, []).append(f)
         owed = set()
         for cls, fs in by_class.items():
             if any(f.get("id") in weaponized for f in fs):
                 continue  # class weaponized via a proven code-exec chain (on-disk transitions)
-            if any(_resolved_lead_proven(f) for f in fs):
+            if any(_resolved_lead_proven(f, artifact_exists) for f in fs):
                 continue  # class written off as a dead-end — but PROVEN by a weaponization-attempt
                           # artifact on disk (Fix 1), never a free-text 'blocked'
             owed.add(cls)
@@ -376,72 +393,108 @@ def unweaponized_foothold_classes(findings_data: dict) -> set:
         return set()
 
 
+def bridge_items(findings_data: dict, bridges=None) -> list[dict]:
+    """The UNATTEMPTED compositional bridges, as the surviving candidate dicts: a same-host
+    primitive_unblock (finding B provides the primitive A needs) OR a lateral_pivot (a finding
+    REACHES an internal host via a pivot mechanism — SSRF/RCE/LFI — that hasn't been driven in).
+    Reuses the composition obligation's own discharge logic, so 'no open bridge' means exactly
+    what that gate means — and both kinds discharge through the SAME agent-controllable signals
+    (filed chain, or the terminal finding PURSUED, which includes a dismissed escalation-lead =
+    documented dead-end), so neither can wedge.
+
+    ``bridges`` is the candidate list to filter; ``None`` resolves it from the global graph AT
+    CALL TIME (``core.graph.candidate_chains(core.graph.build_graph())`` — exactly one positional
+    argument, so the suite's ``lambda g:`` stubs keep working). NOT fail-soft: a graph error
+    raises, so callers can tell 'no bridges' from 'bridges could not be evaluated' (open_bridges
+    keeps the fail-soft count)."""
+    if bridges is None:
+        import core.graph as _g
+        bridges = _g.candidate_chains(_g.build_graph())
+    chain_fids = _chain_fids(findings_data)
+    findings = {f.get("id"): f for f in findings_data.get("findings", [])}
+
+    def _real(fid: str) -> bool:
+        """A candidate endpoint is a genuine bridge only when it resolves to a REAL confirmed
+        finding — not a false positive, and not a phantom id the graph synthesised. Phantom
+        candidates are what kept this count above zero forever (the Phase-A wedge): the graph
+        regenerates speculative bridges whose endpoints are not real findings, so they can
+        never be 'covered' or 'dismissed' and depth never saturates."""
+        f = findings.get(fid)
+        return bool(f) and f.get("status", "confirmed") != "false_positive"
+
+    out: list[dict] = []
+    for b in bridges or []:
+        if not isinstance(b, dict):
+            continue
+        kind = b.get("kind")
+        if kind == "primitive_unblock":
+            pid, bid = b.get("provider_id", ""), b.get("blocked_id", "")
+            if not _real(pid) or not _real(bid):
+                continue  # phantom candidate — not a real unblock obligation, never counts
+            # Discharged when a filed chain covers both ends OR the blocked finding is already
+            # PURSUED (driven to a terminal, or a documented dead-end). Using _pursued (not
+            # merely 'dismissed') makes predicate (iv) a subset of (iii): once every
+            # high/critical finding is pursued, every real bridge's blocked end is too, so
+            # open_bridges reaches 0 exactly when depth is genuinely mined out — the cure for
+            # the never-saturating wedge.
+            covered = pid in chain_fids and bid in chain_fids
+            if covered or _pursued(findings.get(bid, {}) or {}, chain_fids):
+                continue
+            out.append(b)
+        elif kind == "lateral_pivot":
+            # A finding REACHES an internal host via a pivot mechanism (the only cross-host
+            # rule). finding_ids = [source] or [source, finding-on-reached-host]; the LAST is
+            # the terminal. Phantom-guarded like above (all ends must be real confirmed
+            # findings). Discharged when a filed chain covers every end OR the terminal is
+            # PURSUED — identical discharge surface to primitive_unblock, so the internal-pivot
+            # obligation is real but always drainable (prove it, or dismiss the lead as a
+            # documented dead-end).
+            fids = [x for x in (b.get("finding_ids") or []) if x]
+            if not fids or not all(_real(x) for x in fids):
+                continue
+            covered = all(x in chain_fids for x in fids)
+            # Discharged when a filed chain covers every end, OR the terminal is PURSUED, OR the
+            # pivot SOURCE (fids[0]) is pursued (Fix 6b). Dismissing the pivot MECHANISM itself —
+            # "SSRF reaches 169.254.169.254 but the metadata creds are unreachable / the pod is
+            # isolated" — documents the whole lateral pivot as a dead-end, so it must zero the
+            # bridge even when the graph lists an un-pursued terminal finding on the reached
+            # host. Without this, a provable-impossible internal pivot wedged synthesis forever
+            # (the efb9 stall: coverage drained, phase=synthesis, but open_bridges never hit 0).
+            if (covered
+                    or _pursued(findings.get(fids[-1], {}) or {}, chain_fids)
+                    or _pursued(findings.get(fids[0], {}) or {}, chain_fids)):
+                continue
+            out.append(b)
+    return out
+
+
 def open_bridges(findings_data: dict) -> int:
-    """Count of UNATTEMPTED compositional bridges: a same-host primitive_unblock (finding B
-    provides the primitive A needs) OR a lateral_pivot (a finding REACHES an internal host via a
-    pivot mechanism — SSRF/RCE/LFI — that hasn't been driven in). Reuses the composition
-    obligation's own discharge logic, so 'no open bridge' means exactly what that gate means — and
-    both kinds discharge through the SAME agent-controllable signals (filed chain, or the terminal
-    finding PURSUED, which includes a dismissed escalation-lead = documented dead-end), so neither
-    can wedge. Fail-soft → 0 (never blocks a transition on a graph error)."""
+    """Count of UNATTEMPTED compositional bridges (see bridge_items). Fail-soft → 0 (never blocks
+    a transition on a graph error)."""
     try:
-        from core.graph import build_graph, candidate_chains
-        chain_fids = _chain_fids(findings_data)
-        findings = {f.get("id"): f for f in findings_data.get("findings", [])}
-
-        def _real(fid: str) -> bool:
-            """A candidate endpoint is a genuine bridge only when it resolves to a REAL confirmed
-            finding — not a false positive, and not a phantom id the graph synthesised. Phantom
-            candidates are what kept this count above zero forever (the Phase-A wedge): the graph
-            regenerates speculative bridges whose endpoints are not real findings, so they can
-            never be 'covered' or 'dismissed' and depth never saturates."""
-            f = findings.get(fid)
-            return bool(f) and f.get("status", "confirmed") != "false_positive"
-
-        n = 0
-        for b in candidate_chains(build_graph()):
-            kind = b.get("kind")
-            if kind == "primitive_unblock":
-                pid, bid = b.get("provider_id", ""), b.get("blocked_id", "")
-                if not _real(pid) or not _real(bid):
-                    continue  # phantom candidate — not a real unblock obligation, never counts
-                # Discharged when a filed chain covers both ends OR the blocked finding is already
-                # PURSUED (driven to a terminal, or a documented dead-end). Using _pursued (not
-                # merely 'dismissed') makes predicate (iv) a subset of (iii): once every
-                # high/critical finding is pursued, every real bridge's blocked end is too, so
-                # open_bridges reaches 0 exactly when depth is genuinely mined out — the cure for
-                # the never-saturating wedge.
-                covered = pid in chain_fids and bid in chain_fids
-                if covered or _pursued(findings.get(bid, {}) or {}, chain_fids):
-                    continue
-                n += 1
-            elif kind == "lateral_pivot":
-                # A finding REACHES an internal host via a pivot mechanism (the only cross-host
-                # rule). finding_ids = [source] or [source, finding-on-reached-host]; the LAST is
-                # the terminal. Phantom-guarded like above (all ends must be real confirmed
-                # findings). Discharged when a filed chain covers every end OR the terminal is
-                # PURSUED — identical discharge surface to primitive_unblock, so the internal-pivot
-                # obligation is real but always drainable (prove it, or dismiss the lead as a
-                # documented dead-end).
-                fids = [x for x in (b.get("finding_ids") or []) if x]
-                if not fids or not all(_real(x) for x in fids):
-                    continue
-                covered = all(x in chain_fids for x in fids)
-                # Discharged when a filed chain covers every end, OR the terminal is PURSUED, OR the
-                # pivot SOURCE (fids[0]) is pursued (Fix 6b). Dismissing the pivot MECHANISM itself —
-                # "SSRF reaches 169.254.169.254 but the metadata creds are unreachable / the pod is
-                # isolated" — documents the whole lateral pivot as a dead-end, so it must zero the
-                # bridge even when the graph lists an un-pursued terminal finding on the reached
-                # host. Without this, a provable-impossible internal pivot wedged synthesis forever
-                # (the efb9 stall: coverage drained, phase=synthesis, but open_bridges never hit 0).
-                if (covered
-                        or _pursued(findings.get(fids[-1], {}) or {}, chain_fids)
-                        or _pursued(findings.get(fids[0], {}) or {}, chain_fids)):
-                    continue
-                n += 1
-        return n
+        return len(bridge_items(findings_data))
     except Exception:
         return 0
+
+
+def enforce_deep_safe() -> bool:
+    """``_enforce_deep_skills()`` looked up at CALL TIME (so a monkeypatched profile is honoured),
+    fail-safe → True (the deep bar). The ONE copy — readiness and every caller use it."""
+    try:
+        return bool(_enforce_deep_skills())
+    except Exception:
+        return True
+
+
+def _readiness(sess: dict, findings_data: dict, matrix: dict | None, *, bridges=None):
+    """``readiness.assess`` over an explicit snapshot. Imported lazily: readiness imports this
+    module at load time, so a top-level import would be circular. ``matrix=None`` means "not
+    supplied" (the skill bar's deep-requirement cell check reads the on-disk matrix, as
+    ``gates.skill_worked`` does)."""
+    from core.session import readiness as _rd
+    return _rd.assess(_rd.Snapshot(sess=sess or {}, findings_data=findings_data or {},
+                                   matrix=matrix, enforce_deep=enforce_deep_safe(),
+                                   bridges=bridges))
 
 
 def depth_saturated(sess: dict, findings_data: dict) -> bool:
@@ -450,71 +503,54 @@ def depth_saturated(sess: dict, findings_data: dict) -> bool:
     dischargeable, so it always terminates, but only once depth is genuinely mined out:
       1. recon has run AND at least one hunt skill did real work (the hunt started);
       2. every APPLICABLE hunt skill has run — all mandatory skill-chain gates worked, i.e. the
-         FULL skill sweep, not just one skill (_skills_exhausted);
+         FULL skill sweep, not just one skill (deep profile only), judged by the SAME per-skill
+         bar the GATE completion blocker uses (``gates.skill_worked_in``: the ai-redteam deep
+         requirement and the >=3-call / 2-entry mined bar for hunt skills — F4);
       2b. every confirmed foothold CLASS (SQLi / LFI·traversal·XXE / cmdi / SSTI / deser / upload)
          is WEAPONIZED to its terminal (a proven code-exec chain) or DISMISSED (a documented
-         dead-end lead) — the generic depth-primacy obligation, deduped by class, enforced only
-         on the deep profile (unweaponized_foothold_classes);
+         dead-end lead backed by an on-disk artifact) — enforced only on the deep profile;
       3. every high/critical finding is PURSUED — driven to a terminal, or a documented
          dead-end (dismissed escalation_lead);
       4. no provable exploit BRIDGE is left unattempted.
     It deliberately does NOT advance on the model's own 'I want to sweep' signal: that breadth
     pull is the regression being fixed, so only objective depth-exhaustion moves the phase — the
-    Phase-A DRAIN refusal instead redirects a premature sweep back into the deep work still owed."""
-    if not _recon_done(sess) or not _hunt_attempted(sess):
-        return False  # the deep hunt hasn't genuinely run yet — keep hunting
-    if not _skills_exhausted(sess):
-        return False  # applicable skills still owe their deep pass — keep hunting, don't drift to breadth
-    if _enforce_deep_skills() and unweaponized_foothold_classes(findings_data):
-        return False  # a confirmed foothold class (SQLi/LFI/cmdi/SSTI/deser/upload) is not yet
-                      # weaponized to its terminal and not dismissed — drive it to RCE (prove a
-                      # chain) or document the dead-end before drifting to breadth. The generic
-                      # depth-primacy gate: confirming a foothold is not the finish line.
-    highs = [f for f in findings_data.get("findings", [])
-             if f.get("severity") in ("high", "critical")
-             and f.get("status", "confirmed") != "false_positive"]
-    # No un-pursued high-value finding AND no unattempted bridge → depth is exhausted. (When
-    # highs is empty and the hunt has run, this correctly saturates — a hardened target moves
-    # on to breadth rather than spinning in Phase A.)
-    chain_fids = _chain_fids(findings_data)
-    if not all(_pursued(f, chain_fids) for f in highs):
-        return False
-    return open_bridges(findings_data) == 0
+    Phase-A DRAIN refusal instead redirects a premature sweep back into the deep work still owed.
+
+    Thin wrapper: the rules live in ``core.session.readiness`` (one obligation per unmet rule);
+    this is True exactly when nothing blocking is owed for Phase A's exit."""
+    return not _readiness(sess, findings_data, None).owed(EXPLOIT)
 
 
 def coverage_saturated(matrix: dict) -> bool:
     """B → C: no CLOSEABLE cell is still open. A cell blocks the transition only if it's
     testable-and-untested — pending OR in_progress (in_progress = started, not concluded) —
     AND of a type that can be closed; no-autocloser types (rate_limit/jwt/race/…) are expected
-    to linger and are ignored, else Phase B could never saturate."""
-    cells = matrix.get("matrix", []) if isinstance(matrix, dict) else []
-    if not cells:
-        return False
-    # Candidate (unconfirmed wordlist) cells can never be legitimately closed —
-    # excluding them here keeps B→C from wedging on phantom endpoints (issue #180).
-    # A missing flag means confirmed, so legacy matrices behave as before. This MUST
-    # stay in sync with coverage_gates._floor_view's candidate exclusion, else the
-    # floor gate and the phase gate disagree and completion still stalls.
-    return not any(
-        c.get("status") in ("pending", "in_progress")
-        and c.get("injection_type") not in _NO_AUTOCLOSER_TYPES
-        and not c.get("candidate")
-        for c in cells
-    )
+    to linger and are ignored, else Phase B could never saturate. Candidate (unconfirmed
+    wordlist) cells are excluded too (issue #180) — this MUST stay in sync with
+    coverage_gates._floor_view's candidate exclusion. An empty matrix never saturates.
+
+    Thin wrapper over ``core.session.readiness`` (no findings and no bridges are consulted —
+    Phase B's exit depends on the matrix alone, so the graph is never built here)."""
+    return not _readiness({}, {}, matrix, bridges=()).owed(COVERAGE)
 
 
 def synthesis_saturated(findings_data: dict) -> bool:
     """C → complete-eligible: every provable cross-finding bridge — same-host primitive_unblock
     AND cross-host lateral_pivot (an internal host reached via SSRF/RCE/LFI) — is proven or
     dismissed. So synthesis no longer claims saturation while an SSRF/RCE-reached internal surface
-    sits un-pivoted."""
-    return open_bridges(findings_data) == 0
+    sits un-pivoted. Thin wrapper over ``core.session.readiness`` (fail-soft: a graph error is
+    'no open bridge', exactly like the legacy open_bridges count)."""
+    return not _readiness({}, findings_data, {}).owed(SYNTHESIS)
 
 
 def next_phase(current: str, sess: dict, findings_data: dict, matrix: dict) -> str | None:
-    """ADVISORY: the phase the current one COULD advance to if saturated, else None. Only ever
-    forward A→B→C. Phases no longer AUTO-advance on this — it drives the dashboard 'ready to
-    advance?' hint (see gates.maybe_advance_phase). The operator advances via gates.advance_phase."""
+    """The phase ``current`` advances to when its own exit is saturated, else None. Only ever one
+    step forward A→B→C. Consumed by the single automatic writer (``readiness.advance``) and the
+    dashboard 'ready to advance?' hint; the operator advances via gates.advance_phase.
+
+    Delegates to the module-level ``depth_saturated`` / ``coverage_saturated`` (looked up at call
+    time, both thin wrappers over ``readiness.assess``) so ``current`` — not the session's own
+    ``scan_phase`` — decides which exit is judged."""
     if current == EXPLOIT and depth_saturated(sess, findings_data):
         return COVERAGE
     if current == COVERAGE and coverage_saturated(matrix):

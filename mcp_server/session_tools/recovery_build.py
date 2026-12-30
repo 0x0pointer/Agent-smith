@@ -190,65 +190,128 @@ def _asset_summary(known_assets: dict) -> dict:
     return out
 
 
-def _depth_resume_call() -> str | None:
-    """A DEPTH-first next move for recovery: prove the deepest unfinished exploit (an
-    unproven compositional bridge) before breadth cell-burning — so a compaction hands the
-    model back the kill-chain instead of resetting it to breadth every cycle. Fail-soft."""
+def _depth_resume_call(r=None) -> str | None:
+    """A DEPTH-first next move for recovery: name the first open exploit bridge (a bridge_open
+    obligation — phantom-filtered, discharged by a covering chain or a pursued end, both
+    primitive_unblock and lateral_pivot) before breadth cell-burning, so a compaction hands the
+    model back the kill-chain instead of resetting it to breadth every cycle. Rendered fenced, no
+    method named. None when no bridge is owed (``_concrete_next_call`` then falls through
+    unchanged). Fail-soft."""
     try:
-        from core.graph import build_graph, candidate_chains
-        bridges = [c for c in candidate_chains(build_graph()) if c.get("kind") == "primitive_unblock"]
-        if not bridges:
+        r = _live_readiness(r)
+        if r is None:
             return None
-        b = bridges[0]
-        return (
-            f"RESUME DEPTH before breadth — an unproven exploit bridge is on the board: finding "
-            f"'{b.get('provider_id')}' PROVIDES {b.get('primitive')} that '{b.get('blocked_id')}' "
-            f"needs. Prove it end-to-end and file report(action='chain', ...). If it is genuinely "
-            f"blocked, add a dismissed escalation_lead documenting why. Do THIS before burning down cells."
-        )
+        items = r.owed(kind="bridge_open")
+        if not items:
+            return None
+        from mcp_server.session_tools import readiness_render as _render
+        more = f" (+{len(items) - 1} more open bridge(s))" if len(items) > 1 else ""
+        return ("RESUME DEPTH before breadth — an open exploit bridge is on the board"
+                f"{more}:\n  • " + _render.obligation_line(items[0]))
     except Exception:
         return None
 
 
-def _exploit_hunt_call() -> str:
-    """Phase A next-move: the slow, UNBOUNDED, manual deep hunt — matrix builds but is NOT drained
-    here. The scan AUTO-ADVANCES to Phase B once depth is genuinely saturated (the operator can
-    also advance early from the dashboard)."""
-    return (
+def _live_readiness(r=None):
+    """The Readiness to render: the one passed in, else the live assessment. Fail-soft (an
+    assessment that cannot run renders as 'nothing named')."""
+    if r is not None:
+        return r
+    try:
+        from core.session import readiness as _readiness
+        return _readiness.assess()
+    except Exception:
+        return None
+
+
+def _owed_block(r, phase: str, heading: str) -> list[str]:
+    """``heading`` + the renderer's owed lines for ``phase`` (empty when nothing is owed)."""
+    if r is None:
+        return []
+    try:
+        from mcp_server.session_tools import readiness_render as _render
+        lines = _render.owed_lines(r, phase)
+    except Exception:
+        return []
+    return [heading] + lines if lines else []
+
+
+def _residue_block(r) -> list[str]:
+    """F7: blocking obligations left in an EARLIER phase (operator early-advance). They still hold
+    the final completion, so a later-phase surface must name them."""
+    if r is None:
+        return []
+    try:
+        from mcp_server.session_tools import readiness_render as _render
+        return _render.residue_lines(r)
+    except Exception:
+        return []
+
+
+# Prescriptive hints are OPTIONAL and owned here (never by the readiness module / renderer): the
+# obligations above state the facts; the model chooses the method.
+_SUGGESTED_HEADING = "Suggested approach (optional — the method is your choice):"
+
+_EXPLOIT_HINTS = (
+    "  Work the WHOLE high-value surface MANUALLY and deeply — every endpoint, every parameter, "
+    "every injection class — and drive every confirmed finding to its TERMINAL: "
+    "chain the MANDATORY skills (RCE → /post-exploit, LLM/AI → /ai-redteam, creds/JWT → "
+    "/credential-audit, structured params or generated tokens/IDs → /param-fuzz "
+    "(mass-assignment → privilege escalation, token/ID entropy → predictable-value account "
+    "takeover — these are chain PRIMITIVES, not breadth checkboxes), financial/stateful → "
+    "/business-logic), escalate each primitive as far as it goes (privilege, lateral, "
+    "cloud/IMDS, data access, second-order), and file report(action='chain', ...) for every "
+    "proven kill-chain. Writing off a CONFIRMED FOOTHOLD (SQLi / LFI·traversal·XXE / cmdi / "
+    "SSTI / deser / upload) as a dead-end needs the weaponization attempt's artifact_id cited in "
+    "the dismissed escalation_lead (escalation_leads=[{lead, status:'dismissed', "
+    "artifact_id:'<the attempt's id>'}]) — a free-text 'RCE path blocked' does not discharge it. "
+    "Do NOT call session(complete) to force the phase; do NOT sweep / bulk-test / auto-crosscut "
+    "the matrix here (breadth cell-draining is Phase B and is refused)."
+)
+
+
+def _exploit_hunt_call(r=None) -> str:
+    """Phase A next-move: what Phase A still owes (rendered from the readiness obligations,
+    fenced, no method) + an OPTIONAL suggested approach. The scan AUTO-ADVANCES to Phase B once
+    nothing blocking is owed in Phase A (the operator can also advance early)."""
+    from core.session import phases as _phases
+    r = _live_readiness(r)
+    parts = [
         "PHASE A — DEEP EXPLOITATION. This phase is UNBOUNDED: the scan AUTO-ADVANCES to Phase B "
-        "only when depth is genuinely saturated — every applicable hunt skill mined, every "
-        "high/critical driven to a terminal or a disk-backed dead-end, every foothold class "
-        "weaponized-or-dismissed, no provable bridge left (the operator can also advance early from "
-        "the dashboard). Do NOT call session(complete) to force it — there is always more surface "
-        "to test deeply, so keep hunting until depth saturates. The coverage matrix may fill as you "
-        "discover endpoints (useful for Phase B/C), but do NOT sweep / bulk-test / auto-crosscut it "
-        "here — that breadth cell-draining is Phase B and will be REFUSED. "
-        "Work the WHOLE high-value surface MANUALLY and deeply — every endpoint, every parameter, "
-        "every injection class — and drive every confirmed finding to its TERMINAL: "
-        "chain the MANDATORY skills (RCE → /post-exploit, LLM/AI → /ai-redteam, creds/JWT → "
-        "/credential-audit, structured params or generated tokens/IDs → /param-fuzz "
-        "(mass-assignment → privilege escalation, token/ID entropy → predictable-value account "
-        "takeover — these are chain PRIMITIVES, not breadth checkboxes), financial/stateful → "
-        "/business-logic), escalate each primitive as far as it goes (privilege, lateral, "
-        "cloud/IMDS, data access, second-order), and file report(action='chain', ...) for every "
-        "proven kill-chain. NOTE: writing off a CONFIRMED FOOTHOLD (SQLi / LFI·traversal·XXE / "
-        "cmdi / SSTI / deser / upload) as a dead-end requires PROOF you actually tried — run the "
-        "weaponization attempt (exec_sandbox, an OOB poll, the failing http/kali request) and cite "
-        "its artifact_id in the escalation_lead (escalation_leads=[{lead, status:'dismissed', "
-        "artifact_id:'<the attempt's id>'}]). A free-text 'RCE path blocked' with no attempt "
-        "artifact will NOT discharge it — weaponize or prove the dead-end."
-    )
+        "only once nothing blocking is owed in Phase A (the operator can also advance early from "
+        "the dashboard). The coverage matrix may fill as you discover endpoints (useful for Phase "
+        "B/C), but breadth cell-draining is Phase B work and is refused here."
+    ]
+    owed = _owed_block(r, _phases.EXPLOIT, "Phase A still owes:")
+    if owed:
+        parts.append("\n".join(owed))
+    parts.append(_SUGGESTED_HEADING + "\n" + _EXPLOIT_HINTS)
+    return "\n\n".join(parts)
 
 
-def _synthesis_call() -> str:
-    """Phase C next-move: compose everything."""
-    return (
-        "PHASE C — SYNTHESIS. Coverage is drained. Compose everything you've gathered: run "
-        "report(action='chain', data={type:'suggest'}) for graph-derived candidate chains, prove "
-        "each provable bridge end-to-end (or document a dismissed escalation_lead if blocked), and "
-        "push every held primitive to its maximal terminal. THEN adjudicate every high/critical "
-        "finding and session(action='complete')."
+_SYNTHESIS_HINTS = (
+    "  Compose everything you've gathered: run report(action='chain', data={type:'suggest'}) for "
+    "graph-derived candidate chains, prove each provable bridge end-to-end (or document a "
+    "dismissed escalation_lead if blocked), and push every held primitive to its maximal "
+    "terminal. THEN adjudicate every high/critical finding and session(action='complete')."
+)
+
+
+def _synthesis_call(r=None) -> str:
+    """Phase C next-move: compose everything — plus (F7) any obligation an earlier phase left
+    behind, which still holds the final completion."""
+    text = (
+        "PHASE C — SYNTHESIS. Coverage is drained. Phase C's own exit is clear once every "
+        "provable bridge between confirmed findings is proven or documented as a dead-end; "
+        "anything still owed from an earlier phase also holds the final completion."
     )
+    from core.session import phases as _phases
+    r = _live_readiness(r)
+    owed = _owed_block(r, _phases.SYNTHESIS, "Phase C still owes:")
+    residue = _residue_block(r)
+    parts = [text] + (["\n".join(owed + residue)] if owed or residue else [])
+    parts.append(_SUGGESTED_HEADING + "\n" + _SYNTHESIS_HINTS)
+    return "\n\n".join(parts)
 
 
 def _deep_pivot_next_call() -> str | None:

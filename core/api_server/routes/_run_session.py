@@ -76,3 +76,34 @@ def write_run_session(run_id: str, doc: dict, path) -> None:
         repo.save_snapshot(run_id, "session", doc)
     except Exception:
         _LOG.debug("run session: snapshot mirror failed for %s", run_id, exc_info=True)
+
+
+def append_run_note(run_id: str, path, message: str) -> None:
+    """Append a NOTE line to the run's OWN ``logs/pentest.log`` (beside ``path``, the run's
+    session.json), in the exact format ``core.logger`` writes — so an operator action taken from
+    the dashboard process lands in the run's log next to the worker's own entries (the dashboard
+    process's ``core.logger`` would write to the dashboard's log instead). ``message`` must be
+    code-owned text (no target or request data). Best-effort: never raises."""
+    import logging as _logging
+    try:
+        from core import logger as _logger
+        run_id = _run_context.sanitize_run_id(run_id)
+        logs_dir = getattr(path, "parent", None)
+        if logs_dir is None:
+            return
+        logs_dir = logs_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        record = _logging.LogRecord("pentest", _logging.INFO, __file__, 0,
+                                    "NOTE         %s", (message,), None)
+        record.run = f"[{run_id}]  "
+        line = _logger._fmt.format(record)
+        log_file = logs_dir / "pentest.log"
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+        try:
+            import os as _os
+            _os.chmod(log_file, 0o600)   # owner-only, like core.logger (AS-15)
+        except OSError:
+            pass
+    except Exception:
+        _LOG.debug("run session: could not append a note for %s", run_id, exc_info=True)

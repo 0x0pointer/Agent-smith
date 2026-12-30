@@ -958,72 +958,70 @@ async def _do_coverage_sweep(data, cov):
                                 unevaluated)
 
 
-def _phase_a_deepwork_redirect(cov_type: str) -> str:
-    """Phase A refuses a DRAIN op (sweep / bulk_tested / next_batch / auto_crosscutting) and
-    points the model BACK to the specific deep work it still owes — un-pursued high findings,
-    un-run applicable skills, unattempted exploit bridges — instead of letting it escape to
-    breadth. The refusal is what keeps Phase A alive (the deep, hours-long phase the lean early
-    runs did); naming the remaining work is what keeps it productive. Fail-soft: if findings /
-    session can't be read, falls back to the generic deep-work nudge."""
-    lines: list[str] = []
+def _phase_a_drain_gate(cov_type: str) -> str | None:
+    """The Phase-A refusal of a breadth DRAIN op, with the wedge guard. Returns the refusal text,
+    or None when the drain may proceed.
+
+    Outside Phase A: None (proceed). In Phase A of a RUNNING scan, the live readiness decides:
+      * something blocking is still owed in Phase A → the deep-work redirect (never an empty list);
+      * nothing is owed → reaching for a drain op means depth is done, so this write path is an
+        advance point: ``readiness.advance(max_steps=1)``. Moved → proceed with the drain (now in
+        Phase B). Did not move (operator-gated run) → a notice that Phase A is saturated and
+        awaits the operator, instead of a refusal that names nothing owed.
+    A scan that is not running keeps the legacy redirect (there is no live readiness to read)."""
+    from core import session as _sess
+    from core.session import phases as _phases
+    cur = _sess.get()
+    if _phases.current_phase(cur) != _phases.EXPLOIT:
+        return None
+    r = None
     try:
-        from core import findings as _findings
-        from core import session as _sess
-        from core.session import phases as _phases
-        data = _findings._load()
-        sess = _sess.get() or {}
-        chain_fids = _phases._chain_fids(data)
-        unpursued = [f for f in data.get("findings", [])
-                     if f.get("severity") in ("high", "critical")
-                     and f.get("status", "confirmed") != "false_positive"
-                     and not _phases._pursued(f, chain_fids)]
-        if unpursued:
-            from core.prompt_fence import fence as _fence
-            sample = "; ".join(_fence(f.get("title", "")) for f in unpursued[:5])
-            more = f" (+{len(unpursued) - 5} more)" if len(unpursued) > 5 else ""
-            lines.append(
-                f"  • {len(unpursued)} high/critical finding(s) NOT yet driven to a terminal: "
-                f"{sample}{more}. Chain each onward (report(action='chain', ...)); if one truly "
-                "dead-ends, dismiss its escalation_lead with a rationale.")
-        owed_footholds = _phases.unweaponized_foothold_classes(data)
-        if owed_footholds:
-            lines.append(
-                f"  • Confirmed foothold-class vuln(s) NOT weaponized: {', '.join(sorted(owed_footholds))}. "
-                "Confirming is not the finish line — drive each to its terminal and file a PROVEN "
-                "report(action='chain') to RCE (e.g. SQLi → enumerate the DB role → if superuser: "
-                "pg_read_server_file + COPY..FROM PROGRAM → RCE; LFI/traversal → config/source → RCE; "
-                "upload → webshell). If a class truly dead-ends, file a DISMISSED escalation_lead with "
-                "the rationale (engine fingerprint, DB role, what you tried) — that discharges it. "
-                "Phase A will NOT advance while a foothold class is left un-weaponized and un-dismissed.")
-        worked = _phases._worked_skills(sess)
-        owed = sorted({s for g in (sess.get("gates", []) or [])
-                       if g.get("status") != "satisfied"
-                       for s in (set(g.get("required_skills", []) or []) - worked)})
-        if owed:
-            lines.append(
-                f"  • Applicable skill(s) not yet run: {', '.join('/' + s for s in owed)} — "
-                "set_skill + invoke each; they are DEPTH work and Phase A won't advance until they have.")
-        bridges = _phases.open_bridges(data)
-        if bridges:
-            lines.append(
-                f"  • {bridges} provable exploit bridge(s) unattempted — report(action='chain', "
-                "data={type:'suggest'}), then prove or dismiss each.")
+        from core.session import readiness as _readiness
+        if cur and cur.get("status") == "running":
+            r = _readiness.assess()
     except Exception:
-        pass
-    body = "\n".join(lines) if lines else (
-        "  • Drive every confirmed finding to its terminal and attempt every provable exploit bridge.")
-    return (
-        f"DEFERRED — '{cov_type}' is breadth cell-testing (Phase B work) and you are in PHASE A "
-        "(deep exploitation). The matrix is being built for Phase B, but do NOT drain it yet — do "
-        "the DEEP work still owed:\n" + body + "\n"
-        "Phase A is UNBOUNDED: the scan AUTO-ADVANCES to Phase B only when depth is genuinely "
-        "exhausted (every applicable hunt skill mined, every high/critical driven to a terminal or a "
-        "disk-backed dead-end, every foothold class weaponized-or-dismissed, no provable bridge left) "
-        "— the sweep and all breadth cell-draining run THEN, in Phase B. Do NOT call session(complete) "
-        "to force it. Until depth saturates, keep hunting the whole surface deeply — every endpoint, "
-        "parameter and injection class; don't burn cells. (The operator can also advance early from "
-        "the dashboard.)"
-    )
+        r = None
+    if r is not None and not r.owed(_phases.EXPLOIT):
+        try:
+            moved = _readiness.advance(max_steps=1)
+        except Exception:
+            moved = None
+        if moved:
+            return None   # Phase A saturated and advanced → the drain is Phase-B work now
+        return (
+            f"AWAITING OPERATOR — '{cov_type}' is breadth cell-testing (Phase B work). Phase A "
+            "(deep exploitation) is saturated: nothing blocking is owed in it any more, but the "
+            "phase did not advance automatically (an operator-gated run waits for the operator). "
+            "Breadth cell-draining runs once the scan is in Phase B — the operator advances it "
+            "from the dashboard.")
+    return _phase_a_deepwork_redirect(cov_type, r)
+
+
+def _redirect_readiness():
+    """The readiness the redirect renders when the caller has none: an explicit ``Snapshot`` of
+    the in-memory session / findings / matrix, evaluated as given (a scan without a 'running'
+    status still gets its obligations named — ``assess()`` with no argument would return none).
+    Fail-soft: an unreadable state yields an empty Phase-A readiness (the renderer still never
+    returns an empty body)."""
+    from core.session import phases as _phases
+    from core.session import readiness as _readiness
+    try:
+        return _readiness.assess(_readiness.snapshot())
+    except Exception:
+        return _readiness.Readiness(phase=_phases.EXPLOIT, enforce_deep=True)
+
+
+def _phase_a_deepwork_redirect(cov_type: str, r=None) -> str:
+    """Phase A refuses a DRAIN op (sweep / bulk_tested / next_batch / auto_crosscutting) and
+    names what Phase A still owes — rendered from the readiness obligations (un-pursued
+    high/critical findings, owed skills of PENDING gates only, unweaponized foothold classes —
+    advisory on weak profiles — and open exploit bridges), with target text fenced and no tool or
+    recipe named: the model chooses the method. ``r`` is the drain gate's live ``Readiness``;
+    without one the in-memory state is assessed as given."""
+    from mcp_server.session_tools import readiness_render as _render
+    if r is None:
+        r = _redirect_readiness()
+    return _render.redirect(r, cov_type)
 
 
 async def _do_coverage_id_sweep(data, cov):
@@ -1108,10 +1106,9 @@ async def _do_coverage(data):
     # auto_crosscutting) — are Phase-B-only. Registration and single-cell 'tested' (linking a
     # confirmed exploit to its cell) stay allowed so Phase-A findings are recorded against the matrix.
     if cov_type in ("sweep", "bulk_tested", "next_batch", "auto_crosscutting"):
-        from core import session as _sess
-        from core.session import phases as _phases
-        if _phases.current_phase(_sess.get()) == _phases.EXPLOIT:
-            return _phase_a_deepwork_redirect(cov_type)
+        refusal = _phase_a_drain_gate(cov_type)
+        if refusal is not None:
+            return refusal
 
     if cov_type == "endpoint":
         return await _do_coverage_endpoint(data, cov)

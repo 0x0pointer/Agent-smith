@@ -1241,6 +1241,144 @@ def test_maybe_advance_phase_operator_gated_per_scan_flag(monkeypatch):
     assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
 
 
+def _capture_phase_notes(monkeypatch):
+    from core import logger as _logger
+    notes = []
+    monkeypatch.setattr(_logger, "note", lambda m: notes.append(m))
+    return notes
+
+
+def test_readiness_advance_one_step_per_call(monkeypatch):
+    # max_steps=1 (the maybe_advance_phase alias) never moves more than one phase per call,
+    # even when every phase looks saturated.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance() == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+    assert core.session.maybe_advance_phase() == "synthesis"
+    assert core.session.maybe_advance_phase() is None                 # nothing past synthesis
+
+
+def test_readiness_advance_two_steps_logs_two_transitions(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    notes = _capture_phase_notes(monkeypatch)
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) == "synthesis"
+    assert core.session.get()["scan_phase"] == "synthesis"
+    assert core.session.get().get("phase_advice") is None
+    adv = [n for n in notes if n.startswith("PHASE_ADVANCE")]
+    assert len(adv) == 2
+    assert adv[0].startswith("PHASE_ADVANCE exploit → coverage (auto/saturation)")
+    assert adv[1].startswith("PHASE_ADVANCE coverage → synthesis (auto/saturation)")
+    # persisted, not just in memory
+    import json
+    on_disk = json.loads(core.session._SESSION_FILE.read_text())
+    assert on_disk["scan_phase"] == "synthesis" and on_disk.get("phase_advice") is None
+
+
+def test_readiness_advance_stops_when_next_phase_unsaturated(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase",
+                        lambda cur, *a, **k: "coverage" if cur == "exploit" else None)
+    assert readiness.advance(max_steps=2) == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+
+
+def test_readiness_advance_gated_only_records_advice(monkeypatch):
+    monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
+    core.session.start("example.com")
+    notes = _capture_phase_notes(monkeypatch)
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) is None
+    assert core.session.get()["scan_phase"] == "exploit"
+    assert core.session.get()["phase_advice"] == "coverage"
+    assert not [n for n in notes if n.startswith("PHASE_ADVANCE")]
+
+
+def test_readiness_advance_flushes_advice_only_on_change(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.get()["operator_gated"] = True
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: "coverage")
+    readiness.advance()                                      # records the advice once
+    flushes = []
+    monkeypatch.setattr(core.session, "_flush", lambda *a, **k: flushes.append(1))
+    assert readiness.advance() is None
+    assert flushes == []                                     # unchanged advice → no write
+
+
+def test_readiness_advance_ignores_non_forward_advice(monkeypatch):
+    # A next_phase that offers the current (or an earlier / unknown) phase is not a move.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.advance_phase("coverage")
+    from core.session import phases as ph, readiness
+    for bogus in ("coverage", "exploit", "bogus"):
+        monkeypatch.setattr(ph, "next_phase", lambda *a, _b=bogus, **k: _b)
+        assert readiness.advance(max_steps=2) is None
+        assert core.session.get()["scan_phase"] == "coverage"
+        assert core.session.get().get("phase_advice") is None
+
+
+def test_readiness_advance_fail_soft_on_next_phase_error(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+
+    def boom(*a, **k):
+        raise RuntimeError("predicate exploded")
+    monkeypatch.setattr(ph, "next_phase", boom)
+    assert readiness.advance() is None
+    assert core.session.get()["scan_phase"] == "exploit"
+
+
+def test_readiness_advance_not_running_returns_none(monkeypatch):
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) is None             # nothing started
+    core.session.start("example.com")
+    core.session.get()["status"] = "paused"
+    assert readiness.advance(max_steps=2) is None
+    assert core.session.get()["scan_phase"] == "exploit"
+
+
+def test_readiness_advance_on_real_saturation(monkeypatch):
+    # End-to-end through the real predicates (no next_phase stub): a run whose hunt ran, with no
+    # findings and no bridges, is saturated in A and moves to B; B (empty matrix) holds.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
+    s = core.session.get()
+    s["tools_called"] = ["httpx"]
+    s["skill_history"] = [{"skill": "web-exploit", "worked": True, "tools": ["http_request"],
+                           "tool_calls": 5}]
+    s["gates"] = []
+    assert readiness.advance(max_steps=2) == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+
+
+def test_apply_phase_transition_uses_apply_transition(monkeypatch):
+    core.session.start("example.com")
+    core.session.get()["phase_advice"] = "coverage"
+    from core.session import readiness
+    calls = []
+    real = readiness.apply_transition
+    monkeypatch.setattr(readiness, "apply_transition",
+                        lambda doc, nxt: calls.append(nxt) or real(doc, nxt))
+    assert core.session.advance_phase()["to"] == "coverage"
+    assert calls == ["coverage"]
+    assert core.session.get()["phase_advice"] is None
+
+
 def test_seed_session_doc_carries_operator_gated():
     from core.session import seed_session_doc
     assert seed_session_doc("run-x", "http://t", "danger", operator_gated=True)["operator_gated"] is True

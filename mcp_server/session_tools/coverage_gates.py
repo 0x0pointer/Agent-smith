@@ -26,7 +26,9 @@ from .integrity_gates import _integrity_blockers
 # the floor's denominator (they still exist in the matrix and stay visible as
 # advisory gaps + are honestly closable by hand) so the floor measures the work
 # the automated closers (sweep + auto_crosscutting) CAN actually drive to done.
-_NO_AUTOCLOSER_TYPES = {"rate_limit", "method_tampering", "jwt", "race", "bfla"}
+# The single copy lives in core.session.phases (the Phase-B saturation predicate reads it too);
+# this is the SAME object, so the floor view and the phase gate can never drift apart.
+from core.session.phases import NO_AUTOCLOSER_TYPES as _NO_AUTOCLOSER_TYPES  # noqa: E402
 
 
 def _floor_view(cov: dict, total: int, addressed: int) -> tuple[int, int, float]:

@@ -226,3 +226,17 @@ def test_promote_registers_matrix_stub(danger_pivot_env):
     # the promoter collapses :port on an IP (10.x:5000 and 10.x are one host), so the stub
     # is tagged with the bare IP
     assert "10.77.0.9" in hosts
+
+
+def test_no_autocloser_types_single_copy():
+    """The Phase-B saturation predicate, the coverage floor view and recovery's pending count must
+    all read the SAME no-autocloser set — one object in core.session.phases, aliased elsewhere — so
+    they can never drift apart and disagree about what pins Phase B."""
+    from core.session import phases as ph
+    from core.coverage import validation
+    from mcp_server.session_tools import coverage_gates
+    assert coverage_gates._NO_AUTOCLOSER_TYPES is ph.NO_AUTOCLOSER_TYPES
+    assert ph._NO_AUTOCLOSER_TYPES is ph.NO_AUTOCLOSER_TYPES
+    # core.coverage.validation keeps its own copy (importing core.session from core.coverage
+    # would risk an import cycle) — pin it equal instead.
+    assert set(validation._NO_AUTOCLOSER_TYPES) == set(ph.NO_AUTOCLOSER_TYPES)

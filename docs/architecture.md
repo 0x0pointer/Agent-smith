@@ -109,6 +109,7 @@ docker-compose.yml       The platform's Postgres
 
 core/                    Server infrastructure (packages)
   session/               Scan scope, depth presets, hard limits, scan_mode, known_assets, setup gates
+                         — readiness.py: what is still owed before a scan phase may exit (see below)
   api_server/            FastAPI web server (dashboard + REST API) — serve.py · smith/ · routes/ · mermaid.py
   db/                    Control-plane database (runs, per-run snapshots, dashboard tokens, work items)
   run_context.py         Which run this process belongs to (SMITH_RUN_ID) → container / network names
@@ -160,6 +161,88 @@ installers/
 .codex/                          Codex project hooks
 AGENTS.md                        Codex project instructions
 ```
+
+---
+
+## Phase readiness (`core/session/readiness.py`)
+
+A scan runs in three phases: **A** exploit (depth), **B** coverage (breadth), **C** synthesis.
+`core/session/readiness.py` is the one place that decides what is still owed before a phase may
+exit. Every surface that needs to know, or show, why a phase cannot move reads from it: the
+completion blockers, the `complete()` keep-working text, recovery, `session(status)` and the
+Phase-A drain refusal in coverage. The dashboard's `/api/phase` hint ("looks saturated — advance
+when ready") is computed live from `assess().next_phase` on an operator-gated single-process run
+(a read, never written back); otherwise it shows the persisted `phase_advice`, which only
+`advance()` writes.
+
+**What it owns**
+
+- `assess(snap=None) -> Readiness` is a pure read. It never flushes the session, never writes a
+  log note, and never changes its inputs. With no argument it reads the live session, findings and
+  matrix. It returns an empty `Readiness` when no scan is running.
+- `Readiness` exposes `owed(phase, kind=, blocking_only=)`, `next_phase`, `finalize_eligible`,
+  `first()` and `degraded`. The last one names every rule family that could not be evaluated.
+  Bridges, footholds and skills fail soft: they add no obligations, so an error never wedges a
+  phase. Recon/hunt, high/critical findings and coverage fail closed, as the old predicates did:
+  they add one blocking `unevaluated` obligation in their phase, so a malformed entry holds the
+  exit instead of silently clearing it (the operator can still advance).
+- `advance(actor=, max_steps=)` is the only automatic writer of `scan_phase` and `phase_advice`.
+  `gates.maybe_advance_phase` is an alias for it. On an operator-gated run it records the advice
+  and leaves the phase where it is. `apply_transition` is the shared state change with no I/O;
+  the operator path (`gates.advance_phase`) and the control-plane route both use it.
+- `chain_finding_ids` returns the set of finding ids that appear in filed chains (malformed
+  entries skipped). It is the one canonical helper: it lives in `phases` (the engines use it,
+  `_chain_fids` is a mutable copy of it) and is re-exported by `readiness`; the diagrams
+  chain-suggest panel uses it.
+- The rule engines (`_recon_done`, `_pursued`, `_chain_fids`, `unweaponized_foothold_classes`,
+  `bridge_items`, …) live in `core/session/phases.py` and are looked up at call time, so test stubs
+  are honoured. A guard test (`tests/test_readiness.py`) keeps `_pursued` / `_chain_fids` out of
+  every module outside `core/session`, and the other underscore engines (`_foothold_class`,
+  `_recon_done`, `_hunt_attempted`, `_lead_has_proof`, `_resolved_lead_proven`,
+  `_artifact_on_disk`, `_code_exec_chain_fids`, `_enforce_deep_safe`, `_phase_index`) out of
+  production code outside it; those callers use the public `foothold_class`,
+  `unweaponized_foothold_classes`, `enforce_deep_safe` and `phase_index`. The old bool predicates (`depth_saturated`, `coverage_saturated`,
+  `synthesis_saturated`, `next_phase`) remain as thin wrappers over `assess`.
+
+**The obligation model**
+
+Each unmet rule becomes one `Obligation`, a fact record with these fields:
+
+- `kind`: one of `recon_not_run`, `hunt_not_started`, `skill_owed`, `foothold_unweaponized`,
+  `high_unpursued`, `bridge_open`, `coverage_empty`, `coverage_open`, `unevaluated`.
+- `phase`: the phase whose exit it holds.
+- `key`: a stable key.
+- `blocking`: whether it blocks under the snapshot's profile. On the full profile, skill and
+  foothold obligations block. On medium and small profiles they are advisory.
+- `why` / `discharged_by`: fixed sentences.
+- `evidence`: labelled values. Target-derived values are flagged `untrusted`.
+
+A phase may exit when nothing blocking is owed for that phase. Finalizing also requires the
+phases before it to be clear, so an operator who advances early does not leave a silent residue.
+There are two discharge bars, and they are kept separate on purpose:
+
+- **Lenient** (high/critical findings and bridges): any filed chain, a done or dismissed lead, or
+  terminal-impact text clears the obligation.
+- **Strict** (foothold classes): only a code-execution chain, or a lead that cites an on-disk
+  artifact, clears the obligation.
+
+**Facts vs choices.** Code owns the facts and the rules. The LLM owns the choice of method. So an
+obligation, and the text rendered from it, never names a tool, an MCP action or a recipe. It says
+what is unmet and what would discharge it, and nothing more. Rendering lives in
+`mcp_server/session_tools/readiness_render.py`, which fences every untrusted evidence value with
+`core.prompt_fence.fence` and keeps the leading blocker tags (`PHASE A NOT COMPLETE`,
+`PHASE B NOT COMPLETE`, `DEFERRED`) byte-identical. Optional prescriptive hints stay in the caller,
+under a separate label that says they are optional (for example in `recovery_build`).
+
+**Where advance happens.** Reads never advance: `session(status)` and the blocker collection are
+pure. The phase moves only at these points:
+
+- `complete()`: one `advance(max_steps=2)` per path, before the blockers, so the blockers and the
+  finalize decision see one consistent state.
+- The thorough gate: one `advance(max_steps=2)` after the gates are restored and reconciled.
+- `session(recovery)`: one step.
+- The Phase-A drain refusal in coverage: one step, so a saturated Phase A drains instead of being
+  refused.
 
 ---
 

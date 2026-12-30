@@ -84,7 +84,7 @@ def unweaponized_classes(findings_data: dict | None) -> set[str]:
     title/description reads as code-exec — so the hint fires on "never weaponized", not on
     "weaponized but the chain isn't filed yet". Fail-soft → empty set."""
     try:
-        from core.session.phases import unweaponized_foothold_classes, _foothold_class
+        from core.session.phases import unweaponized_foothold_classes, foothold_class
     except Exception:
         return set()
     try:
@@ -95,7 +95,7 @@ def unweaponized_classes(findings_data: dict | None) -> set[str]:
         for f in (findings_data or {}).get("findings", []):
             blob = (str(f.get("title", "")) + " " + str(f.get("description", ""))).lower()
             if any(k in blob for k in _CODE_EXEC_KW):
-                c = _foothold_class(f)
+                c = foothold_class(f)
                 if c:
                     exec_classes.add(c)
         return classes - exec_classes

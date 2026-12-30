@@ -142,7 +142,7 @@ async def test_autolink_persistence_fault_is_not_a_link(coverage_file, tmp_path,
 # ── (e) condensed blocker priorities ─────────────────────────────────────────
 
 PHASE_A = "PHASE A NOT COMPLETE — you can't finish yet."
-PHASE_B = "PHASE B NOT COMPLETE — drain the pending coverage cells"
+PHASE_B = "PHASE B NOT COMPLETE — you can't finish yet."
 DEEP_PIVOT = "DEEP-PIVOT — 2 internal host(s) discovered but NONE reached yet: 10.0.0.2, 10.0.0.3."
 COVER = "COVER UNCOVERED SURFACE BEFORE COMPLETING — these are per-skill coverage obligations"
 POC = "NO POC FILES: 1 high/critical finding(s) have no linked PoC."
@@ -154,13 +154,25 @@ def test_phase_and_pivot_blockers_outrank_poc(blocker):
     assert st._blocker_priority(blocker) > st._blocker_priority("QA BLOCKER [X]: y")
 
 
-def test_condensed_profile_surfaces_phase_blocker_over_poc(monkeypatch):
-    monkeypatch.setattr(core.session, "_current",
-                        {"status": "running", "model_profile": "small", "depth": "standard"})
-    monkeypatch.setattr(st, "_complete_attempts", 0)
-    out = st._build_blocker_response([POC, PHASE_A])
-    assert "PHASE A NOT COMPLETE" in out
-    assert "NO POC FILES" not in out
+def test_small_profile_gets_no_phase_blocker_but_cannot_finalize_in_a(monkeypatch):
+    # Replaces the old "condensed PHASE A blocker beats PoC" test: production never produces that
+    # combination — the PHASE blocker is full-profile only. A small-profile run in Phase A gets no
+    # PHASE blocker at all, and is still held from finalizing until C (finalize_eligible False).
+    from core.session import readiness
+    sess = {"status": "running", "model_profile": "small", "depth": "standard",
+            "scan_phase": "exploit", "tools_called": ["httpx"],
+            "skill_history": [{"skill": "web-exploit", "worked": True}]}
+    monkeypatch.setattr(core.session, "_current", sess)
+    monkeypatch.setattr(st, "_qa_blockers", lambda: [])
+    monkeypatch.setattr(st, "_coverage_blockers", lambda *a, **k: [])
+    blockers = st._collect_completion_blockers({"findings": [], "diagrams": ["d"]}, set())
+    assert not any(b.lstrip().startswith("PHASE") for b in blockers)
+    snap = readiness.Snapshot(sess=sess, findings_data={"findings": []},
+                              matrix={"matrix": [{"id": "c", "status": "tested_clean"}]},
+                              enforce_deep=False, bridges=())
+    r = readiness.assess(snap)
+    assert not r.owed(r.phase)            # nothing blocking in A on this snapshot…
+    assert r.finalize_eligible is False   # …but only Phase C may finalize
 
 
 # ── (f) false-positive findings owe no lead follow-up ────────────────────────
