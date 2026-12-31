@@ -1,7 +1,9 @@
 """S11 — the stricter completion fixes, each with its flag on and off.
 
-* C11  ``deep_pivot_counts``   the deep-pivot wall counts an attempt (the ladder escalates /
-                               terminates deterministically); the uncounted nudge never escalates
+* C11  ``deep_pivot_counts``   the deep-pivot wall counts on its OWN budget (``wall_attempts``,
+                               progress-aware: a changed pending-host set restarts it) and
+                               escalates / terminates deterministically; it never spends the
+                               quality-gate ladder; the uncounted nudge never escalates
 * C2   ``pass_requires_work``  a thorough pass is credited only when progress was recorded since
                                the last credited pass (the work mark)
 * C1   ``thorough_collects``   a thorough run at/after its pass floor sees the quality gates and
@@ -65,24 +67,87 @@ GAP = C.SurfaceGap("fp-new", (Evidence("skill", "ai-redteam", False),
 DANGER = C.Policy(deep_pivot=True, thorough=True)
 
 
-@pytest.mark.parametrize("attempts,outcome", [(0, "blocked"), (2, "blocked"), (3, "escalate"),
-                                              (7, "escalate")])
-def test_c11_wall_counts_the_attempt(monkeypatch, attempts, outcome):
+def _wall_fp(*hs):
+    return C.wall_fingerprint(_hosts(*hs))
+
+
+@pytest.mark.parametrize("wall,outcome", [(0, "blocked"), (2, "blocked"), (3, "escalate"),
+                                          (7, "escalate")])
+def test_c11_wall_counts_on_its_own_budget(monkeypatch, wall, outcome):
+    """Consecutive wall hits on an unchanged pending-host set count on ``wall_attempts`` — the
+    quality-gate ladder's ``attempts`` is never touched (review fix: wall hits used to pre-spend
+    that ladder)."""
     _flag(monkeypatch, "deep_pivot_counts", True)
-    v = C.precheck(_pre(policy=DANGER, counters=C.Counters(attempts=attempts),
-                        deep_pivot_pending=_hosts("10.0.0.5")))
+    c = C.Counters(attempts=1, wall_attempts=wall, wall_fingerprint=_wall_fp("10.0.0.5"))
+    v = C.precheck(_pre(policy=DANGER, counters=c, deep_pivot_pending=_hosts("10.0.0.5")))
     assert v.outcome == outcome and [b.kind for b in v.blockers] == ["deep_pivot"]
-    assert v.counters.attempts == attempts + 1
+    assert v.counters.wall_attempts == wall + 1
+    assert v.counters.attempts == 1                                # the ladder is untouched
     assert (v.hir is not None) == (outcome == "escalate")
 
 
 def test_c11_wall_terminates_a_benchmark_run_at_the_ladder_top(monkeypatch):
     _flag(monkeypatch, "deep_pivot_counts", True)
     pol = C.Policy(deep_pivot=True, benchmark=True)
-    v = C.precheck(_pre(policy=pol, counters=C.Counters(attempts=3),
-                        deep_pivot_pending=_hosts("10.0.0.5")))
+    c = C.Counters(wall_attempts=3, wall_fingerprint=_wall_fp("10.0.0.5"))
+    v = C.precheck(_pre(policy=pol, counters=c, deep_pivot_pending=_hosts("10.0.0.5")))
     assert v.outcome == "terminate_partial" and v.finalize == C.TERMINATE_PARTIAL
     assert v.hir is None
+
+
+def test_c11_quality_gate_attempts_never_escalate_the_wall(monkeypatch):
+    _flag(monkeypatch, "deep_pivot_counts", True)
+    v = C.precheck(_pre(policy=C.Policy(deep_pivot=True, benchmark=True),
+                        counters=C.Counters(attempts=9), deep_pivot_pending=_hosts("10.0.0.5")))
+    assert v.outcome == "blocked" and v.counters.wall_attempts == 1
+
+
+@pytest.mark.parametrize("now", [("10.0.0.5",), ("10.0.0.5", "10.0.0.6", "10.0.0.7"),
+                                 ("10.0.0.9",)])
+def test_c11_a_changed_pending_set_restarts_the_wall_count(monkeypatch, now):
+    """Progress-aware: a host reached (the set shrank) or a new host discovered (it grew) is
+    progress — the wall count restarts at 1 instead of terminating a run that is reaching hosts."""
+    _flag(monkeypatch, "deep_pivot_counts", True)
+    c = C.Counters(wall_attempts=3, wall_fingerprint=_wall_fp("10.0.0.5", "10.0.0.6"))
+    v = C.precheck(_pre(policy=C.Policy(deep_pivot=True, benchmark=True), counters=c,
+                        deep_pivot_pending=_hosts(*now)))
+    assert v.outcome == "blocked" and v.counters.wall_attempts == 1
+    assert v.counters.wall_fingerprint == _wall_fp(*now)
+
+
+def test_c11_wall_fingerprint_is_order_insensitive():
+    assert _wall_fp("a", "b") == _wall_fp("b", "a") != _wall_fp("a")
+
+
+def test_c11_wall_hits_do_not_pre_spend_the_quality_gate_ladder(monkeypatch):
+    """The review's probe: 3 wall hits, the wall clears, 2 thorough passes, then the floor call
+    owes only NO DIAGRAM — blocked at attempt 1, not terminate_partial at attempt 4."""
+    _flag(monkeypatch, "deep_pivot_counts", True)
+    pol = C.Policy(deep_pivot=True, thorough=True, benchmark=True, min_passes=3)
+    c = C.Counters()
+    for i in range(3):
+        v = C.precheck(_pre(policy=pol, counters=c, deep_pivot_pending=_hosts("10.0.0.5")))
+        assert v.outcome == "blocked" and v.counters.wall_attempts == i + 1
+        c = v.counters
+    assert c.attempts == 0
+    for mark in (11, 12):
+        v = C.decide(_inputs(policy=pol, counters=c, work_mark=mark))
+        assert v.outcome == "keep_working"
+        c = v.counters
+    v = C.decide(_inputs(policy=pol, counters=c, work_mark=13, findings={"findings": []}))
+    assert v.outcome == "blocked" and [b.kind for b in v.blockers] == ["diagram_missing"]
+    assert v.counters.attempts == 1 and v.finalize is None
+    # the standard path likewise starts its ladder from the quality-gate count alone
+    v = C.decide(_inputs(policy=C.Policy(deep_pivot=True, benchmark=True), counters=c,
+                         findings={"findings": []}))
+    assert v.outcome == "blocked" and v.counters.attempts == 1
+
+
+def test_c11_force_complete_resolution_resets_the_wall_budget():
+    doc = {"completion": {"wall_attempts": 4, "wall_fingerprint": "x", "force_epoch": 0}}
+    c = C.Counters.from_doc(doc, resolved_force_count=1)
+    assert c.wall_attempts == 0
+    assert C.Counters.from_doc(doc, resolved_force_count=0).wall_attempts == 4
 
 
 def test_c11_flag_off_wall_reads_the_current_count_uncounted(monkeypatch):
@@ -110,9 +175,10 @@ def test_c11_flag_off_nudge_goes_through_the_ladder(monkeypatch):
     assert v.outcome == "escalate" and v.hir.code == "HIR_FORCE_COMPLETE"
 
 
-def test_c11_wall_renders_the_counted_attempt(monkeypatch):
+def test_c11_wall_renders_the_counted_wall_attempt(monkeypatch):
     _flag(monkeypatch, "deep_pivot_counts", True)
-    v = C.precheck(_pre(policy=C.Policy(deep_pivot=True), counters=C.Counters(attempts=1),
+    c = C.Counters(attempts=3, wall_attempts=1, wall_fingerprint=_wall_fp("10.0.0.5"))
+    v = C.precheck(_pre(policy=C.Policy(deep_pivot=True), counters=c,
                         deep_pivot_pending=_hosts("10.0.0.5")))
     assert R.render_text(v).startswith("complete BLOCKED (attempt 2/4)")
 
@@ -301,6 +367,10 @@ def test_c1_a_raising_gate_is_degraded_not_fatal(monkeypatch):
     boom = CG.Gate("boom", lambda inp: True, lambda inp: 1 / 0)
     monkeypatch.setattr(CG, "GATES", (boom,))
     v = C.decide(_inputs(policy=THOROUGH, counters=C.Counters(passes=3)))
+    # degraded (no crash) — and, 'degraded_holds', never a fail-open finalize
+    assert v.outcome == "keep_working" and "boom" in v.degraded and "decide" not in v.degraded
+    _flag(monkeypatch, "degraded_holds", False)
+    v = C.decide(_inputs(policy=THOROUGH, counters=C.Counters(passes=3)))
     assert v.outcome == "finalize" and "boom" in v.degraded
 
 
@@ -465,3 +535,105 @@ def test_s11_sweep_production_flags_hold_the_invariants(seed, monkeypatch):
         assert v.counters.idle < C.IDLE_MAX
     text = R.render_text(v)
     assert text and isinstance(text, str)
+
+
+# ── degraded_holds: a raising completion check never fails open ─────────────────────────
+
+def _all_gates_raise(monkeypatch):
+    from core.session import completion_gates as CG
+
+    def boom(inp):
+        raise RuntimeError("row broke")
+    monkeypatch.setattr(CG, "GATES", tuple(CG.Gate(g.family, g.applies, boom) for g in CG.GATES))
+
+
+_CRIT_NO_POC = {"findings": [{"id": "F-1", "severity": "critical", "status": "confirmed",
+                              "title": "RCE", "poc_files": []}]}
+
+
+def test_degraded_flag_is_on():
+    assert C.FIX_FLAGS["degraded_holds"] is True
+
+
+def test_degraded_gates_never_finalize_as_passed(monkeypatch):
+    """The review's probe: every gate row raises on a finalize-eligible readiness with a critical
+    finding and no PoC — the run must not end 'passed' / SCAN COMPLETE."""
+    _flag(monkeypatch, "degraded_holds", True)
+    _all_gates_raise(monkeypatch)
+    v = C.decide(_inputs(readiness=_r(SYN), findings=_CRIT_NO_POC, work_mark=5))
+    assert v.outcome == "keep_working" and v.finalize is None and v.hir is None
+    assert "poc_missing" in v.degraded and "diagram_missing" in v.degraded
+    text = R.render_text(v)
+    assert "SCAN COMPLETE" not in text
+    assert "Not evaluated: the completion check(s)" in text and "poc_missing" in text
+
+
+@pytest.mark.parametrize("policy", [C.Policy(operator_attended=True),
+                                    C.Policy(thorough=True, min_passes=1),
+                                    C.Policy(benchmark=True)])
+def test_degraded_gates_never_hold_or_finalize_on_any_path(monkeypatch, policy):
+    _flag(monkeypatch, "degraded_holds", True)
+    _all_gates_raise(monkeypatch)
+    v = C.decide(_inputs(policy=policy, readiness=_r(SYN), findings=_CRIT_NO_POC, work_mark=5))
+    assert v.outcome == "keep_working" and v.finalize is None and v.hir is None
+
+
+def test_degraded_flag_off_restores_the_fail_open_finalize(monkeypatch):
+    _flag(monkeypatch, "degraded_holds", False)
+    _all_gates_raise(monkeypatch)
+    v = C.decide(_inputs(readiness=_r(SYN), findings=_CRIT_NO_POC, work_mark=5))
+    assert v.outcome == "finalize" and v.finalize == C.FINALIZE_PASSED
+
+
+def test_degraded_unreadable_findings_also_holds(monkeypatch):
+    _flag(monkeypatch, "degraded_holds", True)
+    v = C.decide(_inputs(readiness=_r(SYN), degraded=("findings",), work_mark=5))
+    assert v.outcome == "keep_working"
+
+
+@pytest.mark.parametrize("notes", [("qa_stale:BULK_MARKING",), ("qa_phantom:X",),
+                                   ("phase_open:nothing_owed",), ("work_mark", "whitebox", "ctf",
+                                                                  "intervention")])
+def test_advisory_degraded_notes_still_finalize(monkeypatch, notes):
+    _flag(monkeypatch, "degraded_holds", True)
+    v = C.decide(_inputs(readiness=_r(SYN), degraded=notes, work_mark=5))
+    assert v.outcome == "finalize" and C.gate_degraded(v.degraded) == ()
+
+
+@pytest.mark.parametrize("bench,outcome", [(False, "escalate"), (True, "terminate_partial")])
+def test_persistent_degraded_is_bounded_by_the_idle_escalation(monkeypatch, bench, outcome):
+    """Deadlock safety: a check that raises on every call, with no progress in between, ends in the
+    idle escalation (operator) — benchmark: terminate_partial — never an endless keep_working."""
+    _flag(monkeypatch, "degraded_holds", True)
+    _flag(monkeypatch, "idle_escalate", True)
+    _all_gates_raise(monkeypatch)
+    c = C.Counters()
+    outs = []
+    for _ in range(C.IDLE_MAX + 1):
+        v = C.decide(_inputs(policy=C.Policy(benchmark=bench), counters=c, readiness=_r(SYN),
+                             work_mark=7))
+        outs.append(v.outcome)
+        c = v.counters
+    assert outs[-1] == outcome and set(outs[:-1]) == {"keep_working"}
+
+
+def test_raising_gate_warns_every_time(monkeypatch, caplog):
+    import logging
+    _all_gates_raise(monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="core.session.completion"):
+        C.collect(_inputs())
+        n1 = len(caplog.records)
+        C.collect(_inputs())
+    assert n1 > 0 and len(caplog.records) == 2 * n1
+    assert not hasattr(C, "_WARNED_GATES")
+
+
+def test_apply_logs_the_degraded_families(monkeypatch):
+    from mcp_server.session_tools import completion_run as run_mod
+    notes = []
+    monkeypatch.setattr(run_mod.log, "note", lambda m, *a, **k: notes.append(m))
+    v = C.Verdict("keep_working", directive=C.Directive(phase=SYN, readiness=_r(SYN)),
+                  readiness=_r(SYN), degraded=("poc_missing", "qa_stale:X", "work_mark"))
+    run_mod._log(v)
+    assert notes == ["complete(): completion check(s) not evaluated (raised or unreadable input, "
+                     "no blocker): poc_missing"]

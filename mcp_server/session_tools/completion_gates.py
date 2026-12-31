@@ -23,17 +23,22 @@ def _qa_state_path() -> str:
     return os.path.join(os.path.dirname(str(_QA_STATE_FILE)), _st._QA_STATE_FILENAME)
 
 
-def _read_qa_alerts(qa_path: str) -> tuple:
+def _read_qa_alerts(qa_path: str, resumed_at: float | None = None) -> tuple:
     """The open blocking, high-urgency QA alerts in ``qa_path`` as typed ``QaAlert``s (read-only,
     fail-soft: a missing / unreadable file is no alerts). ``fresh`` reflects the state's
     ``updated_at`` (then ``ts``, then the file mtime) against ``completion.QA_FRESH_S`` (3 × the
-    120s QA daemon / qa_companion cadence) — consulted under the C5 ``qa_fresh`` flag."""
+    120s QA daemon / qa_companion cadence) — consulted under the C5 ``qa_fresh`` flag.
+
+    ``resumed_at`` — when the scan last left an operator pause (epoch seconds). The QA daemon
+    skips its cycle while the scan is not running, so the state's age only counts from then: an
+    alert written before a long pause stays fresh until the daemon has had QA_FRESH_S of running
+    time to refresh (or clear) it."""
     try:
         if not os.path.exists(qa_path):
             return ()
         with open(qa_path) as _fh:
             qa = json.loads(_fh.read())
-        fresh = _qa_fresh(qa, qa_path)
+        fresh = _qa_fresh(qa, qa_path, resumed_at)
         out = []
         for a in qa.get("alerts", []):
             if isinstance(a, dict) and a.get("blocking") and a.get("urgency") == "high":
@@ -45,7 +50,21 @@ def _read_qa_alerts(qa_path: str) -> tuple:
         return ()
 
 
-def _qa_fresh(qa: dict, qa_path: str) -> bool:
+def last_resumed_at(doc: dict | None) -> float | None:
+    """The newest ``resolved_at`` in the session's intervention history (epoch seconds), or None.
+    Fail-soft."""
+    from datetime import datetime
+    best = None
+    for iv in (doc or {}).get("intervention_history") or []:
+        try:
+            t = datetime.fromisoformat(str(iv.get("resolved_at"))).timestamp()
+        except Exception:
+            continue
+        best = t if best is None else max(best, t)
+    return best
+
+
+def _qa_fresh(qa: dict, qa_path: str, resumed_at: float | None = None) -> bool:
     import time
     from datetime import datetime
     from core.session.completion import QA_FRESH_S
@@ -61,4 +80,6 @@ def _qa_fresh(qa: dict, qa_path: str) -> bool:
             ts = os.path.getmtime(qa_path)
         except Exception:
             return False
+    if resumed_at is not None:      # the daemon was idle on purpose while the scan was paused
+        ts = max(ts, resumed_at)
     return (time.time() - ts) <= QA_FRESH_S

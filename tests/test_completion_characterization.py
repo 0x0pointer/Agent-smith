@@ -326,7 +326,8 @@ def test_paused_scan_is_a_no_op(env):
     before = scan_session._SESSION_FILE.read_text()
     o = env.run()
     assert o.outcome == "paused"
-    assert o.out.startswith("SCAN PAUSED — an operator decision is pending (HIR_FORCE_COMPLETE)")
+    # an unattended run is told it may resolve the pause itself (review fix; attended: 'wait')
+    assert o.out.startswith("SCAN PAUSED — an intervention is pending (HIR_FORCE_COMPLETE)")
     assert o.advances == [] and o.hirs == [] and o.completes == [] and o.digests == 0
     assert scan_session._SESSION_FILE.read_text() == before      # nothing written
     assert o.c_attempts == 0
@@ -384,7 +385,9 @@ def test_danger_pending_hosts_deep_pivot_wall(env):
                             "Thorough analysis passes credited so far: 0/3.")
     assert o.advances == []
     assert "skipped_surfaces" not in o.doc
-    assert o.doc["completion"]["attempts"] == 1 and o.c_attempts == 1        # C11 (S0: 0)
+    # C11: the wall counts on its OWN budget (review fix), never the quality-gate ladder (S0: 0)
+    assert o.doc["completion"]["wall_attempts"] == 1
+    assert o.doc["completion"]["attempts"] == 0 and o.c_attempts == 0
     assert "analysis_passes" not in o.doc and o.c_passes == 0
     assert o.hirs == []
 
@@ -411,23 +414,24 @@ def test_danger_wall_escalates_on_the_fourth_counted_attempt(env):
     pivot.promote_internal_hosts(SSRF_TEXT)
     outs = [env.run() for _ in range(C.MAX_ATTEMPTS)]
     assert [o.outcome for o in outs] == ["blocked"] * 3 + ["escalate"]
-    assert [o.c_attempts for o in outs] == [1, 2, 3, 4]
+    assert [o.doc["completion"]["wall_attempts"] for o in outs] == [1, 2, 3, 4]
+    assert [o.c_attempts for o in outs] == [0, 0, 0, 0]      # the quality-gate ladder untouched
     assert [h[0] for h in outs[-1].hirs] == ["HIR_FORCE_COMPLETE"]
     assert all(o.hirs == [] for o in outs[:-1])
     assert all(o.tags == ["DEEP-PIVOT"] for o in outs)
     assert env.run().outcome == "paused"                     # C6: no HIR re-trigger
 
 
-@row("C11")   # a stale count still escalates — and now the call is counted (S0: not incremented)
-def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
+@row("C11")   # C11: a stale quality-gate count no longer escalates the wall (S0: it did)
+def test_danger_wall_ignores_a_stale_attempt_count(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
     env.counters(attempts=C.MAX_ATTEMPTS)
     o = env.run()
-    assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
-    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-    assert o.c_attempts == C.MAX_ATTEMPTS + 1     # C11 (S0: not incremented)
+    assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"] and o.hirs == []
+    assert o.c_attempts == C.MAX_ATTEMPTS          # the quality-gate ladder is not touched
+    assert o.doc["completion"]["wall_attempts"] == 1
 
 
 @row("C11")   # flag off restores the S0 row

@@ -104,11 +104,11 @@ def test_priorities_table_after_c13():
 
 
 # The fixes landed so far (their flags default ON; every other flag stays OFF until it lands).
-# C6 (S8); C3b/C3c/C5/C7/C8 (S10); C11/C2/C1/C10b (S11). C2b/C12/C15/C14/C9/C13/C10a/C4 are
-# unflagged.
+# C6 (S8); C3b/C3c/C5/C7/C8 (S10); C11/C2/C1/C10b (S11); degraded_holds (review fix).
+# C2b/C12/C15/C14/C9/C13/C10a/C4 are unflagged.
 LANDED_FLAGS = {"paused_noop", "hir_emdash", "signoff_passed", "qa_fresh", "benchmark_terminate",
                 "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
-                "thorough_collects", "idle_escalate"}
+                "thorough_collects", "idle_escalate", "degraded_holds"}
 
 
 def test_fix_flags_on_only_for_landed_fixes():
@@ -117,7 +117,7 @@ def test_fix_flags_on_only_for_landed_fixes():
     assert set(C.FIX_FLAGS) == {"paused_noop", "hir_emdash", "signoff_passed", "qa_fresh",
                                 "benchmark_terminate",
                                 "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
-                                "thorough_collects", "idle_escalate"}
+                                "thorough_collects", "idle_escalate", "degraded_holds"}
     assert (C.MAX_ATTEMPTS, C.IDLE_MAX, C.QA_FRESH_S) == (4, 3, 360)
     import mcp_server.session_tools as st
     assert not hasattr(st, "_MAX_COMPLETE_ATTEMPTS")        # S12: the alias is gone

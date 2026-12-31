@@ -111,6 +111,50 @@ def test_c6_paused_render_validates_the_code():
     assert "(intervention)" in bad and "ignore" not in bad
 
 
+def test_c6_paused_keys_on_the_unresolved_prompt_not_on_status():
+    """Review fix: C6 uses the authoritative pause predicate (an unresolved prompt), so a
+    'running' doc with an open prompt is paused, and an 'intervention_required' doc with no prompt
+    falls through instead of answering 'paused' forever."""
+    v = C.precheck(pre(status="running", paused=True, intervention_code="HIR_MANUAL"))
+    assert v.outcome == "paused" and v.paused_on == "HIR_MANUAL"
+    assert C.precheck(pre(status="intervention_required", paused=False)) is None
+
+
+def test_c6_gather_pre_reads_the_pause_from_the_prompt(live):
+    live.update({"status": "running",
+                 "intervention": {"code": "HIR_MANUAL", "resolved_at": None}})
+    scan_session._flush()
+    p = run_mod.gather_pre()
+    assert p.paused is True and C.precheck(p).outcome == "paused"
+    live.update({"status": "intervention_required", "intervention": None})
+    scan_session._flush()
+    p = run_mod.gather_pre()
+    assert p.paused is False and C.precheck(p) is None
+
+
+def test_c6_run_does_not_overwrite_a_pending_prompt_on_a_running_doc(live, monkeypatch):
+    live.update({"status": "running",
+                 "intervention": {"code": "HIR_MANUAL", "resolved_at": None, "resolution": None}})
+    scan_session._flush()
+    _forbid(monkeypatch, "trigger_intervention", "complete")
+    v = run_mod.run()
+    assert v.outcome == "paused" and v.applied == ()
+    assert scan_session.get()["intervention"]["code"] == "HIR_MANUAL"
+
+
+@pytest.mark.parametrize("attended", [True, False])
+def test_c6_paused_render_is_mode_aware(attended):
+    v = C.Verdict("paused", paused_on="HIR_MANUAL",
+                  policy=C.Policy(operator_attended=attended, benchmark=not attended))
+    text = render.render_text(v)
+    assert text.startswith("SCAN PAUSED")
+    if attended:
+        assert "END your turn and wait" in text and "resume" not in text
+    else:
+        assert "not operator-attended" in text and "session resume" in text
+        assert "wait" not in text
+
+
 def test_c6_run_on_a_paused_scan_writes_nothing(live, monkeypatch):
     live.update({"status": "intervention_required",
                  "intervention": {"code": "HIR_COMPLETION_SIGNOFF", "resolution": None}})

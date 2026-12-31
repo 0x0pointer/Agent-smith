@@ -250,8 +250,9 @@ pure. The phase moves only at these points:
 
 `session(action='complete')` is one decision made in three layers:
 
-- `core/session/completion.py` decides. It is pure: no I/O, no log, no flush, and it never
-  imports `mcp_server` at import time.
+- `core/session/completion.py` decides. It is pure apart from one fail-soft warning log (a gate
+  row that raises is logged through Python logging): no file I/O, no flush, no module state,
+  and it never imports `mcp_server` at import time.
 - `mcp_server/session_tools/completion_run.py` gathers inputs and applies the effects. It is
   the only sequencer.
 - `mcp_server/session_tools/completion_render.py` turns a `Verdict` into the reply text.
@@ -268,18 +269,22 @@ pure. The phase moves only at these points:
   `core/session/completion_gates.py`. `completion.collect` walks `GATES` in collection order and
   fails soft per row: a raising row adds a `degraded` entry, never a blocker.
 - `Counters`: the persisted counters, `attempts`, `passes`, `last_blocker_count`, `force_epoch`,
-  `pass_mark`, `stall_mark`, `idle`, `surface_fingerprint` and `force_pending`. They live only in
+  `pass_mark`, `stall_mark`, `idle`, `surface_fingerprint`, `force_pending`, `wall_attempts` and
+  `wall_fingerprint`. They live only in
   the session doc under `sess['completion']`. Nothing holds them in process memory.
   - `Counters.from_doc` is the only reader. Recovery, `start._prior_progress` and `gather_pre`
     all go through it.
-  - `Counters.to_doc` is the only writer, called from `completion_run.apply` and the
-    same-target resume in `start`.
+  - `Counters.to_doc` is the only writer of live counters, called from `completion_run.apply`
+    and the same-target resume in `start`. The one exception is the zeroed seed:
+    `core.session._fresh_completion_counters` writes `asdict(Counters())` into a new session doc
+    (seed docs and `lifecycle.start`).
   - A pre-C3a doc still has top-level `complete_attempts` / `analysis_passes` /
     `surface_nudged` keys. `from_doc` migrates them once and the first `to_doc` drops them
     (`LEGACY_COUNTER_KEYS`).
   - The **epoch reset**: when the doc's `intervention_history` holds more resolved
-    `HIR_FORCE_COMPLETE` entries than `force_epoch` has honoured, `attempts` resets. The
-    resolving process does not matter (MCP resume, dashboard route or control-plane route).
+    `HIR_FORCE_COMPLETE` entries than `force_epoch` has honoured, `attempts` (and the wall's
+    `wall_attempts`) reset. The resolving process does not matter (MCP resume, dashboard route or
+    control-plane route).
 - `Policy`, `PreInputs`, `CompletionInputs`: every profile, env and QA read, resolved once by the
   `mcp_server` shell (`gather_pre` reads before any write, `gather` reads after the phase
   settle).
@@ -296,11 +301,11 @@ pure. The phase moves only at these points:
 | Outcome | When | Effect applied |
 |---|---|---|
 | `over` | no session, or a terminal status | nothing |
-| `paused` | `intervention_required` (C6) | nothing (no attempt, no HIR re-trigger) |
+| `paused` | an unresolved operator prompt is on record (`intervention_pending`, C6) | nothing (no attempt, no HIR re-trigger); the reply says "wait" only on an operator-attended run, otherwise that the agent may resolve the pause itself |
 | `blocked` | blockers present, below the ladder top | counters written; steering shown |
 | `escalate` | blockers present at `MAX_ATTEMPTS` (4), or an idle streak (C10b) | `HIR_FORCE_COMPLETE` raised |
 | `terminate_partial` | the same, on a benchmark run (C7) | finalized `quality_gate='failed'` |
-| `keep_working` | nothing blocks, but the phase is not finalize-eligible (or a thorough pass is below the floor) | directive rendered from the readiness |
+| `keep_working` | nothing blocks, but the phase is not finalize-eligible (or a thorough pass is below the floor, or a completion check could not be evaluated — `degraded_holds`) | directive rendered from the readiness |
 | `hold` | finalize-eligible, operator-attended, not signed off | one `HIR_COMPLETION_SIGNOFF` |
 | `finalize` | finalize-eligible | `lifecycle.complete` (`notes` recorded, C15). The status is re-read; a no-op restores the counters (C2b) |
 
@@ -315,8 +320,11 @@ pure. The phase moves only at these points:
 6. steering
 
 **The escalation ladder.** The standard path counts every blocked `complete()` as an attempt.
-The deep-pivot wall counts too (C11). The surface nudge is shown at most once per uncovered-set
-fingerprint and never counts.
+The deep-pivot wall counts on its OWN budget, `wall_attempts` (C11), so wall hits never pre-spend
+the quality-gate ladder. That budget is progress-aware: consecutive hits on an unchanged
+pending-host set count up to `MAX_ATTEMPTS`; a changed set (a host reached, a new host found)
+restarts it at 1. The surface nudge is shown at most once per uncovered-set fingerprint and never
+counts.
 
 - On condensed profiles, a call whose blocker count dropped resets attempts to 1. Fixing blockers
   one at a time is not stalling.
@@ -345,11 +353,14 @@ benchmark run terminates.
 - `pass_requires_work` (C2)
 - `thorough_collects` (C1)
 - `idle_escalate` (C10b)
+- `degraded_holds` — a completion check that raised (or an unreadable input it needs) never lets
+  the run finalize or hold as saturated; the degraded families are rendered and logged
 
 All are on. Turning a flag off restores the pre-refactor behaviour that
-`tests/test_completion_characterization.py` pins for that row, and each fix has a flag-off test
-proving it. The dashboard's ':'-strip for C3b is JavaScript and does not read the flag. Wording
-and ordering fixes (C4, C9, C13, C14, …) are unflagged.
+`tests/test_completion_characterization.py` pins for that row, EXCEPT where an unflagged fix
+(C3a, C4, C9, C13, C14) also touches the row — e.g. the C6 flag-off row no longer shows the
+undischargeable PHASE blocker, because C9 has no flag. Each flag has a flag-off test. The
+dashboard's ':'-strip for C3b is JavaScript and does not read the flag.
 
 **Facts vs choices.** The same rule as readiness applies. Code owns the facts and the rules; the
 LLM owns the choice of method.
@@ -362,7 +373,39 @@ LLM owns the choice of method.
 - Leading tags stay byte-identical. Condensed profiles show only `Verdict.top()`, which is
   ranked by the typed `Blocker.priority`, so a hostile finding title can never reorder blockers.
 - Optional, clearly-labelled hints (the keep-working "Suggested approach" block, the thorough
-  briefs) stay outside the blocker lines.
+  briefs) stay outside the blocker lines. The keep-working text ABOVE the "Suggested approach"
+  heading is facts-only too (linted in the same test file).
+
+**Glossary of the ids used in code comments.** The completion code and its tests tag rows and
+comments with these ids:
+
+| Id | Meaning |
+|---|---|
+| C1 `thorough_collects` | A thorough run at/after its pass floor sees the quality gates and climbs the ladder; below the floor they are advisory |
+| C2 `pass_requires_work` | A thorough pass is credited only when the progress mark moved since the last credited pass |
+| C2b | A finalize whose `lifecycle.complete` was a no-op is not claimed and restores the counters |
+| C3a | The counters live only in the session doc (`sess['completion']`); a force-complete resolution by any process resets them (the epoch) |
+| C3b `hir_emdash` | One `CHOICE — text` HIR option format, stored == displayed, so ACCEPT_PARTIAL is terminal from the dashboard |
+| C3c `signoff_passed` | A sign-off COMPLETE ends as `passed` / `operator_signoff` |
+| C4 | Blocker lines are facts, not tools: rendered from `BLOCKER_SPEC` + fenced evidence |
+| C5 `qa_fresh` | A QA alert blocks only when fresh (age counted from the last resume) and not phantom |
+| C6 `paused_noop` | `complete()` on a paused scan is a no-op (`paused`, zero writes) |
+| C7 `benchmark_terminate` | A benchmark run at the ladder top ends `terminate_partial` instead of waiting on a human |
+| C8 `skip_reason_ok` | A canonical `skip_reason` evidences a skipped cell |
+| C9 | An operator-gated phase blocker is labelled operator-only; a phase blocker with nothing owed is dropped (degraded note) |
+| C10a | Keep-working / readiness wording names the operator's dashboard escape |
+| C10b `idle_escalate` | `IDLE_MAX` progress-less keep-working replies escalate with one operator-discharge `NO PROGRESS` blocker |
+| C11 `deep_pivot_counts` | The deep-pivot wall counts on its own progress-aware budget (`wall_attempts`) |
+| C12 | The pre-complete cross-cutting autoclose writes cells only on a running scan |
+| C13 | Condensed priorities for the three tags that had none |
+| C14 | Steering mark-all, header and numbering fixes |
+| C15 | `session(complete, notes=…)` reaches `lifecycle.complete` |
+| I1–I7 | `Verdict` invariants: I1 a blocking outcome has dischargeable blockers; I2 `over`/`paused` write nothing; I3 the decision never raises (an internal error is keep-working); I4 one phase advance per `run()`; I5 finalize needs an eligible readiness unless `failed`; I6 every blocked streak terminates; I7 blocker text never names a tool and fences untrusted values |
+| H1–H5 | Ordering hazards kept by `completion_run.run`: H1 the terminal short-circuit is first and writes nothing; H2 the deep-pivot wall precedes the thorough branch; H3 gates are restored/reconciled before the ONE advance; H4 the surface record happens only after the wall is clear; H5 counters are flushed before any HIR / lifecycle call |
+| P0–P2, N0, D0–D4 | The decision steps listed in the comment above `completion.precheck` |
+| S0–S12 | The refactor's migration stages (S0 = the characterization baseline; "FLIPPED at Sn" marks the stage that changed a pinned row) |
+| B1, B2, … | The pre-refactor defects the fixes address (e.g. B1: thorough runs never saw the quality gates) |
+| Fix 6a | Passes take the max of the sub-dict and a pre-C3a doc's `analysis_passes` |
 
 ---
 

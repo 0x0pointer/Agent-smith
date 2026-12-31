@@ -246,6 +246,39 @@ def test_qa_alert_freshness_reads_updated_at_then_ts_then_mtime(tmp_path):
     assert mcg._read_qa_alerts(str(p))[0].fresh is False
 
 
+def test_qa_alert_age_counts_only_from_the_last_resume(tmp_path):
+    """Review fix: the QA daemon skips its cycle while the scan is paused, so a blocking alert
+    written before a long HIR pause must not turn stale (and stop gating) the moment the run
+    resumes — its age counts from the resume, until the daemon has had QA_FRESH_S to refresh it."""
+    from mcp_server.session_tools import completion_gates as mcg
+    from datetime import datetime, timezone
+    alert = {"code": "BULK_MARKING", "message": "m", "blocking": True, "urgency": "high"}
+    p = tmp_path / "qa_state.json"
+    p.write_text(json.dumps({"alerts": [alert], "ts": "2020-01-01T00:00:00+00:00"}))
+    assert mcg._read_qa_alerts(str(p))[0].fresh is False             # no resume on record
+    just = datetime.now(timezone.utc)
+    doc = {"intervention_history": [
+        {"code": "HIR_X", "resolved_at": "2019-01-01T00:00:00+00:00"},
+        {"code": "HIR_Y", "resolved_at": just.isoformat()}, None, {"resolved_at": "garbage"}]}
+    resumed = mcg.last_resumed_at(doc)
+    assert resumed == just.timestamp()
+    assert mcg._read_qa_alerts(str(p), resumed)[0].fresh is True     # just resumed: still gating
+    old_resume = time.time() - C.QA_FRESH_S - 60
+    assert mcg._read_qa_alerts(str(p), old_resume)[0].fresh is False  # daemon had its chance
+    assert mcg.last_resumed_at({}) is None and mcg.last_resumed_at(None) is None
+
+
+def test_gather_passes_the_last_resume_to_the_qa_read(monkeypatch):
+    from mcp_server.session_tools import completion_gates as mcg
+    from mcp_server.session_tools import completion_run as run_mod
+    seen = []
+    monkeypatch.setattr(mcg, "_read_qa_alerts", lambda path, resumed=None: seen.append(resumed)
+                        or ())
+    monkeypatch.setattr(mcg, "last_resumed_at", lambda doc: 123.0)
+    run_mod.gather(C.PreInputs(status="running", policy=C.Policy(), counters=C.Counters()))
+    assert seen == [123.0]
+
+
 def test_qa_alert_refs_are_read(tmp_path):
     from mcp_server.session_tools import completion_gates as mcg
     p = tmp_path / "qa_state.json"
@@ -294,9 +327,11 @@ def test_benchmark_below_the_top_and_attended_runs_are_unchanged(monkeypatch):
 
 def test_benchmark_deep_pivot_wall_at_the_top_terminates(monkeypatch):
     _flag(monkeypatch, "benchmark_terminate", True)
+    hosts = (Evidence("host", "10.0.0.5", True),)
     p = C.PreInputs(status="running", policy=C.Policy(benchmark=True, deep_pivot=True),
-                    counters=C.Counters(attempts=4),
-                    deep_pivot_pending=(Evidence("host", "10.0.0.5", True),))
+                    counters=C.Counters(wall_attempts=3,
+                                        wall_fingerprint=C.wall_fingerprint(hosts)),
+                    deep_pivot_pending=hosts)
     v = C.precheck(p)
     assert v.outcome == "terminate_partial" and v.blockers[0].kind == "deep_pivot"
 

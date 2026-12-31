@@ -60,6 +60,13 @@ FINALIZE_NOOP_TEXT = (
 )
 PAUSED_TEXT = ("SCAN PAUSED — an operator decision is pending ({code}). Do not call complete "
                "again; END your turn and wait.")
+# C6 on a run that is NOT operator-attended (benchmark / autonomous): nobody answers the
+# dashboard, and the tool envelope lets the agent resolve the pause itself — the reply states
+# that fact instead of telling the agent to wait for a human who is not there.
+PAUSED_SELF_TEXT = ("SCAN PAUSED — an intervention is pending ({code}). This run is not "
+                    "operator-attended, so no one answers it from the dashboard: the pending "
+                    "intervention may be resolved by you (session resume, as the tool envelope "
+                    "states). complete() does not run while it is pending.")
 TERMINATED_TEXT = ("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run, no operator to answer: "
                    "{tags}. Write one brief final summary of the findings, then END your turn.")
 TERMINATED_NOOP_TEXT = (
@@ -303,7 +310,7 @@ def keep_working_text(r, phase: str, pending_cells: int) -> str:
         "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
         "Phases AUTO-ADVANCE A→B→C on genuine saturation of the current phase (the operator can also "
         "advance early from the dashboard, or with a typed 'advance to phase B' / 'complete' steer). "
-        "Do NOT call session(complete) to force a phase advance, and do NOT stop or hand off; keep "
+        "A complete() call never forces a phase advance; do NOT stop or hand off; keep "
         "doing the current phase's work — it advances on its own once this phase is genuinely drained. "
         f"Current phase: {_phases.phase_label(phase)}."
     )
@@ -334,10 +341,10 @@ def keep_working_text(r, phase: str, pending_cells: int) -> str:
             missing = []
     if missing:
         lines.append(
-            f"  • Skills not yet run: {', '.join(missing)} — chain each APPLICABLE one and do its "
-            "work. If one cannot run here (false-positive trigger / absent precondition, e.g. "
-            "reverse-shell with no RCE), dismiss its gate with a documented dead-end instead of "
-            "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
+            f"  • Skills not yet run: {', '.join(missing)} — each APPLICABLE one is owed its "
+            "work. A gate whose skill cannot run here (a false-positive trigger or an absent "
+            "precondition, e.g. reverse-shell with no RCE) is discharged by dismissing it with a "
+            "documented dead-end rationale, not by re-chaining it.")
     lines.append(_SUGGESTED_HEADING)
     if pending_cells:
         lines.append(
@@ -370,11 +377,21 @@ def blocker_texts(v: C.Verdict, policy: C.Policy | None = None) -> list[str]:
     return [blocker_text(b, readiness=v.readiness, condensed=pol.condensed) for b in v.blockers]
 
 
+def shown_attempts(v: C.Verdict) -> int:
+    """The attempt count a blocking verdict's ladder read: the deep-pivot wall's own budget
+    (``wall_attempts``, C11) for a wall verdict, else the quality-gate ``attempts``."""
+    counters = v.counters or C.Counters()
+    if C.FIX_FLAGS.get("deep_pivot_counts") and v.blockers and \
+            all(b.kind == "deep_pivot" for b in v.blockers):
+        return counters.wall_attempts
+    return counters.attempts
+
+
 def _blocked_parts(v: C.Verdict, policy: C.Policy) -> tuple[str, int, list[str]]:
     texts = blocker_texts(v, policy)
     counters = v.counters or C.Counters()
     msg, shown = blocked_text(texts, [b.priority for b in v.blockers],
-                              attempts=counters.attempts, max_attempts=policy.max_attempts,
+                              attempts=shown_attempts(v), max_attempts=policy.max_attempts,
                               passes=counters.passes, min_passes=policy.min_passes,
                               condensed=policy.condensed, thorough=policy.thorough)
     return msg, shown, texts
@@ -393,13 +410,13 @@ def log_line(v: C.Verdict) -> str | None:
         return (f"complete() {v.outcome} after {C.IDLE_MAX + 1} keep-working replies with no "
                 f"recorded progress in between (C10b). Blocker: {'; '.join(b[:80] for b in texts)}")
     if v.outcome == "escalate":
-        return hir_log_line(texts, counters.attempts)
+        return hir_log_line(texts, shown_attempts(v))
     if v.outcome == "terminate_partial":
-        return (f"benchmark run terminated after {counters.attempts} blocked complete() attempts "
+        return (f"benchmark run terminated after {shown_attempts(v)} blocked complete() attempts "
                 f"(no operator to answer). Blockers: {'; '.join(b[:80] for b in texts)}")
     if v.outcome == "blocked":
         _msg, shown, _t = _blocked_parts(v, v.policy or C.Policy())
-        return blocked_log_line(texts, attempts=counters.attempts, passes=counters.passes,
+        return blocked_log_line(texts, attempts=shown_attempts(v), passes=counters.passes,
                                 shown=shown)
     return None
 
@@ -410,9 +427,15 @@ QA_PHANTOM_LINE = ("Advisory (not blocking): QA alert(s) {codes} name no bridge 
                    "in the current readiness, so they no longer hold completion.")
 
 
+DEGRADED_LINE = ("Not evaluated: the completion check(s) {families} could not be evaluated "
+                 "(an internal error or an unreadable input), so the scan is not recorded as "
+                 "complete while they stay unevaluated; the next complete() re-evaluates them.")
+
+
 def advisory_text(v: C.Verdict) -> str:
     """The C5 advisory lines for QA alerts downgraded to degraded notes ('qa_stale:<code>' /
-    'qa_phantom:<code>'), or ''. Codes are validated qualifiers (code-owned), never message text."""
+    'qa_phantom:<code>'), plus the degraded completion-check families (code-owned names), or ''.
+    Codes are validated qualifiers (code-owned), never message text."""
     stale, phantom = [], []
     for d in v.degraded or ():
         prefix, _sep, code = str(d).partition(":")
@@ -427,6 +450,9 @@ def advisory_text(v: C.Verdict) -> str:
                                           secs=C.QA_FRESH_S))
     if phantom:
         lines.append(QA_PHANTOM_LINE.format(codes=", ".join(dict.fromkeys(phantom))))
+    families = [f if C._QUALIFIER_RE.match(f) else "?" for f in C.gate_degraded(v.degraded)]
+    if families:
+        lines.append(DEGRADED_LINE.format(families=", ".join(dict.fromkeys(families))))
     return ("\n\n" + "\n".join(lines)) if lines else ""
 
 
@@ -458,12 +484,13 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return SCAN_OVER_TEXT
     if v.outcome == "paused":
         code = v.paused_on if _CODE_RE.match(v.paused_on or "") else "intervention"
-        return PAUSED_TEXT.format(code=code)
+        attended = v.policy is None or v.policy.operator_attended
+        return (PAUSED_TEXT if attended else PAUSED_SELF_TEXT).format(code=code)
     if v.outcome == "escalate":
         texts = blocker_texts(v, policy)
         options = v.hir.options if (v.hir is not None and C.FIX_FLAGS.get("hir_emdash")) else None
         situation = v.hir.situation if (_stalled(v) and v.hir is not None) else None
-        return escalate_payload(texts, (v.counters or C.Counters()).attempts, options,
+        return escalate_payload(texts, shown_attempts(v), options,
                                 situation) + steer_block(steering)
     if v.outcome == "blocked":
         return _blocked_parts(v, policy)[0] + advisory_text(v) + steer_block(steering)
@@ -482,7 +509,7 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
     if d.thorough_pass is not None:
         return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox,
                                   d.pass_credited) + \
-            thorough_advisory_text(d) + "\n\n" + OPERATOR_ESCAPE_LINE
+            thorough_advisory_text(d) + "\n\n" + OPERATOR_ESCAPE_LINE + advisory_text(v)
     text = keep_working_text(d.readiness, d.phase, d.pending_cells) + "\n\n" + \
         OPERATOR_ESCAPE_LINE + advisory_text(v)
     if "steer" in v.effects:

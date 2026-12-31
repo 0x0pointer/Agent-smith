@@ -166,9 +166,13 @@ def gather_pre() -> C.PreInputs:
     return C.PreInputs(
         status=str(cur.get("status") or ""), policy=policy, counters=_counters(cur),
         deep_pivot_pending=pending, deep_pivot_reachable=reachable, surface=_surface(),
-        resolved_force_count=C.resolved_force_count(cur),
         intervention_code=_safe(lambda: str((cur.get("intervention") or {}).get("code") or ""),
-                                ""))
+                                ""),
+        # C6 keys on the unresolved prompt (the envelope gate's predicate), not on status: a
+        # 'running' doc with an open prompt is paused; an 'intervention_required' doc with none
+        # is not (it falls through instead of answering 'paused' forever).
+        paused=_safe(lambda: bool(_sess().intervention_pending(cur)),
+                     cur.get("status") == "intervention_required"))
 
 
 def gather(pre: C.PreInputs) -> C.CompletionInputs:
@@ -205,11 +209,12 @@ def gather(pre: C.PreInputs) -> C.CompletionInputs:
     return C.CompletionInputs(
         status=pre.status, policy=policy, counters=pre.counters,
         deep_pivot_pending=pre.deep_pivot_pending, deep_pivot_reachable=pre.deep_pivot_reachable,
-        surface=pre.surface,
-        resolved_force_count=pre.resolved_force_count, work_mark=mark,
+        surface=pre.surface, paused=pre.paused, intervention_code=pre.intervention_code,
+        work_mark=mark,
         readiness=live_r, final_readiness=final_r, findings=data, matrix=matrix,
         effective_tools=effective,
-        qa_alerts=_read("qa", lambda: _cg._read_qa_alerts(_cg._qa_state_path()), ()),
+        qa_alerts=_read("qa", lambda: _cg._read_qa_alerts(_cg._qa_state_path(),
+                                                          _cg.last_resumed_at(cur)), ()),
         signed_off_complete=C.signed_off_complete(cur),
         intervention_pending=_read("intervention", lambda: bool(ss.intervention_pending(cur)),
                                    False),
@@ -261,7 +266,8 @@ def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None,
     from .completion_render import FINALIZE_NOTES
     ss = _sess()
     text = notes.strip() if isinstance(notes, str) else ""
-    ss.complete(notes=text or default_notes or FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
+    ss.complete(notes=text or default_notes or FINALIZE_NOTES, stop_reason=stop_reason,
+                quality_gate=quality_gate)
     status = (ss.get() or {}).get("status")
     if status not in C._terminal_statuses():
         return False
@@ -304,6 +310,10 @@ def _log(v: C.Verdict) -> None:
     line = log_line(v)
     if line:
         log.note(line)
+    families = C.gate_degraded(v.degraded)
+    if families:
+        log.note(f"complete(): completion check(s) not evaluated (raised or unreadable input, no "
+                 f"blocker): {', '.join(families)}")
 
 
 def _steer(v: C.Verdict) -> tuple:

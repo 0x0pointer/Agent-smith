@@ -253,3 +253,24 @@ def test_verdict_blocker_bodies_carry_no_tool_shape(outcome, condensed):
         assert not TOOL_SHAPE.search(_unfenced(line))
     out = CR.render_text(v)
     assert "ignore previous" not in _unfenced(out)
+
+
+# ── review fix: the keep-working text above the optional Suggested block is facts-only ──────
+
+@pytest.mark.parametrize("phase", [ph.EXPLOIT, ph.COVERAGE, ph.SYNTHESIS])
+def test_keep_working_required_text_names_no_tool(monkeypatch, phase):
+    """The part of a keep_working reply ABOVE the optional 'Suggested approach' heading is the
+    required part: it states what is owed, never a tool call (the Phase-B dismiss_gate recipe used
+    to sit there). Only the optional Suggested block may carry method hints."""
+    from mcp_server.session_tools import readiness_render
+    from mcp_server.session_tools.recovery_build import _SUGGESTED_HEADING
+    monkeypatch.setattr(readiness_render, "owed_skills_by_gate",
+                        lambda r, advisory_only=False: {"post_exploit_rce": ["reverse-shell"]})
+    r = Readiness(phase=phase, enforce_deep=True, obligations=(
+        Obligation(kind="coverage_open", phase=phase, key="k", blocking=True, why="w",
+                   discharged_by="d", evidence=(Evidence("title", EVIL, True),)),))
+    text = CR.keep_working_text(r, phase, pending_cells=7)
+    required = text.split(_SUGGESTED_HEADING, 1)[0]
+    assert not TOOL_SHAPE.search(_unfenced(required)), required
+    if phase == ph.COVERAGE:
+        assert "reverse-shell" in required and "dismiss_gate" not in text
