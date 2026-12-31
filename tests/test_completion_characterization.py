@@ -11,6 +11,11 @@ Each row is tagged with ``ROW`` = ``"KEEP"`` (behaviour the refactor must preser
 fix id that deliberately FLIPS it (``C1`` … ``C15``, see the completion-verdict design). A fix that
 flips a row updates that row's expectation in its own commit and says so; a KEEP row must stay
 byte-for-byte behaviourally identical through the whole migration.
+
+Counters: ``Obs.c_attempts`` / ``c_passes`` / ``c_last`` are the completion counters as the
+session doc holds them (``Counters.from_doc``). Until S7 they were the in-memory package globals;
+C3a (S7) made the doc the ONE store, so the C3a rows (refund persisted, cross-process HIR
+resolution, clean reset persisted) are FLIPPED below and say so.
 """
 from __future__ import annotations
 
@@ -28,6 +33,7 @@ from core.session import readiness
 import mcp_server.session_tools as st
 import mcp_server.session_tools.complete as cmod
 import mcp_server.session_tools.completion_gates as cg
+from core.session import completion as C
 
 
 def row(tag: str):
@@ -98,9 +104,9 @@ class Obs:
     tags: list
     doc: dict
     file_exists: bool
-    g_attempts: int
-    g_passes: int
-    g_last: object
+    c_attempts: int
+    c_passes: int
+    c_last: object
     advances: list = field(default_factory=list)
     hirs: list = field(default_factory=list)
     completes: list = field(default_factory=list)
@@ -124,6 +130,13 @@ class Env:
         cur.update({"model_profile": profile, "scan_phase": phase, "tools_called": ["nmap"],
                     "gates": [], "deferred_gates": [], "skill_history": list(WORKED)})
         cur.update(fields)
+        scan_session._flush()
+        return cur
+
+    def counters(self, **fields) -> dict:
+        """Seed the doc-held completion counters (what earlier complete() calls left on disk)."""
+        cur = scan_session.get()
+        C.Counters(**fields).to_doc(cur)
         scan_session._flush()
         return cur
 
@@ -162,9 +175,10 @@ class Env:
         out = cmod._do_complete()
         path = scan_session._SESSION_FILE
         doc = json.loads(path.read_text()) if path.exists() else {}
+        c = C.Counters.from_doc(doc, resolved_force_count=C.resolved_force_count(doc))
         return Obs(out=out, outcome=classify(out), tags=tags(out), doc=doc,
-                   file_exists=path.exists(), g_attempts=st._complete_attempts,
-                   g_passes=st._analysis_passes, g_last=st._last_blocker_count,
+                   file_exists=path.exists(), c_attempts=c.attempts,
+                   c_passes=c.passes, c_last=c.last_blocker_count,
                    advances=list(self.advances), hirs=list(self.hirs),
                    completes=list(self.completes), digests=self.digests)
 
@@ -176,9 +190,6 @@ def env(tmp_path, monkeypatch):
     from core import steering as steering_mod
     monkeypatch.setattr(steering_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
     monkeypatch.setattr(cg, "_QA_STATE_FILE", tmp_path / "qa_state.json")
-    monkeypatch.setattr(st, "_complete_attempts", 0)
-    monkeypatch.setattr(st, "_analysis_passes", 0)
-    monkeypatch.setattr(st, "_last_blocker_count", None)
     monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
     # The in-process tools set leaks across tests (it is unioned into _effective_tools).
     saved_tools = set(st._session_tools_called)
@@ -250,7 +261,7 @@ def test_over_terminal_status(env):
     env.session(status="complete")
     o = env.run()
     assert o.outcome == "over"
-    assert o.doc["complete_attempts"] == 0 and o.g_attempts == 0
+    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0
     assert o.advances == [] and o.digests == 0
 
 
@@ -275,7 +286,7 @@ def test_paused_standard_full_reruns_the_whole_flow(env):
     assert o.outcome == "blocked"
     assert o.tags == ["PHASE A NOT COMPLETE", "NO DIAGRAM"]
     assert "nothing blocking is owed" in o.out
-    assert o.doc["complete_attempts"] == 1 and o.g_attempts == 1
+    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1
     assert o.advances == [2] and o.hirs == []
 
 
@@ -290,7 +301,7 @@ def test_finalize_on_non_running_scan_claims_complete(env):
     assert o.completes == [{"notes": o.completes[0]["notes"], "stop_reason": "autonomous_saturated",
                             "quality_gate": "passed"}]
     assert o.doc["status"] == "intervention_required"     # the no-op
-    assert o.g_attempts == 0 and o.g_passes == 0
+    assert o.c_attempts == 0 and o.c_passes == 0
 
 
 # ── deep-pivot wall + surface nudge ─────────────────────────────────────────────────────
@@ -303,27 +314,26 @@ def test_danger_pending_hosts_deep_pivot_wall(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
-    st._complete_attempts = 0
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
     assert o.out.startswith("complete BLOCKED — thorough scan requires 3 analysis passes")  # C14
     assert o.advances == []
     assert "skipped_surfaces" not in o.doc
-    assert o.doc["complete_attempts"] == 0 and o.g_attempts == 0                          # C11
-    assert o.doc.get("analysis_passes") in (None, 0) and o.g_passes == 0
+    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0                          # C11
+    assert o.doc.get("analysis_passes") in (None, 0) and o.c_passes == 0
     assert o.hirs == []
 
 
-@row("KEEP")   # stale-count HIR on the wall flips under C3a/C11
+@row("KEEP")   # the wall reads the CURRENT (C3a: doc-held) count; counting it flips under C11
 def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
-    st._complete_attempts = st._MAX_COMPLETE_ATTEMPTS
+    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
     o = env.run()
     assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-    assert o.g_attempts == st._MAX_COMPLETE_ATTEMPTS        # not incremented
+    assert o.c_attempts == st._MAX_COMPLETE_ATTEMPTS        # not incremented
 
 
 @row("KEEP")
@@ -332,7 +342,7 @@ def test_nudge_once_then_proceed(env):
         "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}})
     o1 = env.run()
     assert o1.outcome == "blocked" and o1.tags == ["COVER UNCOVERED SURFACE"]
-    assert o1.advances == [] and o1.g_attempts == 0
+    assert o1.advances == [] and o1.c_attempts == 0
     assert o1.doc["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
     assert o1.doc["surface_nudged"]
     o2 = env.run()
@@ -348,8 +358,8 @@ def test_thorough_pass_1_and_2_of_3_full(env):
     env.session(depth="thorough", tools_called=["kali"])
     o1 = env.run()
     assert o1.outcome == "thorough_pass" and o1.out.startswith("THOROUGH PASS 1/3")
-    assert o1.doc["analysis_passes"] == 1 and o1.g_passes == 1
-    assert o1.advances == [2] and o1.g_attempts == 0 and o1.doc["complete_attempts"] == 0
+    assert o1.doc["analysis_passes"] == 1 and o1.c_passes == 1
+    assert o1.advances == [2] and o1.c_attempts == 0 and o1.doc["complete_attempts"] == 0
     o2 = env.run()
     assert o2.out.startswith("THOROUGH PASS 2/3") and o2.doc["analysis_passes"] == 2
 
@@ -368,7 +378,7 @@ def test_thorough_medium_1_of_2(env):
 def test_thorough_reconciles_doc_passes(env):
     env.session(depth="thorough", tools_called=["kali"], analysis_passes=1)
     o = env.run()
-    assert o.out.startswith("THOROUGH PASS 2/3") and o.g_passes == 2
+    assert o.out.startswith("THOROUGH PASS 2/3") and o.c_passes == 2
 
 
 @row("C2")
@@ -412,7 +422,7 @@ def test_standard_full_wall_phase_a_in_collection_order(env):
     assert o.tags == ["GATE [", "PHASE A NOT COMPLETE", "QA BLOCKER", "PENDING LEADS",
                       "NO DIAGRAM", "NO SPIDER", "NO POC FILES", "FINDING QUALITY",
                       "ADJUDICATION REQUIRED"]
-    assert o.doc["complete_attempts"] == 1 and o.g_attempts == 1
+    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1
     assert o.doc["scan_phase"] == "exploit" and o.advances == [2]
     assert o.digests == 0
 
@@ -444,30 +454,30 @@ def test_condensed_one_at_a_time(env):
     assert o.outcome == "blocked"
     assert o.out.startswith("complete BLOCKED — 3 blockers remain; fixing them ONE AT A TIME")
     assert o.tags == ["NO POC FILES"]                 # EMPTY AI (default 5) loses the tie
-    assert o.g_last == 3
+    assert o.c_last == 3
 
 
-@row("C3a")
-def test_condensed_refund_is_not_persisted(env):
+@row("C3a")   # FLIPPED at S7 (C3a): the refund is persisted (S0: doc kept the pre-refund 2)
+def test_condensed_refund_is_persisted(env):
     env.session(profile="medium", phase="coverage", tools_called=["nmap", "garak"])
     env.findings(findings=[high(poc_files=[])], diagrams=())
     env.matrix(cells=[])
     o1 = env.run()
-    assert o1.g_attempts == 1 and o1.doc["complete_attempts"] == 1 and o1.g_last == 3
+    assert o1.c_attempts == 1 and o1.doc["complete_attempts"] == 1 and o1.c_last == 3
     env.findings(findings=[high(poc_files=[])])        # diagram filed → 2 blockers
     o2 = env.run()
-    assert o2.g_last == 2
-    assert o2.g_attempts == 1                          # refunded in memory
-    assert o2.doc["complete_attempts"] == 2            # …but the doc keeps the pre-refund value
+    assert o2.c_last == 2 and o2.doc["completion"]["last_blocker_count"] == 2
+    assert o2.c_attempts == 1                          # refunded…
+    assert o2.doc["complete_attempts"] == 1            # …and the doc holds the refunded value
 
 
 @row("C3b")
 def test_fourth_attempt_escalates_with_colon_stored_options(env):
     env.session()
     env.findings(diagrams=())
-    st._complete_attempts = 3
+    env.counters(attempts=3)
     o = env.run()
-    assert o.outcome == "escalate" and o.g_attempts == 4
+    assert o.outcome == "escalate" and o.c_attempts == 4
     assert o.tags == ["NO DIAGRAM"]
     code, stored = o.hirs[0]
     assert code == "HIR_FORCE_COMPLETE"
@@ -480,13 +490,14 @@ def test_fourth_attempt_escalates_with_colon_stored_options(env):
     assert o.doc["intervention"]["options"] == stored
 
 
-@row("C3a")
-def test_hir_resolved_by_direct_doc_edit_refires_immediately(env):
-    """runs_routes resolves by editing the doc (no resolve_intervention): the worker's global stays
-    >= 4, so the very next complete() re-fires HIR_FORCE_COMPLETE."""
+@row("C3a")   # FLIPPED at S7 (C3a): S0 re-fired HIR_FORCE_COMPLETE at once (attempts 5)
+def test_hir_resolved_by_direct_doc_edit_grants_a_fresh_budget(env):
+    """runs_routes resolves by editing the doc (no resolve_intervention, another process). The
+    appended resolved entry advances the history past the counters' epoch, so the worker's next
+    complete() starts a fresh attempt budget instead of re-firing the HIR."""
     env.session()
     env.findings(diagrams=())
-    st._complete_attempts = 3
+    env.counters(attempts=3)
     env.run()
     doc = json.loads(scan_session._SESSION_FILE.read_text())
     iv = dict(doc["intervention"], resolved_at="now",
@@ -496,15 +507,16 @@ def test_hir_resolved_by_direct_doc_edit_refires_immediately(env):
     doc["status"] = "running"
     scan_session._SESSION_FILE.write_text(json.dumps(doc))
     o = env.run()
-    assert o.outcome == "escalate" and o.g_attempts == 5
-    assert o.doc["complete_attempts"] == 5
+    assert o.outcome == "blocked" and o.c_attempts == 1 and o.hirs == []
+    assert o.doc["complete_attempts"] == 1 and o.doc["completion"]["force_epoch"] == 1
+    assert o.doc["status"] == "running"
 
 
 @row("C7")
 def test_benchmark_fourth_attempt_waits_on_a_human(env):
     env.session(scan_mode="benchmark")
     env.findings(diagrams=())
-    st._complete_attempts = 3
+    env.counters(attempts=3)
     o = env.run()
     assert o.outcome == "escalate"
     assert o.doc["status"] == "intervention_required"
@@ -532,12 +544,12 @@ def test_documented_skip_reason_still_blocks(env):
 
 # ── clean keep-working / idle ───────────────────────────────────────────────────────────
 
-@row("KEEP")   # the unflushed attempts reset flips (persisted) under C3a
+@row("KEEP")   # the attempts reset is persisted since S7 (C3a; S0: doc kept the incremented 1)
 def test_clean_keep_working_in_each_phase(env):
     env.session(profile="medium", skill_history=[])          # A: hunt not started
     oa = env.run()
     assert oa.outcome == "keep_working" and "Phase A" in oa.out
-    assert oa.g_attempts == 0 and oa.doc["complete_attempts"] == 1     # C3a
+    assert oa.c_attempts == 0 and oa.doc["complete_attempts"] == 0     # C3a flipped
     assert oa.digests == 1 and oa.completes == []
 
     env.edit(scan_phase="coverage", skill_history=list(WORKED))
@@ -572,7 +584,7 @@ def test_saturated_unattended_finalizes(env):
     assert o.completes[0]["stop_reason"] == "autonomous_saturated"
     assert o.completes[0]["quality_gate"] == "passed"
     assert o.doc["status"] == "complete"
-    assert o.g_attempts == 0 and o.g_passes == 0
+    assert o.c_attempts == 0 and o.c_passes == 0
     assert o.digests == 2               # the clean-complete digest + the finalize digest
 
 

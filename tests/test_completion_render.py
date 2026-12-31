@@ -117,8 +117,8 @@ def test_build_blocker_response_is_render_only(tmp_path, monkeypatch):
     import core.session as scan_session
     import mcp_server.session_tools as st
     monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-    monkeypatch.setattr(st, "_complete_attempts", st._MAX_COMPLETE_ATTEMPTS)
     scan_session.start("https://example.com")
+    C.Counters(attempts=st._MAX_COMPLETE_ATTEMPTS).to_doc(scan_session.get())   # doc-held count
     monkeypatch.setattr(scan_session, "trigger_intervention",
                         lambda *a, **k: pytest.fail("the renderer must not raise the HIR"))
     out = st._build_blocker_response(["NO DIAGRAM: x"])

@@ -4,10 +4,11 @@ Consolidated session tool — replaces scan.py and infra.py
 Split into a package for the <300-lines-per-file convention. This facade keeps
 the public import surface identical: `import mcp_server.session_tools` still
 registers the `@mcp.tool()` `session` dispatcher, and every name previously
-importable from the module is re-exported here. Mutable completion counters live
-here as module globals so external writers (core/session/__init__.py resets
-`_complete_attempts`) and unittest patches on `mcp_server.session_tools.<name>`
-target the same object the submodule functions read/write via `_st.`.
+importable from the module is re-exported here. The completion counters are NOT
+module state: they live in the session doc (``sess['completion']``, read through
+``core.session.completion.Counters.from_doc``); the legacy names
+``_complete_attempts`` / ``_analysis_passes`` / ``_last_blocker_count`` remain only
+as a read-only module ``__getattr__`` view of the doc until cleanup (S12).
 """
 import asyncio
 import json
@@ -25,28 +26,27 @@ from mcp.server.fastmcp import Context
 
 _background_tasks: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive
 
-# Track completion attempts — after _MAX_COMPLETE_ATTEMPTS the scan escalates to the
-# HIR_FORCE_COMPLETE human-override valve. Kept low (4) so a genuinely-stuck scan
-# reaches a human quickly with the accept-gaps / skip-cells options, instead of the
-# agent silently giving up long before the valve (the observed failure: a findings-rich
-# run stopped at complete_attempts=2 and never escalated). The progress-aware refund
-# below means legitimate one-blocker-at-a-time fixing does NOT accumulate attempts, so
-# a low ceiling only bites truly non-progressing retries.
-_complete_attempts = 0
-_MAX_COMPLETE_ATTEMPTS = 4
+# After MAX_ATTEMPTS blocked complete() calls the scan escalates to the HIR_FORCE_COMPLETE
+# human-override valve. Kept low (4) so a genuinely-stuck scan reaches a human quickly with the
+# accept-gaps / skip-cells options. The condensed-profile progress refund means legitimate
+# one-blocker-at-a-time fixing does NOT accumulate attempts. Alias of completion.MAX_ATTEMPTS
+# until cleanup.
+from core.session.completion import MAX_ATTEMPTS as _MAX_COMPLETE_ATTEMPTS  # noqa: E402
 
-# Blocker count from the previous complete() attempt. Under condensed (small/
-# medium) profiles, blockers are surfaced ONE AT A TIME, so a model legitimately
-# fixing them across several complete() calls would otherwise trip the 8-attempt
-# HIR. When the count DROPS (progress), we refund the attempt budget. None = no
-# prior attempt this scan.
-_last_blocker_count: int | None = None
+# Read-only legacy views of the doc-held completion counters (C3a). Assigning one of these
+# names on the package would create a real global that shadows the view — nothing may do that
+# (tests/test_completion_run.py asserts the names are absent from vars()).
+_COUNTER_VIEWS = {"_complete_attempts": "attempts", "_analysis_passes": "passes",
+                  "_last_blocker_count": "last_blocker_count"}
 
-# Counts complete() calls that passed ALL quality checks (no PoC gaps, no missing
-# reproductions, no coverage blockers). Separate from _complete_attempts so that
-# quality-fix attempts do NOT count as genuine analysis passes. The iteration gate
-# uses _analysis_passes, not _complete_attempts.
-_analysis_passes = 0
+
+def __getattr__(name: str):
+    field = _COUNTER_VIEWS.get(name)
+    if field is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from .completion_run import doc_counters
+    return getattr(doc_counters(), field)
+
 
 _QA_STATE_FILENAME = "qa_state.json"
 

@@ -54,19 +54,32 @@ def test_blocker_priority_orders_concrete_before_iteration():
     assert st._blocker_priority("ADJUDICATION REQUIRED — 3") < st._blocker_priority("NO DIAGRAM: ...")
 
 
+def _blocked_verdict(monkeypatch, profile, *blockers):
+    """A blocked Verdict under ``profile``'s resolved Policy (what gather_pre would build)."""
+    from core.session import completion as C
+    from mcp_server.session_tools import completion_run
+    _set_profile(monkeypatch, profile)
+    policy = completion_run._policy(core.session._current)
+    return C.Verdict("blocked", blockers=tuple(blockers), counters=C.Counters(attempts=1),
+                     policy=policy)
+
+
 def test_small_profile_surfaces_one_blocker(monkeypatch):
-    _set_profile(monkeypatch, "small")
-    monkeypatch.setattr(st, "_complete_attempts", 0)
-    blockers = [
-        "NO DIAGRAM: add a Mermaid diagram",
-        "GATE [auth_coverage]: chain into credential-audit",
-        "⛔ ITERATION GATE: re-run deeper",
-    ]
-    out = st._build_blocker_response(blockers)
+    from core.session import completion as C
+    from mcp_server.session_tools import completion_render
+    v = _blocked_verdict(
+        monkeypatch, "small",
+        C.Blocker("diagram_missing", "diagram", legacy_text="NO DIAGRAM: add a Mermaid diagram"),
+        C.Blocker("skill_gate", "gate:auth_coverage", qualifier="auth_coverage",
+                  legacy_text="GATE [auth_coverage]: chain into credential-audit"),
+        C.Blocker("lead_pending", "leads", legacy_text="PENDING LEADS: 1 lead"))
+    assert v.policy.condensed is True
+    assert v.top().kind == "skill_gate"
+    out = completion_render.render_text(v)
     assert "ONE AT A TIME" in out
     # the highest-priority blocker (GATE) is surfaced; the others are held back
     assert "GATE [auth_coverage]" in out
-    assert "ITERATION GATE" not in out
+    assert "PENDING LEADS" not in out
     assert "NO DIAGRAM" not in out
 
 
@@ -74,10 +87,14 @@ def test_full_profile_shows_all_blockers(monkeypatch):
     """Full profile (condensed_directives=False) gets the whole wall at once —
     large-context models absorb it in one pass and a batched fix is fewer
     round-trips. Serialization is only for condensed (medium/small) profiles."""
-    _set_profile(monkeypatch, "full")
-    monkeypatch.setattr(st, "_complete_attempts", 0)
-    blockers = ["GATE [a]: x", "NO DIAGRAM: y"]
-    out = st._build_blocker_response(blockers)
+    from core.session import completion as C
+    from mcp_server.session_tools import completion_render
+    v = _blocked_verdict(
+        monkeypatch, "full",
+        C.Blocker("skill_gate", "gate:a", qualifier="a", legacy_text="GATE [a]: x"),
+        C.Blocker("diagram_missing", "diagram", legacy_text="NO DIAGRAM: y"))
+    assert v.policy.condensed is False
+    out = completion_render.render_text(v)
     assert "ONE AT A TIME" not in out
     assert "GATE [a]" in out
     assert "NO DIAGRAM" in out

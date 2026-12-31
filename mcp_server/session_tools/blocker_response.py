@@ -69,17 +69,19 @@ def _build_blocker_response(blockers: list) -> str:
     """Build the blocked-completion response string or HIR JSON — RENDER ONLY (no HIR trigger:
     the escalation is completion_run.apply's). Surfaces (and marks) pending steering."""
     from .completion_render import blocked_log_line, blocked_text, escalate_payload
+    from .completion_run import doc_counters
     steer_block = _pending_steer_block()
     texts = [str(b) for b in blockers]
-    attempts = _st._complete_attempts
+    counters = doc_counters()
+    attempts, passes = counters.attempts, counters.passes
     if attempts >= _st._MAX_COMPLETE_ATTEMPTS:
         return escalate_payload(texts, attempts) + steer_block
     depth = (scan_session.get() or {}).get("depth", "")
     thorough = scan_session.is_thorough_like(depth)
     msg, shown = blocked_text(
         texts, [_blocker_priority(t) for t in texts], attempts=attempts,
-        max_attempts=_st._MAX_COMPLETE_ATTEMPTS, passes=_st._analysis_passes,
+        max_attempts=_st._MAX_COMPLETE_ATTEMPTS, passes=passes,
         min_passes=_st._min_iterations() if thorough else 0,
         condensed=_st._condensed_directives(), thorough=thorough)
-    log.note(blocked_log_line(texts, attempts=attempts, passes=_st._analysis_passes, shown=shown))
+    log.note(blocked_log_line(texts, attempts=attempts, passes=passes, shown=shown))
     return msg + steer_block

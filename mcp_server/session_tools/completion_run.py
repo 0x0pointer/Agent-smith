@@ -15,13 +15,14 @@ fixed and documented once:
      ``completion.decide(inp)``; ``apply(verdict, notes)``
 
 ``apply`` is a function of the Verdict alone, each step fail-soft, in fixed order: counters
-(S5-S7: the in-memory globals ← ``counters``, the session doc ← ``legacy_doc``, one flush, before
-any HIR / lifecycle call — H5) → mark_nudged → activity notes → HIR → clean-complete digest →
-finalize (+ its digest) → steering (read once, marked, handed to the renderer).
+(``Counters.to_doc`` into ``sess['completion']`` + the legacy mirrors, ONE flush, before any HIR /
+lifecycle call — H5) → activity notes → HIR → clean-complete digest → finalize (+ its digest) →
+steering (read once, marked, handed to the renderer).
 
-S5 parity notes: the session doc keeps the pre-refund attempt count and the in-memory reset is
-not flushed (the legacy behaviour, flipped by C3a); the stored HIR_FORCE_COMPLETE options stay in
-the colon format (C3b); lifecycle notes stay the default text (C15).
+C3a: the session doc is the ONLY counter store. ``gather_pre`` reads ``Counters.from_doc`` (the
+epoch reset makes a HIR_FORCE_COMPLETE resolution by ANY process visible here); there are no
+process globals to reconcile. Still legacy (later fixes): the stored HIR_FORCE_COMPLETE options
+stay in the colon format (C3b); lifecycle notes stay the default text (C15).
 """
 from __future__ import annotations
 
@@ -80,14 +81,14 @@ def _policy(cur: dict) -> C.Policy:
     )
 
 
-def _counters(cur: dict) -> C.Counters:
-    """S5-S7 adapter: the counters live in the package globals (the session doc mirrors them)."""
-    st = _st()
-    last = st._last_blocker_count
-    return C.Counters(attempts=C._nonneg(st._complete_attempts),
-                      passes=C._nonneg(st._analysis_passes),
-                      last_blocker_count=None if last is None else C._nonneg(last),
-                      surface_fingerprint=str(cur.get("surface_nudged") or "") or None)
+def _counters(cur: dict | None) -> C.Counters:
+    """The completion counters as the session doc holds them (C3a: the ONE store)."""
+    return C.Counters.from_doc(cur, resolved_force_count=C.resolved_force_count(cur))
+
+
+def doc_counters() -> C.Counters:
+    """The live session's counters (read only; zeros when there is no session)."""
+    return _counters(_safe(lambda: _sess().get(), None))
 
 
 def _deep_pivot(cur: dict, policy: C.Policy) -> tuple[tuple, bool]:
@@ -130,8 +131,7 @@ def gather_pre() -> C.PreInputs:
         status=str(cur.get("status") or ""), policy=policy, counters=_counters(cur),
         deep_pivot_pending=pending, deep_pivot_reachable=reachable, surface=_surface(),
         tool_invocations=len(cur.get("tool_invocations") or []),
-        resolved_force_count=C.resolved_force_count(cur),
-        legacy_doc_passes=C._nonneg(cur.get("analysis_passes")))
+        resolved_force_count=C.resolved_force_count(cur))
 
 
 def gather(pre: C.PreInputs) -> C.CompletionInputs:
@@ -168,7 +168,7 @@ def gather(pre: C.PreInputs) -> C.CompletionInputs:
         status=pre.status, policy=policy, counters=pre.counters,
         deep_pivot_pending=pre.deep_pivot_pending, deep_pivot_reachable=pre.deep_pivot_reachable,
         surface=pre.surface, tool_invocations=pre.tool_invocations,
-        resolved_force_count=pre.resolved_force_count, legacy_doc_passes=pre.legacy_doc_passes,
+        resolved_force_count=pre.resolved_force_count,
         readiness=live_r, final_readiness=final_r, findings=data, matrix=matrix,
         effective_tools=effective,
         qa_alerts=_read("qa", lambda: _cg._read_qa_alerts(_cg._qa_state_path()), ()),
@@ -221,18 +221,25 @@ def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None) 
     schedule_digest()
 
 
-def _write_counters(v: C.Verdict) -> None:
-    st = _st()
-    if v.counters is not None:
-        st._complete_attempts = v.counters.attempts
-        st._analysis_passes = v.counters.passes
-        st._last_blocker_count = v.counters.last_blocker_count
-    if v.legacy_doc:
-        ss = _sess()
-        cur = ss.get()
-        if cur:
-            cur.update(dict(v.legacy_doc))
-            ss._flush()
+_COUNTER_KEYS = ("completion", "complete_attempts", "analysis_passes", "surface_nudged")
+
+
+def _write_counters(counters: C.Counters) -> bool:
+    """``counters`` → the session doc (only the counter keys), ONE flush — skipped when the doc
+    already holds exactly these values. An external write since the last load (the dashboard /
+    control plane) is reconciled first so only the counter keys are overwritten. Returns whether
+    a flush happened."""
+    ss = _sess()
+    _safe(ss._reconcile_if_external_write, None)
+    cur = ss.get()
+    if not cur:
+        return False
+    before = {k: cur.get(k) for k in _COUNTER_KEYS}
+    counters.to_doc(cur)
+    if {k: cur.get(k) for k in _COUNTER_KEYS} == before:
+        return False
+    ss._flush()
+    return True
 
 
 def _log(v: C.Verdict) -> None:
@@ -281,11 +288,8 @@ def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
         except Exception:
             applied.append(f"{name}:failed")
 
-    if v.counters is not None or v.legacy_doc:
-        step("counters", lambda: _write_counters(v))
-    if "mark_nudged" in v.effects:
-        from core.session import surface_ledger as _ledger
-        step("mark_nudged", _ledger.mark_nudged)
+    if v.counters is not None:
+        step("counters", lambda: _write_counters(v.counters))
     step("log", lambda: _log(v))
     if v.hir is not None:
         step(f"hir:{v.hir.code}", lambda: raise_hir(v.hir, v.readiness))

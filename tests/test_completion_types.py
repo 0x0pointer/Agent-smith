@@ -169,6 +169,53 @@ def test_counters_to_doc_round_trips_with_legacy_mirrors():
     assert C.Counters.from_doc(doc, resolved_force_count=1) == c
 
 
+def test_counters_force_pending_round_trips():
+    c = C.Counters(attempts=4, force_pending=True)
+    doc: dict = {"status": "intervention_required", "intervention": {"code": "HIR_FORCE_COMPLETE"}}
+    c.to_doc(doc)
+    assert doc["completion"]["force_pending"] is True
+    assert C.Counters.from_doc(doc) == c            # still pending: nothing resets
+
+
+def test_counters_epoch_reset_clears_force_pending():
+    doc = {"completion": {"attempts": 4, "force_pending": True, "force_epoch": 0}}
+    c = C.Counters.from_doc(doc, resolved_force_count=1)
+    assert (c.attempts, c.force_pending, c.force_epoch) == (0, False, 1)
+
+
+def test_counters_status_flip_fallback_resets_without_history():
+    # A resolver that flips the scan back to running WITHOUT appending the resolved entry to the
+    # history still grants a fresh budget: the HIR raised from this count is no longer pending.
+    doc = {"status": "running", "intervention": None,
+           "completion": {"attempts": 5, "last_blocker_count": 2, "force_pending": True}}
+    c = C.Counters.from_doc(doc, resolved_force_count=0)
+    assert (c.attempts, c.last_blocker_count, c.force_pending) == (0, None, False)
+
+
+@pytest.mark.parametrize("doc", [
+    # still paused on the HIR
+    {"status": "intervention_required", "intervention": {"code": "HIR_FORCE_COMPLETE"},
+     "completion": {"attempts": 5, "force_pending": True}},
+    # running, but no force-complete was ever raised from this count
+    {"status": "running", "intervention": None, "completion": {"attempts": 5}},
+    # running with another intervention still recorded
+    {"status": "running", "intervention": {"code": "HIR_AUTH"},
+     "completion": {"attempts": 5, "force_pending": True}},
+])
+def test_counters_status_flip_fallback_needs_all_conditions(doc):
+    assert C.Counters.from_doc(doc, resolved_force_count=0).attempts == 5
+
+
+def test_counters_epoch_rebases_on_a_shorter_history_without_reset():
+    # A fresh doc (new history) carrying an epoch from an older one: rebase, keep the count, so
+    # the NEXT resolution on the new doc is seen.
+    doc = {"completion": {"attempts": 3, "force_epoch": 2}}
+    c = C.Counters.from_doc(doc, resolved_force_count=0)
+    assert (c.attempts, c.force_epoch) == (3, 0)
+    c.to_doc(doc)
+    assert C.Counters.from_doc(doc, resolved_force_count=1).attempts == 0
+
+
 @pytest.mark.parametrize("doc", [None, [], "x", {"completion": "bad"},
                                  {"complete_attempts": "NaN", "analysis_passes": -3},
                                  {"completion": {"attempts": None, "passes": "x", "idle": -1}}])

@@ -294,15 +294,24 @@ class Counters:
     stall_mark: int = 0                  # len(tool_invocations) at the previous keep_working
     idle: int = 0                        # consecutive tool-less keep_working verdicts
     surface_fingerprint: str | None = None   # supersedes the top-level surface_nudged
+    # An HIR_FORCE_COMPLETE was raised from this count and not yet seen resolved. Drives the
+    # status-flip fallback of the epoch reset (a resolver that does not append to history).
+    force_pending: bool = False
 
     @classmethod
     def from_doc(cls, doc: dict | None, *, resolved_force_count: int = 0) -> "Counters":
-        """Read the counters from a session doc. A legacy doc (no ``completion`` key) migrates
-        from ``complete_attempts`` / ``analysis_passes`` / ``surface_nudged`` with the epoch set
-        to the CURRENT resolved count, so an old resolved HIR never zeroes a live count on upgrade.
-        Passes take the max of the sub-dict and the legacy mirror (Fix 6a). When more
-        HIR_FORCE_COMPLETE resolutions are on record than the epoch has honoured (a resolution by
-        ANY process), attempts and the refund base reset (C3a epoch). Never raises."""
+        """Read the counters from a session doc — the ONE store (C3a). Never raises.
+
+        * A legacy doc (no ``completion`` key) migrates from ``complete_attempts`` /
+          ``analysis_passes`` / ``surface_nudged`` with the epoch set to the CURRENT resolved
+          count, so an old resolved HIR never zeroes a live count on upgrade.
+        * Passes take the max of the sub-dict and the legacy mirror (Fix 6a).
+        * EPOCH RESET: when more HIR_FORCE_COMPLETE resolutions are on record than the epoch has
+          honoured (a resolution by ANY process — resolve_intervention, the dashboard route, the
+          control-plane route's direct doc edit), attempts and the refund base reset.
+        * Fallback: a force-complete HIR raised from this count is no longer pending and the scan
+          is running again although no resolution reached the history → the same reset.
+        * A history SHORTER than the epoch (a fresh doc) rebases the epoch without a reset."""
         d = doc if isinstance(doc, dict) else {}
         n = _nonneg(resolved_force_count)
         legacy_passes = _nonneg(d.get("analysis_passes"))
@@ -321,9 +330,15 @@ class Counters:
                 pass_mark=_nonneg(comp.get("pass_mark")),
                 stall_mark=_nonneg(comp.get("stall_mark")),
                 idle=_nonneg(comp.get("idle")),
-                surface_fingerprint=str(fp) if fp else None)
+                surface_fingerprint=str(fp) if fp else None,
+                force_pending=bool(comp.get("force_pending")))
         if n > c.force_epoch:
-            c = c.replace(attempts=0, last_blocker_count=None, force_epoch=n)
+            return c.replace(attempts=0, last_blocker_count=None, force_epoch=n,
+                             force_pending=False)
+        if n < c.force_epoch:
+            c = c.replace(force_epoch=n)
+        if (c.force_pending and d.get("status") == "running" and not d.get("intervention")):
+            return c.replace(attempts=0, last_blocker_count=None, force_pending=False)
         return c
 
     def to_doc(self, doc: dict) -> None:
@@ -396,10 +411,6 @@ class PreInputs:
     surface: SurfaceGap | None = None
     tool_invocations: int = 0
     resolved_force_count: int = 0
-    # TRANSITIONAL (S3-S7): the doc's ``analysis_passes`` while the in-memory globals still carry
-    # ``counters`` — the thorough floor reconciles up to it (Fix 6a). Folded into
-    # ``Counters.from_doc`` at C3a/S7.
-    legacy_doc_passes: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -453,15 +464,10 @@ class Verdict:
     hir: HirRequest | None = None
     finalize: tuple[str, str] | None = None    # (quality_gate, stop_reason)
     counters: Counters | None = None           # None => apply writes nothing
-    effects: frozenset = frozenset()           # {'mark_nudged','log_adjudication','digest'}
+    effects: frozenset = frozenset()           # {'steer','log_adjudication','digest'}
     readiness: Readiness | None = None
     degraded: tuple[str, ...] = ()
     applied: tuple[str, ...] = ()
-    # TRANSITIONAL (S3-S7): the exact legacy session-doc counter keys this verdict writes
-    # (``complete_attempts`` / ``analysis_passes``) while ``counters`` is what the in-memory
-    # globals become — the legacy flow persists the attempt BEFORE the refund / clean reset, so
-    # the two differ until C3a puts the counters in the doc only. None => no doc counter write.
-    legacy_doc: Mapping | None = None
     policy: Policy | None = None                # what the renderer needs (condensed, floor, …)
     steering: tuple = ()                        # filled by apply: (id, trigger, priority, message)
 
@@ -493,8 +499,7 @@ def _check_invariants(v: Verdict) -> None:
         raise VerdictInvariantError(f"{v.outcome} verdict carries blockers (use the directive)")
     # I2 — over / paused write nothing.
     if v.outcome in ("over", "paused"):
-        if (v.counters is not None or v.effects or v.hir is not None or v.finalize is not None
-                or v.legacy_doc is not None):
+        if v.counters is not None or v.effects or v.hir is not None or v.finalize is not None:
             raise VerdictInvariantError(f"{v.outcome} verdict must carry no writes")
     # I5 — finalize only when eligible, or on a 'failed' terminate path.
     if v.outcome == "finalize" and v.finalize is None:
@@ -517,16 +522,19 @@ def _check_invariants(v: Verdict) -> None:
 # (pinned by tests/test_completion_characterization.py):
 #   P0  no session / terminal status                         -> over (no writes)
 #   P2  deep-pivot hosts pending                             -> blocked[deep_pivot] (uncounted; the
-#       ladder reads the CURRENT attempts, so a stale count can escalate)
+#       ladder reads the CURRENT attempts, so a carried-over count can escalate)
 #   N0  a new uncovered-surface fingerprint                  -> blocked[surface_uncovered] once per
-#       fingerprint (uncounted; same ladder read)
-#   D0  thorough: passes' = max(passes, doc passes) + 1; below the floor -> keep_working(pass)
+#       fingerprint (uncounted; same ladder read; the fingerprint is persisted in the counters)
+#   D0  thorough: passes' = passes + 1 (the doc's max, Fix 6a); below the floor -> keep_working
 #       at/after the floor: finalize-eligible -> hold | finalize, else keep_working (the thorough
 #       path never collects quality gates and never counts an attempt — B1/C1)
 #   D1  standard: attempts' = attempts + 1; collected blockers -> refund (condensed) -> escalate
-#       at max_attempts, else blocked
+#       at max_attempts (marks force_pending), else blocked
 #   D2  standard, clean: finalize-eligible -> hold (attended, not signed off) | finalize
 #   D4  otherwise keep_working (attempts reset)
+# C3a: every counter transition is PERSISTED in the session doc (``sess['completion']`` + the
+# legacy mirrors) by the shell's apply step — the refund and the clean reset included — and a
+# HIR_FORCE_COMPLETE resolution by any process resets attempts at the next read (the epoch).
 # The verdict keeps the blockers in COLLECTION order (the full wall renders in that order);
 # ``Verdict.top()`` picks the condensed one by (priority, collection index).
 
@@ -629,16 +637,16 @@ def collect(inp: CompletionInputs) -> Collected:
 
 
 def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy,
-            legacy_doc: Mapping | None, effects: frozenset, degraded: tuple = ()) -> Verdict:
-    """A blocking verdict: escalate once ``counters.attempts`` reached ``policy.max_attempts``,
-    else blocked."""
+            effects: frozenset, degraded: tuple = ()) -> Verdict:
+    """A blocking verdict: escalate once ``counters.attempts`` reached ``policy.max_attempts``
+    (the counters remember the raised HIR for the epoch fallback), else blocked."""
     if counters.attempts >= policy.max_attempts:
         return Verdict("escalate", blockers=blockers, hir=force_complete_hir(len(blockers),
                                                                             counters.attempts),
-                       counters=counters, legacy_doc=legacy_doc, effects=effects,
+                       counters=counters.replace(force_pending=True), effects=effects,
                        degraded=degraded, policy=policy)
-    return Verdict("blocked", blockers=blockers, counters=counters, legacy_doc=legacy_doc,
-                   effects=effects, degraded=degraded, policy=policy)
+    return Verdict("blocked", blockers=blockers, counters=counters, effects=effects,
+                   degraded=degraded, policy=policy)
 
 
 def precheck(pre: PreInputs) -> Verdict | None:
@@ -655,7 +663,7 @@ def precheck(pre: PreInputs) -> Verdict | None:
             rows = tuple(deep_pivot_rows([e.value for e in pre.deep_pivot_pending],
                                          pre.deep_pivot_reachable))
             if rows:
-                return _ladder(rows, counters=pre.counters, policy=pre.policy, legacy_doc=None,
+                return _ladder(rows, counters=pre.counters, policy=pre.policy,
                                effects=frozenset({"steer"}))
     except Exception:
         return None
@@ -664,15 +672,16 @@ def precheck(pre: PreInputs) -> Verdict | None:
 
 def nudge(pre: PreInputs) -> Verdict | None:
     """The bounded cover-before-complete nudge: blocked[surface_uncovered] once per distinct
-    uncovered-surface fingerprint, else None. Uncounted. Pure; never raises."""
+    uncovered-surface fingerprint, else None. Uncounted; the new fingerprint is persisted in the
+    counters (the bound — it supersedes surface_ledger.mark_nudged). Pure; never raises."""
     try:
         from core.session.completion_gates import surface_rows
         rows = tuple(surface_rows(pre.surface, pre.counters.surface_fingerprint))
         if not rows:
             return None
         counters = pre.counters.replace(surface_fingerprint=pre.surface.fingerprint)
-        return _ladder(rows, counters=counters, policy=pre.policy, legacy_doc=None,
-                       effects=frozenset({"steer", "mark_nudged"}))
+        return _ladder(rows, counters=counters, policy=pre.policy,
+                       effects=frozenset({"steer"}))
     except Exception:
         return None
 
@@ -688,17 +697,16 @@ def _directive(inp: CompletionInputs, thorough_pass: tuple[int, int] | None = No
                      whitebox=bool(inp.whitebox))
 
 
-def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, legacy_doc: Mapping,
-            effects: frozenset, degraded: tuple) -> Verdict:
+def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, effects: frozenset,
+            degraded: tuple) -> Verdict:
     """Finalize-eligible: hold for an attending operator who has not signed off (one sign-off HIR,
     none while an intervention is already pending), else finalize ('passed')."""
     pol = inp.policy
     if pol.operator_attended and not inp.signed_off_complete:
         return Verdict("hold", hir=None if inp.intervention_pending else signoff_hir(),
-                       counters=held, legacy_doc=legacy_doc, effects=effects,
+                       counters=held, effects=effects,
                        readiness=inp.readiness, degraded=degraded, policy=pol)
-    return Verdict("finalize", finalize=FINALIZE_PASSED, counters=done, legacy_doc=legacy_doc,
-                   effects=effects, readiness=inp.final_readiness or inp.readiness,
+    return Verdict("finalize", finalize=FINALIZE_PASSED, counters=done, effects=effects, readiness=inp.final_readiness or inp.readiness,
                    degraded=degraded, policy=pol)
 
 
@@ -707,22 +715,21 @@ def _decide(inp: CompletionInputs) -> Verdict:
     final_r = inp.final_readiness or inp.readiness
     degraded = tuple(inp.degraded)
     if pol.thorough:
-        # D0 — every thorough complete() credits a pass (reconciled up to the doc, Fix 6a).
-        passes = max(c.passes, _nonneg(inp.legacy_doc_passes)) + 1
+        # D0 — every thorough complete() credits a pass (Counters.from_doc already took the max
+        # of the sub-dict and the legacy mirror, Fix 6a).
+        passes = c.passes + 1
         held = c.replace(passes=passes)
-        doc = {"analysis_passes": passes}
         if passes < pol.min_passes:
             return Verdict("keep_working", directive=_directive(inp, (passes, pol.min_passes)),
-                           counters=held, legacy_doc=doc, readiness=inp.readiness,
-                           degraded=degraded, policy=pol)
+                           counters=held, readiness=inp.readiness, degraded=degraded, policy=pol)
         if final_r.finalize_eligible:
-            return _finish(inp, held=held, done=held.replace(attempts=0, passes=0),
-                           legacy_doc=doc, effects=frozenset(), degraded=degraded)
-        return Verdict("keep_working", directive=_directive(inp), counters=held, legacy_doc=doc,
+            return _finish(inp, held=held,
+                           done=held.replace(attempts=0, passes=0, last_blocker_count=None),
+                           effects=frozenset(), degraded=degraded)
+        return Verdict("keep_working", directive=_directive(inp), counters=held,
                        readiness=inp.readiness, degraded=degraded, policy=pol)
-    # D1 — the standard path counts the attempt (persisted before the refund / reset).
+    # D1 — the standard path counts the attempt.
     attempts = c.attempts + 1
-    doc = {"complete_attempts": attempts, "analysis_passes": c.passes}
     blockers = collect(inp)
     degraded = degraded + tuple(getattr(blockers, "degraded", ()) or ())
     blockers = tuple(b for b in blockers if isinstance(b, Blocker))
@@ -736,13 +743,13 @@ def _decide(inp: CompletionInputs) -> Verdict:
         if any(b.kind == "adjudication_pending" for b in blockers):
             effects.add("log_adjudication")
         return _ladder(blockers, counters=c.replace(attempts=attempts, last_blocker_count=last),
-                       policy=pol, legacy_doc=doc, effects=frozenset(effects), degraded=degraded)
+                       policy=pol, effects=frozenset(effects), degraded=degraded)
     clean = c.replace(attempts=attempts, last_blocker_count=None)
     if final_r.finalize_eligible:
-        return _finish(inp, held=clean, done=clean.replace(attempts=0, passes=0), legacy_doc=doc,
+        return _finish(inp, held=clean, done=clean.replace(attempts=0, passes=0),
                        effects=frozenset({"digest"}), degraded=degraded)
     return Verdict("keep_working", directive=_directive(inp), counters=clean.replace(attempts=0),
-                   legacy_doc=doc, effects=frozenset({"digest", "steer"}),
+                   effects=frozenset({"digest", "steer"}),
                    readiness=inp.readiness, degraded=degraded, policy=pol)
 
 

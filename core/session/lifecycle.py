@@ -201,7 +201,11 @@ def start(
         # otherwise the meter reads ~10% while the window is near full and the
         # recovery directive never fires in time on a small model.
         "context_chars_sent": _sess._fixed_context_overhead_chars(),
-        "complete_attempts":  0,        # incremented each time session(complete) is called
+        # The completion counters (core.session.completion.Counters, C3a: the ONE store) and
+        # their legacy mirrors.
+        "completion":         _sess._fresh_completion_counters(),
+        "complete_attempts":  0,
+        "analysis_passes":    0,
     }
     # Single-init-path: when the control plane seeded this run's document before the
     # worker called start(), ADOPT it (keep its id + any pre-start accumulation) rather

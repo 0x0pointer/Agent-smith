@@ -28,9 +28,7 @@ def saturated(tmp_path, monkeypatch):
     monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
     monkeypatch.delenv("SMITH_OPERATOR_RESUME_ONLY", raising=False)
     monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-    monkeypatch.setattr(st, "_complete_attempts", 0)
-    monkeypatch.setattr(st, "_analysis_passes", 0)
-    monkeypatch.setattr(st, "_last_blocker_count", None)
+    # fresh start: the doc-held completion counters are zero (C3a — no globals to reset)
     scan_session.start("https://example.com", depth="standard")
     cur = scan_session.get()
     cur.update({"tools_called": ["httpx"], "gates": [], "deferred_gates": [],

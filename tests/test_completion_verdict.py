@@ -74,7 +74,7 @@ def _flags_off(monkeypatch):
 def test_precheck_over_writes_nothing(status):            # S0 test_over_*
     v = C.precheck(pre(status=status))
     assert v.outcome == "over"
-    assert v.counters is None and v.legacy_doc is None and not v.effects and v.hir is None
+    assert v.counters is None and not v.effects and v.hir is None
 
 
 def test_precheck_continues_on_a_running_scan():
@@ -92,7 +92,7 @@ def test_deep_pivot_wall_blocks_uncounted():              # S0 test_danger_pendi
     assert v.outcome == "blocked" and [b.kind for b in v.blockers] == ["deep_pivot"]
     assert v.blockers[0].legacy_text.startswith("DEEP-PIVOT")
     assert v.blockers[0].count == 2
-    assert v.counters == C.Counters() and v.legacy_doc is None      # C11 off: not counted
+    assert v.counters == C.Counters()                               # C11 off: not counted
     assert "steer" in v.effects
 
 
@@ -101,6 +101,7 @@ def test_deep_pivot_wall_escalates_on_a_stale_count():    # S0 test_danger_wall_
                        deep_pivot_pending=_hosts("10.0.0.5")))
     assert v.outcome == "escalate" and v.hir.code == "HIR_FORCE_COMPLETE"
     assert v.counters.attempts == 4                                  # not incremented
+    assert v.counters.force_pending is True          # remembered for the epoch fallback (C3a)
 
 
 def test_deep_pivot_off_or_nothing_pending_is_no_wall():
@@ -117,8 +118,9 @@ GAP = C.SurfaceGap("fp1", (Evidence("skill", "ai-redteam", False),),
 def test_nudge_once_per_fingerprint():                    # S0 test_nudge_once_then_proceed
     v = C.nudge(pre(surface=GAP))
     assert v.outcome == "blocked" and [b.kind for b in v.blockers] == ["surface_uncovered"]
-    assert "mark_nudged" in v.effects and v.counters.surface_fingerprint == "fp1"
-    assert v.counters.attempts == 0 and v.legacy_doc is None
+    # C3a: the bound is the persisted fingerprint in the counters (no separate mark_nudged write)
+    assert v.effects == frozenset({"steer"}) and v.counters.surface_fingerprint == "fp1"
+    assert v.counters.attempts == 0
     assert C.nudge(pre(surface=GAP, counters=C.Counters(surface_fingerprint="fp1"))) is None
     assert C.nudge(pre()) is None
 
@@ -136,12 +138,15 @@ def test_thorough_pass_below_the_floor(blocks):           # S0 test_thorough_pas
     blocks(B())
     v = C.decide(inputs(policy=pol(thorough=True, min_passes=3), readiness=R(EXP)))
     assert v.outcome == "keep_working" and v.directive.thorough_pass == (1, 3)
-    assert v.legacy_doc == {"analysis_passes": 1} and v.counters.passes == 1
+    assert v.counters.passes == 1
     assert v.counters.attempts == 0 and not v.effects
 
 
 def test_thorough_reconciles_up_to_the_doc_passes():      # S0 test_thorough_reconciles_doc_passes
-    v = C.decide(inputs(policy=pol(thorough=True, min_passes=3), legacy_doc_passes=1))
+    # Fix 6a is a property of Counters.from_doc (C3a): the passes are the max of the sub-dict and
+    # the legacy analysis_passes mirror.
+    c = C.Counters.from_doc({"completion": {"passes": 0}, "analysis_passes": 1})
+    v = C.decide(inputs(policy=pol(thorough=True, min_passes=3), counters=c))
     assert v.directive.thorough_pass == (2, 3) and v.counters.passes == 2
 
 
@@ -156,8 +161,8 @@ def test_thorough_post_floor_finalizes_without_collecting(monkeypatch):   # S0 r
     v = C.decide(inputs(policy=pol(thorough=True, min_passes=3),
                         counters=C.Counters(passes=2, attempts=2, last_blocker_count=3)))
     assert v.outcome == "finalize" and v.finalize == ("passed", "autonomous_saturated")
-    assert v.counters == C.Counters(last_blocker_count=3)            # last untouched on thorough
-    assert v.legacy_doc == {"analysis_passes": 3} and v.effects == frozenset()
+    assert v.counters == C.Counters()                                # finalize zeroes them all
+    assert v.effects == frozenset()
 
 
 def test_thorough_post_floor_keeps_working_unsaturated():
@@ -179,8 +184,7 @@ def test_standard_blocked_counts_the_attempt(blocks):     # S0 test_standard_ful
     v = C.decide(inputs(counters=C.Counters(passes=2)))
     assert v.outcome == "blocked"
     assert [b.kind for b in v.blockers] == ["qa_alert", "diagram_missing"]   # collection order
-    assert v.counters.attempts == 1 and v.counters.last_blocker_count is None
-    assert v.legacy_doc == {"complete_attempts": 1, "analysis_passes": 2}
+    assert v.counters == C.Counters(attempts=1, passes=2)
     assert v.effects == frozenset({"steer"})
 
 
@@ -189,8 +193,8 @@ def test_condensed_refund_and_last_count(blocks):         # S0 test_condensed_re
     v = C.decide(inputs(policy=pol(condensed=True),
                         counters=C.Counters(attempts=1, last_blocker_count=3)))
     assert v.outcome == "blocked"
-    assert v.counters.attempts == 1 and v.counters.last_blocker_count == 2   # refunded
-    assert v.legacy_doc["complete_attempts"] == 2                    # persisted pre-refund
+    # refunded, and (C3a) the refunded count is what apply persists
+    assert v.counters == C.Counters(attempts=1, last_blocker_count=2)
     v2 = C.decide(inputs(policy=pol(condensed=True),
                          counters=C.Counters(attempts=1, last_blocker_count=2)))
     assert v2.counters.attempts == 2                                 # stuck: no refund
@@ -206,6 +210,7 @@ def test_fourth_attempt_escalates_with_colon_options(blocks):   # S0 row C3b
     blocks(B())
     v = C.decide(inputs(counters=C.Counters(attempts=3)))
     assert v.outcome == "escalate" and v.counters.attempts == 4
+    assert v.counters.force_pending is True
     assert v.hir.code == "HIR_FORCE_COMPLETE"
     assert [o.split(":")[0] for o in v.hir.options] == ["CONTINUE", "SKIP_CELLS",
                                                         "REDUCE_SCOPE", "ACCEPT_PARTIAL"]
@@ -223,12 +228,12 @@ def test_adjudication_blocker_logs_the_directive(blocks):
     assert "log_adjudication" in C.decide(inputs()).effects
 
 
-def test_clean_keep_working_resets_in_memory_only():      # S0 test_clean_keep_working_*
+def test_clean_keep_working_resets_the_counters():        # S0 test_clean_keep_working_* (C3a)
     v = C.decide(inputs(readiness=R(EXP, [ob("hunt_not_started", EXP)]), policy=WEAK,
                         counters=C.Counters(attempts=2, last_blocker_count=3)))
     assert v.outcome == "keep_working" and v.directive.phase == EXP
-    assert v.counters.attempts == 0 and v.counters.last_blocker_count is None
-    assert v.legacy_doc == {"complete_attempts": 3, "analysis_passes": 0}
+    # C3a: the clean reset is the persisted value (the legacy doc kept the incremented 3)
+    assert v.counters == C.Counters()
     assert v.effects == frozenset({"digest", "steer"})
 
 
@@ -322,7 +327,7 @@ def test_decide_is_total(monkeypatch):
     monkeypatch.setattr(C, "collect", lambda inp: 1 / 0)
     v = C.decide(inputs())
     assert v.outcome == "keep_working" and v.degraded == ("decide",)
-    assert v.counters is None and v.legacy_doc is None and v.finalize is None
+    assert v.counters is None and v.finalize is None
 
 
 # ── property sweep ──────────────────────────────────────────────────────────────────────
@@ -356,7 +361,7 @@ def _random_inputs(rng):
         final_readiness=rng.choice([None, R(SYN), r]),
         deep_pivot_pending=_hosts(*rng.sample(["10.0.0.1", "10.0.0.2", "a b"], rng.randint(0, 2))),
         surface=rng.choice([None, GAP, C.SurfaceGap(None), C.SurfaceGap("fp2", (), None)]),
-        legacy_doc_passes=rng.randint(0, 4), signed_off_complete=rng.random() < .3,
+        signed_off_complete=rng.random() < .3,
         intervention_pending=rng.random() < .3, whitebox=rng.random() < .5,
         findings=rng.choice([{}, {"findings": "junk"}, {"findings": [], "diagrams": []}]),
         matrix=rng.choice([{}, {"matrix": None}, {"meta": {"total_cells": 0}, "matrix": []}]),
@@ -375,7 +380,7 @@ def test_property_sweep_never_raises_and_holds_invariants(seed, monkeypatch):
         bs = tuple(_random_blocker(rng) for _ in range(rng.randint(0, 4)))
         monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
     pre_kw = {k: kw[k] for k in ("status", "policy", "counters", "deep_pivot_pending",
-                                 "surface", "legacy_doc_passes")}
+                                 "surface")}
     p = C.PreInputs(**pre_kw)
     for v in (C.precheck(p), C.nudge(p)):
         assert v is None or isinstance(v, C.Verdict)
@@ -384,7 +389,7 @@ def test_property_sweep_never_raises_and_holds_invariants(seed, monkeypatch):
     if v.outcome in ("blocked", "escalate", "terminate_partial"):
         assert v.blockers and v.counters is not None
     if kw["policy"].thorough:
-        passes = max(kw["counters"].passes, kw["legacy_doc_passes"]) + 1
+        passes = kw["counters"].passes + 1
         assert v.outcome != "escalate"       # the thorough path never escalates (flags off)
         if passes < kw["policy"].min_passes:
             assert v.outcome == "keep_working" and v.directive.thorough_pass is not None

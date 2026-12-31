@@ -8,7 +8,6 @@
 (e) Phase / deep-pivot / surface-cover blockers have explicit condensed priorities.
 """
 import json
-from unittest.mock import patch
 
 import pytest
 
@@ -64,30 +63,37 @@ def test_na_abuse_still_counts_tested_by_only_na(tmp_path, monkeypatch):
 
 # ── (b) false positive excluded from PoC requirement ─────────────────────────
 
-def _collect(data):
-    with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-         patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-         patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-         patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-        return st._collect_completion_blockers(data=data, effective=set())
+def _inputs(data, *, policy=None, readiness=None, session=None):
+    """Post-settle completion inputs (Phase C, nothing owed, no QA / gates / matrix by default)."""
+    from core.session import completion as C
+    from core.session import phases as ph
+    from core.session.readiness import Readiness
+    return C.CompletionInputs(
+        status="running", policy=policy or C.Policy(), counters=C.Counters(),
+        readiness=readiness or Readiness(phase=ph.SYNTHESIS, enforce_deep=True),
+        findings=data, matrix={}, session=session or {})
 
 
-def test_false_positive_high_finding_does_not_require_poc(coverage_file):
-    core.session.start("https://example.com")
+def _collect(data, **kw):
+    """The collected blocker kinds — the typed rows, no facade-leaf patching."""
+    from core.session import completion as C
+    return [b.kind for b in C.collect(_inputs(data, **kw))]
+
+
+def test_false_positive_high_finding_does_not_require_poc():
     data = {"findings": [{"id": "f1", "title": "Bogus SQLi", "severity": "high",
                           "status": "false_positive", "poc_files": []}],
             "diagrams": ["d"]}
-    blockers = _collect(data)
-    assert not any("NO POC" in b for b in blockers), blockers
-    assert not any("FINDING QUALITY" in b for b in blockers), blockers
+    kinds = _collect(data)
+    assert "poc_missing" not in kinds, kinds
+    assert "finding_quality" not in kinds, kinds
 
 
-def test_confirmed_high_finding_still_requires_poc(coverage_file):
-    core.session.start("https://example.com")
+def test_confirmed_high_finding_still_requires_poc():
     data = {"findings": [{"id": "f1", "title": "Real SQLi", "severity": "high",
                           "poc_files": []}],
             "diagrams": ["d"]}
-    assert any("NO POC" in b for b in _collect(data))
+    assert "poc_missing" in _collect(data)
 
 
 # ── (c) string escalation leads ──────────────────────────────────────────────
@@ -159,18 +165,20 @@ def test_small_profile_gets_no_phase_blocker_but_cannot_finalize_in_a(monkeypatc
     # combination — the PHASE blocker is full-profile only. A small-profile run in Phase A gets no
     # PHASE blocker at all, and is still held from finalizing until C (finalize_eligible False).
     from core.session import readiness
+    from mcp_server.session_tools import completion_run
     sess = {"status": "running", "model_profile": "small", "depth": "standard",
             "scan_phase": "exploit", "tools_called": ["httpx"],
             "skill_history": [{"skill": "web-exploit", "worked": True}]}
     monkeypatch.setattr(core.session, "_current", sess)
-    monkeypatch.setattr(st, "_qa_blockers", lambda: [])
-    monkeypatch.setattr(st, "_coverage_blockers", lambda *a, **k: [])
-    blockers = st._collect_completion_blockers({"findings": [], "diagrams": ["d"]}, set())
-    assert not any(b.lstrip().startswith("PHASE") for b in blockers)
+    policy = completion_run._policy(sess)          # the small profile, resolved once
+    assert policy.enforce_coverage is False and policy.condensed is True
     snap = readiness.Snapshot(sess=sess, findings_data={"findings": []},
                               matrix={"matrix": [{"id": "c", "status": "tested_clean"}]},
                               enforce_deep=False, bridges=())
     r = readiness.assess(snap)
+    kinds = _collect({"findings": [], "diagrams": ["d"]}, policy=policy, readiness=r,
+                     session=sess)
+    assert "phase_open" not in kinds
     assert not r.owed(r.phase)            # nothing blocking in A on this snapshot…
     assert r.finalize_eligible is False   # …but only Phase C may finalize
 

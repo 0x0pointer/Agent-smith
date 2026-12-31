@@ -7,10 +7,9 @@ Covers:
   - verdict: is_adjudicated, coerce_adjudication
   - gate: pending_findings scope, adjudication_blockers
   - directive: persona/rubric/illustration present, inflated-severity hint
-  - integration: _collect_completion_blockers blocks until findings are adjudicated
+  - integration: completion.collect blocks until findings are adjudicated
 """
 import pytest
-from unittest.mock import patch
 
 import core.adjunction as A
 
@@ -247,24 +246,20 @@ def test_directive_flags_inflated_severity_inline():
 
 # ── integration: completion gate wiring ─────────────────────────────────────────
 
-def _patch_other_blockers():
-    """Silence every OTHER completion-blocker source so the test isolates the
-    adjudication blocker."""
-    from contextlib import ExitStack
-    stack = ExitStack()
-    for name in ("_gate_blockers", "_qa_blockers", "_coverage_blockers"):
-        stack.enter_context(patch(f"mcp_server.session_tools.{name}", return_value=[]))
-    stack.enter_context(
-        patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[])
-    )
-    stack.enter_context(
-        patch("core.coverage.get_matrix", return_value={"meta": {}, "matrix": [], "endpoints": []})
-    )
-    return stack
+def _collect_kinds(data, *, condensed=False):
+    """The completion decision's collected blocker kinds over constructed inputs (Phase C, nothing
+    owed by readiness, no QA / gates / matrix) — the adjudication row in isolation, no patching."""
+    from core.session import completion as C
+    from core.session import phases as ph
+    from core.session.readiness import Readiness
+    inp = C.CompletionInputs(status="running", policy=C.Policy(condensed=condensed),
+                             counters=C.Counters(),
+                             readiness=Readiness(phase=ph.SYNTHESIS, enforce_deep=True),
+                             findings=data, matrix={})
+    return C.collect(inp)
 
 
 def test_collect_completion_blockers_includes_adjudication():
-    from mcp_server.session_tools import _collect_completion_blockers
     # A high finding that passes the POC + quality gates but is unadjudicated.
     finding = _finding(
         "h1", "high",
@@ -273,15 +268,16 @@ def test_collect_completion_blockers_includes_adjudication():
         reproduction={"type": "http", "command": "curl ...", "expected": "200"},
     )
     data = {"findings": [finding], "diagrams": [{"id": "d1", "mermaid": "graph TD"}]}
-    with _patch_other_blockers():
-        blockers = _collect_completion_blockers(data, effective=set())
-    assert any("ADJUDICATION REQUIRED" in b for b in blockers)
+    blockers = _collect_kinds(data)
+    assert [b.kind for b in blockers] == ["adjudication_pending"]
+    assert blockers[0].legacy_text.startswith("ADJUDICATION REQUIRED")
+    # condensed profiles get the digest form of the same blocker
+    [dig] = _collect_kinds(data, condensed=True)
+    assert dig.kind == "adjudication_pending" and len(dig.legacy_text) < len(blockers[0].legacy_text)
 
     # Once adjudicated, the adjudication blocker is gone.
     finding["adjudication"] = {"reproducible": True, "rationale": "reproduced; stays high", "artifact_id": "art1"}
-    with _patch_other_blockers():
-        blockers = _collect_completion_blockers(data, effective=set())
-    assert not any("ADJUDICATION REQUIRED" in b for b in blockers)
+    assert not any(b.kind == "adjudication_pending" for b in _collect_kinds(data))
 
 
 # ── verification_from_adjudication (adjudication → dashboard label) ──────────────

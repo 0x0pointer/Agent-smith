@@ -230,14 +230,17 @@ def _archive_qa_state() -> None:
 
 
 def _prior_progress(existing: dict) -> tuple[int, int, object]:
-    """Capture persisted completion progress BEFORE the reset so a same-target RESUME
-    (e.g. after an MCP daemon restart zeroed these process-global counters) keeps its
-    attempt/pass progress instead of silently starting the thorough passes over.
+    """Capture persisted completion progress BEFORE ``scan_session.start()`` writes a fresh doc,
+    so a same-target RESUME keeps its attempt/pass progress instead of silently starting the
+    thorough passes over. Read through ``Counters.from_doc`` (the epoch reset applies: a
+    force-complete the operator already resolved does not carry its count over).
 
     Returns ``(complete_attempts, analysis_passes, scan_phase)``."""
+    from core.session import completion as C
+    c = C.Counters.from_doc(existing, resolved_force_count=C.resolved_force_count(existing))
     return (
-        existing.get("complete_attempts", 0) or 0,
-        existing.get("analysis_passes", 0) or 0,
+        c.attempts,
+        c.passes,
         existing.get("scan_phase"),   # preserve three-phase progress on resume
     )
 
@@ -285,10 +288,12 @@ def _apply_classification_and_resume(classification: dict, is_resume: bool,
         return
     _cur["classifier"] = classification
     if is_resume and (prev_complete_attempts or prev_analysis_passes):
-        _st._complete_attempts = prev_complete_attempts
-        _st._analysis_passes = prev_analysis_passes
-        _cur["complete_attempts"] = prev_complete_attempts
-        _cur["analysis_passes"] = prev_analysis_passes
+        # Only attempts + passes carry over: the epoch is rebased on the NEW doc's history, the
+        # tool-invocation marks restart with its empty invocation list, the refund base and the
+        # surface fingerprint start fresh (as the legacy in-memory reset did).
+        from core.session import completion as C
+        C.Counters(attempts=prev_complete_attempts, passes=prev_analysis_passes,
+                   force_epoch=C.resolved_force_count(_cur)).to_doc(_cur)
     # Resume keeps its three-phase progress — a scan resumed mid-coverage/synthesis must
     # not snap back to Phase A (which would restart the deep hunt and re-block completion).
     if is_resume and prev_scan_phase:
@@ -454,9 +459,6 @@ def _do_start(opts):
         if err:
             return err
     _prev_complete_attempts, _prev_analysis_passes, _prev_scan_phase = _prior_progress(existing)
-    _st._complete_attempts = 0
-    _st._analysis_passes = 0
-    _st._last_blocker_count = None
     _session_tools_called.clear()
 
     # Coverage matrix lifecycle: only reset when the target changes.

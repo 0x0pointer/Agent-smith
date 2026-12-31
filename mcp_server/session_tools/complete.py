@@ -75,13 +75,12 @@ def _completion_held_for_operator(current: dict) -> str | None:
 def _autonomous_finalize(reason: str) -> str:
     """Finalize an already-saturated scan (or hold it for the attending operator)."""
     from .completion_render import FINALIZED_TEXT
-    from .completion_run import finalize_now
+    from .completion_run import _write_counters, doc_counters, finalize_now
     held = _completion_held_for_operator(_st.scan_session.get() or {})
     if held is not None:
         return held
+    _write_counters(doc_counters().replace(attempts=0, passes=0, last_blocker_count=None))
     finalize_now("passed", reason)
-    _st._complete_attempts = 0
-    _st._analysis_passes = 0
     return FINALIZED_TEXT
 
 

@@ -247,7 +247,6 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     with an active cover-directive (naming the exact re-run) AND records skipped_surfaces;
     the SECOND complete() on the SAME (already-nudged) gap proceeds — bounded so it can
     never stall the way an unbounded hard gate would."""
-    import mcp_server.session_tools as st
     from mcp_server.session_tools.complete import _do_complete
 
     monkeypatch.setattr(session, "_current", _running(
@@ -258,9 +257,6 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     ))
     from core.session import completion as C
     monkeypatch.setattr(C, "collect", lambda inp: C.Collected())
-    st._complete_attempts = 0
-    st._analysis_passes = 0
-    st._last_blocker_count = None
 
     # 1st attempt: the bounded cover-before-complete nudge fires + skipped is recorded.
     r1 = _do_complete()
@@ -269,6 +265,10 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     assert "/ai-redteam" in r1               # names the skill
     assert "/chat" in r1                     # names the uncovered instance
     assert session._current["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
+
+    # The bound is persisted in the doc-held counters (+ the legacy surface_nudged mirror).
+    fp = session._current["completion"]["surface_fingerprint"]
+    assert fp and session._current["surface_nudged"] == fp
 
     # 2nd attempt: SAME gap already nudged → no re-nudge → proceeds (never refuses).
     r2 = _do_complete()

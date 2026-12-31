@@ -181,6 +181,13 @@ def compute_limits(depth: str | None, scan_mode: str = "pentest",
     return limits, ignored
 
 
+def _fresh_completion_counters() -> dict:
+    """Zeroed ``sess['completion']`` (core.session.completion.Counters, lazily imported)."""
+    from dataclasses import asdict
+    from core.session.completion import Counters
+    return asdict(Counters())
+
+
 def seed_session_doc(run_id: str, target: str, depth: str = "standard",
                      scope: list[str] | None = None, out_of_scope: list[str] | None = None,
                      *, limits: dict | None = None, scan_mode: str = "pentest",
@@ -250,7 +257,9 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
             "oob_interactions": [], "devices": [],
         },
         "context_chars_sent": 0,
+        "completion":         _fresh_completion_counters(),
         "complete_attempts":  0,
+        "analysis_passes":    0,
         # Control-plane run metadata (absent from a single-run session.json).
         "workdir": workdir,
         "client":  client,
