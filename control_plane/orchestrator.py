@@ -205,6 +205,7 @@ PUBLIC_VALIDATION_ERRORS = (
     "target too long",
     "invalid depth",
     "invalid client",
+    "invalid model_profile",
     "model too long",
     "scope must be a list",
     "out_of_scope must be a list",
@@ -338,6 +339,24 @@ def _validate_scan_mode(payload: object) -> str:
     """
     autonomous = isinstance(payload, dict) and bool(payload.get("autonomous"))
     return "benchmark" if autonomous else "pentest"
+
+
+def _validate_model_profile(payload: object) -> str:
+    """Optional explicit model profile (full|medium|small) for this run.
+
+    Empty means derive it from the chosen model, as before. When set it is seeded onto
+    the session doc, and _spawn_worker passes it to the worker as SMITH_MODEL_PROFILE,
+    which detect_profile ranks above every model/context-window signal.
+    """
+    if not isinstance(payload, dict):
+        return ""
+    raw = str(payload.get("model_profile") or "").strip().lower()
+    if not raw:
+        return ""
+    from core.model_detect import VALID_PROFILES
+    if raw not in VALID_PROFILES:
+        raise ValueError("invalid model_profile")
+    return raw
 
 
 def _validate_operator_gated(payload: object) -> bool:
@@ -513,13 +532,23 @@ def _run_mcp_env(run_id: str, workdir: Path) -> dict:
     # no model signal and resolves every control-plane run to 'full'. SMITH_MODEL_PROFILE ranks
     # above the context-window/name signals in detect_profile, so the seeded value wins. This is
     # pure wiring — the detection heuristic is unchanged.
+    # At first spawn the run's session.json does not exist yet (the seed doc lives only in the
+    # DB snapshot), so fall back to that snapshot; otherwise the profile was silently lost.
+    _prof = None
     try:
         _doc = json.loads((workdir / "session.json").read_text())
         _prof = (_doc or {}).get("model_profile")
-        if _prof:
-            env["SMITH_MODEL_PROFILE"] = str(_prof)
     except Exception:
         pass
+    if not _prof:
+        try:
+            _repo = _db.get_repository()
+            _snap = _repo.load_snapshot(run_id, "session") if _repo is not None else None
+            _prof = (_snap or {}).get("model_profile") if isinstance(_snap, dict) else None
+        except Exception:
+            pass
+    if _prof:
+        env["SMITH_MODEL_PROFILE"] = str(_prof)
     # The client may start MCP children with a trimmed environment; docker and
     # the scanners must stay on PATH.
     if os.environ.get("PATH"):
@@ -1298,6 +1327,7 @@ def create_run(payload: object) -> dict:
     client, model = _validate_agent(payload)
     scan_mode = _validate_scan_mode(payload)       # 'benchmark' = autonomous, no human-in-the-loop
     operator_gated = _validate_operator_gated(payload)  # hold A→B→C until the operator advances
+    forced_profile = _validate_model_profile(payload)    # optional override of the model-derived profile
     # Seed the run's session with a limits block up front: the worker is supposed to
     # call session(action="start") (which sets limits), but a weak model may run a tool
     # first — and the limit check hard-reads session["limits"]. danger/thorough (and
@@ -1334,6 +1364,9 @@ def create_run(payload: object) -> dict:
             workdir=str(candidate_workdir), status="starting", started=seed_started,
             source_instance=source_instance, operator_gated=operator_gated,
         )
+        if forced_profile:
+            candidate_doc["model_profile"] = forced_profile
+            candidate_doc["model_profile_reason"] = "operator-chosen model_profile"
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
             run_id = candidate
             workdir = _workdir_for(run_id)
