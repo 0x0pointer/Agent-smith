@@ -11,6 +11,7 @@ import core.coverage
 import core.taxonomy as tax
 from core.coverage.classify import _applicable_types, classify_endpoint
 from mcp_server.scan_engine.summarizers import summarize
+from tests._completion_texts import coverage_rows_live
 
 
 # ---------------------------------------------------------------------------
@@ -277,8 +278,8 @@ def test_empty_matrix_with_ai_tool_blocks_completion(monkeypatch):
     (previously: no blocker fired because only web tools were checked)."""
     import mcp_server.session_tools as st
     monkeypatch.setattr(st, "_session_tools_called", {"garak"})
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
-    assert any("EMPTY AI COVERAGE MATRIX" in b for b in blockers)
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
+    assert [b.tag for b in blockers] == ["EMPTY AI COVERAGE MATRIX"]
 
 
 def test_empty_matrix_with_transform_tool_blocks_completion(monkeypatch):
@@ -286,14 +287,14 @@ def test_empty_matrix_with_transform_tool_blocks_completion(monkeypatch):
     must still hit the AI empty-matrix blocker."""
     import mcp_server.session_tools as st
     monkeypatch.setattr(st, "_session_tools_called", {"transform"})
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
-    assert any("EMPTY AI COVERAGE MATRIX" in b for b in blockers)
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
+    assert [b.tag for b in blockers] == ["EMPTY AI COVERAGE MATRIX"]
 
 
 def test_empty_matrix_no_ai_no_web_no_blocker(monkeypatch):
     import mcp_server.session_tools as st
     monkeypatch.setattr(st, "_session_tools_called", set())
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
     assert blockers == []
 
 

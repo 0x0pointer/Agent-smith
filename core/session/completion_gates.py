@@ -1,19 +1,15 @@
 """Completion gate rows — one typed ``Blocker`` producer per blocker family (pure).
 
 Every row is a pure function of explicit inputs (findings, cells, readiness, policy bits) and
-returns ``list[Blocker]``. ``GATES`` adapts the rows to ``CompletionInputs`` in the LEGACY
-collection order of ``_collect_completion_blockers``; ``completion.collect`` (S3) walks it, and the
-pre-refactor ``mcp_server`` leaf functions are string shims over these rows
-(``[b.legacy_text for b in row(...)]``) so every facade name and patch point keeps working.
+returns ``list[Blocker]``. ``GATES`` adapts the rows to ``CompletionInputs`` in the legacy
+collection order of the pre-refactor collector; ``completion.collect`` walks it.
 
-``Blocker.legacy_text`` is the TRANSITIONAL byte-identical pre-refactor string (dropped at C4);
-the typed fields (``kind`` / ``key`` / ``count`` / ``evidence`` with ``untrusted`` flags) are the
-real interface. Rows never write and never read live state: the ``mcp_server`` shell gathers.
-
-Two legacy renderers are reached lazily for ``legacy_text`` only (removed with it at C4):
-``mcp_server.session_tools.readiness_render.phase_blocker`` (called with an explicit ``condensed``
-from the gathered policy, or ``None`` from the legacy shim) — this module never imports
-``mcp_server`` at import time.
+C4 (facts, not tools): a row carries FACTS only — ``kind`` / ``key`` / ``count`` and ``evidence``
+with ``untrusted`` flags on every target-derived value. It never carries wording: the rendered
+line comes from ``BLOCKER_SPEC`` (the unmet rule and the discharging STATE, never a tool, action
+or parameter) plus the fenced evidence, in ``mcp_server.session_tools.completion_render``. Rows
+never write and never read live state: the ``mcp_server`` shell gathers. This module never imports
+``mcp_server``.
 """
 from __future__ import annotations
 
@@ -21,7 +17,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
-from core.prompt_fence import fence as _fence
 from core.session import phases as _ph
 from core.session.completion import (Blocker, Collected, CompletionInputs, QaAlert, SurfaceGap,
                                      safe_qualifier)
@@ -62,10 +57,6 @@ def _finding_ev(f: dict) -> tuple[Evidence, ...]:
             Evidence("title", str(f.get("title", "")), True))
 
 
-def _first(rows: list[Blocker]) -> str | None:
-    return rows[0].legacy_text if rows else None
-
-
 # ── QA / skill gates / phase / deep-pivot / surface ─────────────────────────────────────
 
 def qa_rows(alerts: Iterable[QaAlert]) -> list[Blocker]:
@@ -74,8 +65,7 @@ def qa_rows(alerts: Iterable[QaAlert]) -> list[Blocker]:
         ev = (Evidence("message", str(a.message), True),) + tuple(
             Evidence("ref", str(r), True) for r in a.refs)
         out.append(Blocker("qa_alert", f"qa:{a.code}", evidence=ev,
-                           qualifier=safe_qualifier(a.code),
-                           legacy_text=f"QA BLOCKER [{a.code}]: {a.message}"))
+                           qualifier=safe_qualifier(a.code)))
     return out
 
 
@@ -93,29 +83,22 @@ def skill_gate_rows(gates: Sequence | None, r: Readiness) -> list[Blocker]:
         missing = owed.get(gid)
         if not missing:
             continue
-        text = (
-            f"GATE [{gate['id']}]: {_fence(gate.get('trigger', ''))} — "
-            f"required skill(s) not yet invoked: {', '.join(missing)}. "
-            f"Chain into these skills and do their work (a tool firing under the skill clears it). "
-            f"If a required skill genuinely CANNOT run on this target — the trigger was a false "
-            f"positive or the precondition is absent (e.g. post_exploit_rce with no code-execution, "
-            f"so reverse-shell has nothing to launch) — record the dead-end instead of re-chaining "
-            f"it forever: session(action='dismiss_gate', options={{gate_id:'{gate['id']}', "
-            f"rationale:'<why {', '.join(missing)} is not applicable here>'}})."
-        )
-        ev = (Evidence("gate", gid, False),
-              *(Evidence("skill", s, False) for s in missing),
-              Evidence("trigger", str(gate.get("trigger", "")), True))
+        # The gate id is code-owned but validated: an id that is not a safe qualifier is shown
+        # as fenced evidence instead of in the tag.
+        ev = (Evidence("gate", gid, not safe_qualifier(gid)),
+              Evidence("trigger", str(gate.get("trigger", "")), True),
+              *(Evidence("skill owed", s, False) for s in missing))
         out.append(Blocker("skill_gate", f"gate:{gid}", evidence=ev, count=len(missing),
-                           qualifier=safe_qualifier(gid), legacy_text=text))
+                           qualifier=safe_qualifier(gid)))
     return out
 
 
-def phase_open_rows(r: Readiness, *, condensed: bool | None = None,
-                    operator_gated: bool = False) -> list[Blocker]:
+def phase_open_rows(r: Readiness, *, operator_gated: bool = False) -> list[Blocker]:
     """ONE blocker for an unfinished Phase A / B (none in C) — one per phase so the condensed
     refund (blocker COUNT stability) is unaffected. On an operator-gated run only an operator
-    advance moves the phase on, so the blocker is labelled operator-only (C9)."""
+    advance moves the phase on, so the blocker is labelled operator-only (C9). The evidence names
+    the owed obligation kinds; the renderer states the obligations themselves from the verdict's
+    readiness (readiness_render, fenced)."""
     if r.phase == _ph.EXPLOIT:
         variant = "A"
     elif r.phase == _ph.COVERAGE:
@@ -127,15 +110,9 @@ def phase_open_rows(r: Readiness, *, condensed: bool | None = None,
     for o in owed:
         if o.kind not in kinds:
             kinds.append(o.kind)
-    try:   # TRANSITIONAL legacy wording (removed at C4)
-        from mcp_server.session_tools import readiness_render as _render
-        legacy = _render.phase_blocker(r, condensed=condensed)
-    except Exception:
-        legacy = None
     return [Blocker("phase_open", f"phase:{r.phase}", variant=variant, count=len(owed),
-                    evidence=tuple(Evidence("rule", k, False) for k in kinds),
-                    discharger="operator" if operator_gated else None,
-                    legacy_text=legacy)]
+                    evidence=tuple(Evidence("owed rule", k, False) for k in kinds),
+                    discharger="operator" if operator_gated else None)]
 
 
 PHASE_NOTHING_OWED = "phase_open:nothing_owed"
@@ -147,7 +124,7 @@ def phase_open_gate(inp: CompletionInputs) -> list[Blocker]:
     moves on at the next saturation check) — so it is reported as a degraded note instead."""
     r = inp.readiness
     gated = bool(inp.policy.operator_gated)
-    rows = phase_open_rows(r, condensed=inp.policy.condensed, operator_gated=gated)
+    rows = phase_open_rows(r, operator_gated=gated)
     if rows and not gated and not r.owed(r.phase):
         return Collected((), (PHASE_NOTHING_OWED,))
     return rows
@@ -157,20 +134,24 @@ def deep_pivot_rows(pending: Sequence[str], reachable: bool) -> list[Blocker]:
     pend = [str(h) for h in pending or []]
     if not pend:
         return []
-    from core import pivot as _pivot
     return [Blocker("deep_pivot", "deep_pivot", count=len(pend),
-                    evidence=tuple(Evidence("host", h, True) for h in pend[:_EVIDENCE_CAP]),
-                    legacy_text=_pivot.deep_pivot_guidance(pend, reachable=bool(reachable)))]
+                    evidence=(Evidence("pivot reachable", "yes" if reachable else "no", False),
+                              *(Evidence("host", h, True) for h in pend[:_EVIDENCE_CAP])))]
 
 
 def surface_rows(gap: SurfaceGap | None, nudged: str | None) -> list[Blocker]:
     """The bounded cover-before-complete nudge: once per distinct uncovered-surface fingerprint."""
     if gap is None or not gap.fingerprint or gap.fingerprint == nudged:
         return []
-    if not (gap.legacy_text or gap.items):
+    if not gap.items:
         return []
+    n = 0
+    for e in gap.items:
+        if e.label == "uncovered" and str(e.value).isdigit():
+            n += int(e.value)
+    n = n or sum(1 for e in gap.items if e.label == "instance")
     return [Blocker("surface_uncovered", f"surface:{gap.fingerprint}", evidence=gap.items,
-                    count=max(1, len(gap.items)), legacy_text=gap.legacy_text)]
+                    count=max(1, n))]
 
 
 # ── findings ────────────────────────────────────────────────────────────────────────────
@@ -186,51 +167,37 @@ def lead_rows(findings_data: Mapping | None) -> list[Blocker]:
                 pending.append((f, lead))
     if not pending:
         return []
-    items = [f"{_fence(f.get('title', ''))}: {_fence(lead.get('lead', ''))}" for f, lead in pending]
-    sample = "; ".join(items[:5])
-    more = f" (and {len(items) - 5} more)" if len(items) > 5 else ""
     ev: list[Evidence] = []
     for f, lead in pending[:_EVIDENCE_CAP]:
         ev.extend(_finding_ev(f))
         ev.append(Evidence("lead", str(lead.get("lead", "")), True))
-    return [Blocker("lead_pending", "leads", count=len(pending), evidence=tuple(ev), legacy_text=(
-        f"PENDING LEADS: {len(items)} escalation lead(s) not followed up{more}. "
-        f"Investigate or dismiss each before completing: {sample}"))]
+    return [Blocker("lead_pending", "leads", count=len(pending), evidence=tuple(ev))]
 
 
 def diagram_rows(findings_data: Mapping | None) -> list[Blocker]:
     fd = findings_data if isinstance(findings_data, Mapping) else {}
     if fd.get("diagrams"):
         return []
-    return [Blocker("diagram_missing", "diagram", legacy_text=(
-        "NO DIAGRAM: call report(action='diagram') with a Mermaid diagram of the "
-        "application architecture before completing."))]
+    return [Blocker("diagram_missing", "diagram")]
 
 
 def spider_rows(effective_tools) -> list[Blocker]:
     eff = effective_tools or ()
     if not ("httpx" in eff and "spider" not in eff):
         return []
-    return [Blocker("spider_missing", "spider", legacy_text=(
-        "NO SPIDER: httpx confirmed web targets but spider was never called. "
-        "Run scan(tool='spider', target=url) to crawl the application before completing."))]
+    return [Blocker("spider_missing", "spider")]
 
 
 def poc_rows(highs: Sequence[dict]) -> list[Blocker]:
     missing = [f for f in highs or [] if not f.get("poc_files")]
     if not missing:
         return []
-    titles = ", ".join(f["title"] for f in missing[:5])
-    if len(missing) > 5:
-        titles += f" (+{len(missing) - 5} more)"
     ev = tuple(e for f in missing[:_EVIDENCE_CAP] for e in _finding_ev(f))
-    return [Blocker("poc_missing", "poc", count=len(missing), evidence=ev, legacy_text=(
-        f"NO POC FILES: {len(missing)} high/critical finding(s) have no linked PoC. "
-        f"Call http(action='save_poc', options={{finding_id: '<id>'}}) for each: {titles}"))]
+    return [Blocker("poc_missing", "poc", count=len(missing), evidence=ev)]
 
 
 def quality_rows(highs: Sequence[dict]) -> list[Blocker]:
-    issues: list[str] = []
+    issues = 0
     ev: list[Evidence] = []
     for f in highs or []:
         missing: list[str] = []
@@ -239,30 +206,22 @@ def quality_rows(highs: Sequence[dict]) -> list[Blocker]:
         if not f.get("reproduction"):
             missing.append("reproduction")
         if missing:
-            issues.append(f"[{f['severity'].upper()}] {f['title']}: missing {', '.join(missing)}")
+            issues += 1
             if len(ev) < 3 * _EVIDENCE_CAP:
                 ev.extend(_finding_ev(f))
                 ev.append(Evidence("missing", ", ".join(missing), False))
     if not issues:
         return []
-    sample = "\n    ".join(issues[:5])
-    more = f"\n    (+{len(issues) - 5} more)" if len(issues) > 5 else ""
-    return [Blocker("finding_quality", "quality", count=len(issues), evidence=tuple(ev),
-                    legacy_text=(
-                        f"FINDING QUALITY: {len(issues)} high/critical finding(s) missing required "
-                        f"fields. Add evidence and reproduction steps before completing:\n    "
-                        f"{sample}{more}"))]
+    return [Blocker("finding_quality", "quality", count=issues, evidence=tuple(ev))]
 
 
-def adjudication_rows(findings_data: Mapping | None, *, digest: bool) -> list[Blocker]:
-    from core.adjunction.directive import build_adjudication_directive
+def adjudication_rows(findings_data: Mapping | None) -> list[Blocker]:
     from core.adjunction.gate import pending_findings
     pending = pending_findings(findings_data if isinstance(findings_data, dict) else {})
     if not pending:
         return []
     ev = tuple(e for f in pending[:_EVIDENCE_CAP] for e in _finding_ev(f))
-    return [Blocker("adjudication_pending", "adjudication", count=len(pending), evidence=ev,
-                    legacy_text=build_adjudication_directive(pending, digest=digest))]
+    return [Blocker("adjudication_pending", "adjudication", count=len(pending), evidence=ev)]
 
 
 # ── coverage ────────────────────────────────────────────────────────────────────────────
@@ -271,23 +230,9 @@ def empty_matrix_rows(*, ctf: bool, web_work: bool, ai_work: bool) -> list[Block
     if ctf:
         return []
     if web_work:
-        return [Blocker("coverage_empty_matrix", "coverage:empty", legacy_text=(
-            "EMPTY COVERAGE MATRIX: web tools were run (httpx/spider/ffuf/nuclei) "
-            "but no endpoints were registered. For non-CTF pentests you MUST register "
-            "every discovered endpoint with report(action='coverage', data={'type': 'endpoint', "
-            "'path': '/...', 'method': 'GET', 'params': [...], 'discovered_by': 'spider'}). "
-            "The matrix is the audit trail of what was tested — without it, coverage gaps "
-            "are invisible and re-spider can't deduplicate. See /web-exploit Phase 1 for the "
-            "full registration pattern."))]
+        return [Blocker("coverage_empty_matrix", "coverage:empty")]
     if ai_work:
-        return [Blocker("coverage_empty_ai_matrix", "coverage:empty_ai", legacy_text=(
-            "EMPTY AI COVERAGE MATRIX: AI red-team work happened "
-            "(garak and/or the transform() payload tool) but no LLM/MCP endpoint was registered. "
-            "Register the chat/LLM (or MCP) endpoint so each OWASP LLM/MCP category becomes a "
-            "closable cell: report(action='coverage', data={'type':'endpoint', 'path':'/...', "
-            "'method':'POST', 'params':[{'name':'message','type':'llm_prompt'}], "
-            "'discovered_by':'ai-redteam'}). For MCP tools add params with type 'mcp_tool_arg'. "
-            "Then close each category cell with the scan's artifact_id. See /ai-redteam Phase 0."))]
+        return [Blocker("coverage_empty_ai_matrix", "coverage:empty_ai")]
     return []
 
 
@@ -305,16 +250,11 @@ def findings_unmapped_rows(cov: Mapping, findings_data: Mapping | None) -> list[
             and c.get("injection_type") not in CROSSCUTTING_CELL_TYPES]
     if len(vuln) >= len(inj):
         return []
-    ev = tuple(e for f in inj[:_EVIDENCE_CAP] for e in _finding_ev(f))
+    ev = (Evidence("injection findings", str(len(inj)), False),
+          Evidence("vulnerable injection cells", str(len(vuln)), False),
+          *(e for f in inj[:_EVIDENCE_CAP] for e in _finding_ev(f)))
     return [Blocker("findings_unmapped", "findings_unmapped", count=len(inj) - len(vuln),
-                    evidence=ev, legacy_text=(
-        f"FINDINGS NOT MAPPED TO MATRIX: {len(inj)} confirmed injection finding(s) "
-        f"(SQLi/XSS/SSTI/…) but only {len(vuln)} injection cell(s) marked vulnerable. "
-        "The matrix must reflect what you exploited. For each injection finding, close its cell — "
-        "find it with report(action='coverage', data={type:'list', injection_type:'sqli'}), then "
-        "report(action='coverage', data={type:'tested', cell_id:'<id>', status:'vulnerable', "
-        "finding_id:'<finding id>', artifact_id:'<proof>'}). Required even for a findings-rich "
-        "scan — don't complete with your exploits unrecorded in the matrix."))]
+                    evidence=ev)]
 
 
 def _cell_ev(cells: Sequence[dict]) -> tuple[Evidence, ...]:
@@ -328,9 +268,7 @@ def integrity_untooled_rows(cells: Sequence[dict]) -> list[Blocker]:
     if not untooled:
         return []
     return [Blocker("integrity_untooled", "integrity:untooled", count=len(untooled),
-                    evidence=_cell_ev(untooled), legacy_text=(
-        f"INTEGRITY: {len(untooled)} cell(s) marked tested/vulnerable but cite no "
-        f"artifact_id. Re-test these cells and pass the artifact_id from the tool response."))]
+                    evidence=_cell_ev(untooled))]
 
 
 def suspect_na_cells(cells: Sequence[dict], bypass_types: Mapping) -> list[str]:
@@ -350,12 +288,8 @@ def integrity_suspect_na_rows(cells: Sequence[dict], bypass_types: Mapping) -> l
     suspect = suspect_na_cells(cells, bypass_types)
     if not suspect:
         return []
-    sample = ", ".join(suspect[:5]) + ("..." if len(suspect) > 5 else "")
     return [Blocker("integrity_suspect_na", "integrity:suspect_na", count=len(suspect),
-                    evidence=tuple(Evidence("cell", s, True) for s in suspect[:_EVIDENCE_CAP]),
-                    legacy_text=(
-        f"INTEGRITY: {len(suspect)} cell(s) marked N/A without testing bypass "
-        f"techniques: {sample}. Test the bypass before marking N/A."))]
+                    evidence=tuple(Evidence("cell", s, True) for s in suspect[:_EVIDENCE_CAP]))]
 
 
 def integrity_skipped_rows(cells: Sequence[dict]) -> list[Blocker]:
@@ -364,15 +298,8 @@ def integrity_skipped_rows(cells: Sequence[dict]) -> list[Blocker]:
                and not any(kw in c.get("notes", "").lower() for kw in _WAF_KEYWORDS)]
     if not skipped:
         return []
-    sample = ", ".join(c["id"] for c in skipped[:5])
-    if len(skipped) > 5:
-        sample += f" ... ({len(skipped) - 5} more)"
     return [Blocker("integrity_skipped_unevidenced", "integrity:skipped", count=len(skipped),
-                    evidence=_cell_ev(skipped), legacy_text=(
-        f"INTEGRITY: {len(skipped)} cell(s) marked skipped without WAF block "
-        f"evidence (403/429/WAF) in notes: {sample}. "
-        f"'skipped' is only valid when a WAF blocked the request — add the response evidence or "
-        f"re-test."))]
+                    evidence=_cell_ev(skipped))]
 
 
 def integrity_na_untooled_rows(cells: Sequence[dict], bypass_types: Mapping) -> list[Blocker]:
@@ -383,14 +310,9 @@ def integrity_na_untooled_rows(cells: Sequence[dict], bypass_types: Mapping) -> 
           and c.get("injection_type") in bypass_types]
     if not na:
         return []
-    sample = ", ".join(f"{c['id']} ({c['injection_type']})" for c in na[:5])
-    if len(na) > 5:
-        sample += f" ... ({len(na) - 5} more)"
     return [Blocker("integrity_na_untooled", "integrity:na_untooled", count=len(na),
-                    evidence=_cell_ev(na), legacy_text=(
-        f"INTEGRITY: {len(na)} injection-type N/A cell(s) cite no artifact_id "
-        f"of a bypass attempt: {sample}. Run the bypass technique and pass its artifact_id before "
-        f"marking N/A."))]
+                    evidence=tuple(Evidence("cell", f"{c.get('id', '')} ({c.get('injection_type')})",
+                                            True) for c in na[:_EVIDENCE_CAP]))]
 
 
 def injection_breadth_rows(cells: Sequence[dict], coverage_enforced: bool) -> list[Blocker]:
@@ -409,15 +331,9 @@ def injection_breadth_rows(cells: Sequence[dict], coverage_enforced: bool) -> li
             gaps.append((param, sorted(missing)))
     if not gaps or not coverage_enforced:
         return []
-    texts = [f"'{p}' (missing: {', '.join(m)})" for p, m in gaps]
-    sample = "; ".join(texts[:5])
-    more = f" (+{len(texts) - 5} more)" if len(texts) > 5 else ""
-    ev = tuple(Evidence("param", str(p), True) for p, _m in gaps[:_EVIDENCE_CAP])
-    return [Blocker("injection_breadth", "breadth", count=len(gaps), evidence=ev, legacy_text=(
-        f"INJECTION BREADTH: {len(texts)} text param(s) have sqli cells but no "
-        f"xss/ssti/ssrf/cmdi cells — these injection types were never registered for these "
-        f"params. Re-register the endpoint(s) or add the missing cells with "
-        f"report(action='coverage'): {sample}{more}"))]
+    ev = tuple(e for p, m in gaps[:_EVIDENCE_CAP]
+               for e in (Evidence("param", str(p), True), Evidence("missing", ", ".join(m), False)))
+    return [Blocker("injection_breadth", "breadth", count=len(gaps), evidence=ev)]
 
 
 def underregistered_rows(cov: Mapping, coverage_enforced: bool) -> list[Blocker]:
@@ -429,17 +345,9 @@ def underregistered_rows(cov: Mapping, coverage_enforced: bool) -> list[Blocker]
              if ep.get("method", "").upper() in {"POST", "PUT", "PATCH"} and ep.get("id") not in have]
     if not under:
         return []
-    sample = "; ".join(f"{ep.get('method')} {ep.get('path')}" for ep in under[:5])
-    more = f" (+{len(under) - 5} more)" if len(under) > 5 else ""
     ev = tuple(Evidence("endpoint", f"{ep.get('method')} {ep.get('path')}", True)
                for ep in under[:_EVIDENCE_CAP])
-    return [Blocker("underregistered_endpoints", "underregistered", count=len(under), evidence=ev,
-                    legacy_text=(
-        f"UNDER-REGISTERED ENDPOINTS: {len(under)} write endpoint(s) (POST/PUT/PATCH) were "
-        f"registered with NO params, so they have zero per-parameter injection cells — only the "
-        f"generic cross-cutting checks. Re-register each with its body/query params so the "
-        f"injection types fan out (report(action='coverage', data={{'type':'endpoint', ...}})): "
-        f"{sample}{more}."))]
+    return [Blocker("underregistered_endpoints", "underregistered", count=len(under), evidence=ev)]
 
 
 def integrity_rows(cells: Sequence[dict], *, enforce_cov: bool, ctf: bool) -> list[Blocker]:
@@ -490,7 +398,7 @@ def _past_phase_a(inp: CompletionInputs) -> bool:
     return inp.readiness.phase != _ph.EXPLOIT
 
 
-# The LEGACY collection order of _collect_completion_blockers. The deep-pivot duplicate that the
+# The legacy collection order of the pre-refactor collector. The deep-pivot duplicate that the
 # legacy collector evaluated a second time (dead: the precheck wall already returned) is not a row.
 GATES: tuple[Gate, ...] = (
     Gate("skill_gate", _enforced,
@@ -504,7 +412,7 @@ GATES: tuple[Gate, ...] = (
     Gate("poc_missing", _always, lambda inp: poc_rows(high_findings(inp.findings))),
     Gate("finding_quality", _always, lambda inp: quality_rows(high_findings(inp.findings))),
     Gate("adjudication_pending", _always,
-         lambda inp: adjudication_rows(inp.findings, digest=inp.policy.condensed)),
+         lambda inp: adjudication_rows(inp.findings)),
     Gate("coverage", _past_phase_a,
          lambda inp: coverage_rows(inp.matrix, inp.findings, ctf=inp.policy.ctf,
                                    enforce_cov=inp.policy.enforce_coverage,

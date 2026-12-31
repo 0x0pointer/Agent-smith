@@ -270,10 +270,14 @@ def test_collect_completion_blockers_includes_adjudication():
     data = {"findings": [finding], "diagrams": [{"id": "d1", "mermaid": "graph TD"}]}
     blockers = _collect_kinds(data)
     assert [b.kind for b in blockers] == ["adjudication_pending"]
-    assert blockers[0].legacy_text.startswith("ADJUDICATION REQUIRED")
-    # condensed profiles get the digest form of the same blocker
+    from mcp_server.session_tools.completion_render import blocker_text
+    text = blocker_text(blockers[0])
+    assert text.startswith("ADJUDICATION REQUIRED: ")
+    assert "finding: <<UNTRUSTED>>h1<<END>>" in text          # C4: the facts, fenced
+    # condensed profiles collect the same blocker (C4: the wording no longer differs by profile)
     [dig] = _collect_kinds(data, condensed=True)
-    assert dig.kind == "adjudication_pending" and len(dig.legacy_text) < len(blockers[0].legacy_text)
+    assert (dig.kind, dig.count, dig.evidence) == ("adjudication_pending", blockers[0].count,
+                                                   blockers[0].evidence)
 
     # Once adjudicated, the adjudication blocker is gone.
     finding["adjudication"] = {"reproducible": True, "rationale": "reproduced; stays high", "artifact_id": "art1"}

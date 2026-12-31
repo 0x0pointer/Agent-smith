@@ -91,9 +91,11 @@ def test_session_qa_readers_use_worker_qa_state(tmp_path):
         "alerts": [{"code": "WORKER_ONLY", "message": "m", "blocking": True, "urgency": "high"}]}))
     res = _run_in_worker(tmp_path, (
         "import json, mcp_server.session_tools as st;"
+        "from mcp_server.session_tools import completion_gates as cg;"
+        "from core.session import completion_gates as G;"
         "from mcp_server.session_tools.status import _add_status_qa_alerts;"
         "r = {}; _add_status_qa_alerts(r);"
         "print(json.dumps({'status': [a.get('code') for a in r['qa_alerts']],"
-        " 'gate': st._qa_blockers()}))"))
+        " 'gate': [b.qualifier for b in G.qa_rows(cg._read_qa_alerts(cg._qa_state_path()))]}))"))
     assert res["status"] == ["WORKER_ONLY"]
     assert any("WORKER_ONLY" in b for b in res["gate"])

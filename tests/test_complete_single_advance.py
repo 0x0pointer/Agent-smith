@@ -25,7 +25,7 @@ def _mark_terminal() -> dict:
 
 def _collect_returns(monkeypatch, *texts):
     """S5: the decision walks ``completion.collect`` — patch it with typed blockers."""
-    bs = tuple(C.Blocker("diagram_missing", f"b{i}", legacy_text=t) for i, t in enumerate(texts))
+    bs = tuple(C.Blocker("diagram_missing", f"b{i}") for i, _t in enumerate(texts))
     monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
 
 CLOSED = {"matrix": [{"status": "tested_clean", "injection_type": "sqli"}], "endpoints": []}
@@ -78,7 +78,7 @@ def test_one_complete_moves_A_to_C_before_the_blockers(saturated, monkeypatch):
     def blockers(inp):
         seen["phase"] = scan_session.get()["scan_phase"]
         seen["r_phase"] = inp.readiness.phase
-        return C.Collected((C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x"),))
+        return C.Collected((C.Blocker("diagram_missing", "d"),))
     monkeypatch.setattr(C, "collect", blockers)
     out = cmod._do_complete()
     assert "NO DIAGRAM" in out
@@ -155,9 +155,9 @@ def test_finalize_is_the_gathered_readiness_finalize_eligible(saturated, monkeyp
 
 
 def test_phase_blocker_uses_threaded_readiness(saturated):
-    from mcp_server.session_tools.completion_gates import _phase_completion_blocker
+    from core.session.completion_gates import phase_open_rows
     r_b = readiness.Readiness(phase=ph.COVERAGE, enforce_deep=True)
-    assert _phase_completion_blocker(r_b).startswith("PHASE B NOT COMPLETE")
+    assert [b.tag for b in phase_open_rows(r_b)] == ["PHASE B NOT COMPLETE"]
     r_c = readiness.Readiness(phase=ph.SYNTHESIS, enforce_deep=True)
-    assert _phase_completion_blocker(r_c) is None
+    assert phase_open_rows(r_c) == []
     assert scan_session.get()["scan_phase"] == ph.EXPLOIT   # untouched by the read

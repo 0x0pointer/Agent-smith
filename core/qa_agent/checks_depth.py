@@ -143,7 +143,7 @@ def _check_composition_obligation(findings_data: dict) -> dict | None:
     pair (artifact-gated) OR a done/dismissed escalation lead on the blocked finding
     (documented dead-end). It NEVER requires the primitive to actually be produced, so
     it can't become an unsatisfiable stall; and the completion block rides the existing
-    profile-gated _qa_blockers (advisory on medium/small)."""
+    QA BLOCKER completion row (core.session.completion_gates.qa_rows)."""
     try:
         from core.graph import build_graph, candidate_chains
         bridges = [c for c in candidate_chains(build_graph()) if c.get("kind") == "primitive_unblock"]

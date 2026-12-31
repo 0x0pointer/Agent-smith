@@ -70,10 +70,9 @@ def test_small_profile_surfaces_one_blocker(monkeypatch):
     from mcp_server.session_tools import completion_render
     v = _blocked_verdict(
         monkeypatch, "small",
-        C.Blocker("diagram_missing", "diagram", legacy_text="NO DIAGRAM: add a Mermaid diagram"),
-        C.Blocker("skill_gate", "gate:auth_coverage", qualifier="auth_coverage",
-                  legacy_text="GATE [auth_coverage]: chain into credential-audit"),
-        C.Blocker("lead_pending", "leads", legacy_text="PENDING LEADS: 1 lead"))
+        C.Blocker("diagram_missing", "diagram"),
+        C.Blocker("skill_gate", "gate:auth_coverage", qualifier="auth_coverage"),
+        C.Blocker("lead_pending", "leads"))
     assert v.policy.condensed is True
     assert v.top().kind == "skill_gate"
     out = completion_render.render_text(v)
@@ -92,8 +91,8 @@ def test_full_profile_shows_all_blockers(monkeypatch):
     from mcp_server.session_tools import completion_render
     v = _blocked_verdict(
         monkeypatch, "full",
-        C.Blocker("skill_gate", "gate:a", qualifier="a", legacy_text="GATE [a]: x"),
-        C.Blocker("diagram_missing", "diagram", legacy_text="NO DIAGRAM: y"))
+        C.Blocker("skill_gate", "gate:a", qualifier="a"),
+        C.Blocker("diagram_missing", "diagram"))
     assert v.policy.condensed is False
     out = completion_render.render_text(v)
     assert "ONE AT A TIME" not in out

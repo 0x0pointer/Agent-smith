@@ -13,8 +13,9 @@ Rules:
     ``core.session.readiness``;
   * code owns facts and rules, the LLM owns choices: ``KindSpec.why`` states the unmet rule,
     ``KindSpec.discharged_by`` states the STATE that discharges it — never a tool, an action or a
-    parameter; ``Blocker.legacy_text`` is the TRANSITIONAL byte-identical pre-refactor string
-    (removed at C4);
+    parameter; a rendered blocker line is built from the spec and the blocker's evidence alone
+    (C4 — ``mcp_server.session_tools.completion_render.blocker_text``), with every untrusted
+    evidence value fenced;
   * leading blocker tags are byte-identical to the legacy strings (condensed priority keys on
     them).
 
@@ -206,7 +207,7 @@ _PRIORITY_ORDER: tuple[str, ...] = (
     "FINDINGS NOT MAPPED TO MATRIX", "NO POC FILES", "FINDING QUALITY", "PENDING LEADS",
     "NO SPIDER", "NO DIAGRAM",
 )
-DEFAULT_PRIORITY = 5     # an unknown leading tag (legacy string shim only)
+DEFAULT_PRIORITY = 5     # an unknown leading tag (the string _blocker_priority only)
 
 
 def _tag_priorities() -> dict[str, int]:
@@ -238,7 +239,6 @@ class Blocker:
     qualifier: str = ""             # code-owned id only (QA code, gate id); validated
     discharger: str | None = None   # override (operator-gated phase -> 'operator', C9)
     variant: str = ""               # selects a KindSpec.variants tag (phase_open: 'A' / 'B')
-    legacy_text: str | None = None  # TRANSITIONAL: the exact pre-refactor string; removed at C4
 
     def __post_init__(self):
         if self.kind not in BLOCKER_SPEC:
@@ -411,7 +411,6 @@ class QaAlert:
 class SurfaceGap:
     fingerprint: str | None
     items: tuple[Evidence, ...] = ()      # (skill, instance) — instance untrusted
-    legacy_text: str | None = None        # TRANSITIONAL: the ledger's cover directive
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -660,16 +659,18 @@ def collect(inp: CompletionInputs) -> Collected:
 
 
 def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy,
-            effects: frozenset, degraded: tuple = ()) -> Verdict:
+            effects: frozenset, degraded: tuple = (), readiness: Readiness | None = None
+            ) -> Verdict:
     """A blocking verdict: escalate once ``counters.attempts`` reached ``policy.max_attempts``
-    (the counters remember the raised HIR for the epoch fallback), else blocked."""
+    (the counters remember the raised HIR for the epoch fallback), else blocked. ``readiness`` is
+    carried so the renderer can state what an open phase still owes (C4)."""
     if counters.attempts >= policy.max_attempts:
         return Verdict("escalate", blockers=blockers, hir=force_complete_hir(len(blockers),
                                                                             counters.attempts),
                        counters=counters.replace(force_pending=True), effects=effects,
-                       degraded=degraded, policy=policy)
+                       degraded=degraded, policy=policy, readiness=readiness)
     return Verdict("blocked", blockers=blockers, counters=counters, effects=effects,
-                   degraded=degraded, policy=policy)
+                   degraded=degraded, policy=policy, readiness=readiness)
 
 
 def precheck(pre: PreInputs) -> Verdict | None:
@@ -768,7 +769,8 @@ def _decide(inp: CompletionInputs) -> Verdict:
         if any(b.kind == "adjudication_pending" for b in blockers):
             effects.add("log_adjudication")
         return _ladder(blockers, counters=c.replace(attempts=attempts, last_blocker_count=last),
-                       policy=pol, effects=frozenset(effects), degraded=degraded)
+                       policy=pol, effects=frozenset(effects), degraded=degraded,
+                       readiness=inp.readiness)
     clean = c.replace(attempts=attempts, last_blocker_count=None)
     if final_r.finalize_eligible:
         return _finish(inp, held=clean, done=clean.replace(attempts=0, passes=0),

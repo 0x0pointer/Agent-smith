@@ -262,8 +262,8 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     r1 = _do_complete()
     assert isinstance(r1, str)
     assert "COVER UNCOVERED SURFACE" in r1   # the bounded nudge fired
-    assert "/ai-redteam" in r1               # names the skill
-    assert "/chat" in r1                     # names the uncovered instance
+    assert "skill: ai-redteam" in r1                 # names the skill (C4: a fact, not a re-run)
+    assert "<<UNTRUSTED>>/chat<<END>>" in r1         # names the uncovered instance, fenced
     assert session._current["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
 
     # The bound is persisted in the doc-held counters (+ the legacy surface_nudged mirror).

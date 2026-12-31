@@ -117,8 +117,9 @@ def _surface() -> C.SurfaceGap | None:
         items = []
         for item in _ledger.pending_overview(limit_per_skill=8):
             items.append(Evidence("skill", str(item.get("skill", "")), False))
+            items.append(Evidence("uncovered", str(int(item.get("pending_count") or 0)), False))
             items.extend(Evidence("instance", str(k), True) for k in item.get("pending", []))
-        return C.SurfaceGap(fp, tuple(items), legacy_text=_ledger.cover_directive() or None)
+        return C.SurfaceGap(fp, tuple(items))
     except Exception:
         return None
 

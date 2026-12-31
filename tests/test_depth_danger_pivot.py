@@ -10,7 +10,18 @@ import core.session as scan_session
 import core.wishlist as wl
 from core import pivot, netextract
 from core.session import surface_ledger as ledger
-from mcp_server.session_tools.completion_gates import _deep_pivot_host_blocker
+
+
+def _deep_pivot_host_blocker():
+    """The deep-pivot completion wall as complete() would render it (C4: typed row + renderer),
+    or None. Read only: gather_pre → deep_pivot_rows → blocker_text."""
+    from core.session import completion_gates as G
+    from mcp_server.session_tools import completion_render, completion_run
+    pre = completion_run.gather_pre()
+    if not pre.policy.deep_pivot:
+        return None
+    rows = G.deep_pivot_rows([e.value for e in pre.deep_pivot_pending], pre.deep_pivot_reachable)
+    return completion_render.blocker_text(rows[0]) if rows else None
 
 # SSRF evidence naming internal hosts (+ a public IP that must NOT be promoted).
 SSRF_TEXT = ("SSRF via /upload_profile_picture_url reached https://10.110.32.1:443/version "
@@ -195,31 +206,32 @@ def test_deep_pivot_blocker_fires_then_clears(danger_session):
     assert _deep_pivot_host_blocker() is None                  # nothing discovered yet
     pivot.promote_internal_hosts(SSRF_TEXT)
     b = _deep_pivot_host_blocker()
-    # No host reached yet → TUNNEL-FIRST message (not the per-host 'scan each' churn).
-    assert b and "DEEP-PIVOT" in b and "10.150.0.158" in b and "reached yet" in b and "chisel" in b
+    # C4: facts, not the tunnel recipe — no host reached yet, the hosts fenced.
+    assert b and b.startswith("DEEP-PIVOT: ") and "<<UNTRUSTED>>10.150.0.158<<END>>" in b
+    assert "pivot reachable: no" in b and "chisel" not in b
     for h in ("10.110.32.1", "10.150.0.158"):
         ledger.record_covered("network-assess", h)            # scanned each
     assert _deep_pivot_host_blocker() is None                  # discharged
 
 
-def test_blocker_is_tunnel_first_until_a_host_is_reached(danger_session):
-    """Fix 1: while NO internal host has been reached, the blocker must steer to a single tunnel
-    (not per-host retries from Kali); once a host IS reached, it switches to 'scan each through it'."""
+def test_blocker_states_reachability_until_a_host_is_reached(danger_session):
+    """Fix 1, C4 form: while NO internal host has been reached the blocker states that fact (the
+    tunnel-first recipe is the in-flight steer's / recovery's job, not the completion wall's);
+    once a host IS reached it says so, and only the still-pending hosts remain."""
     pivot.promote_internal_hosts("hosts 10.30.30.1 and 10.30.30.2 and 10.30.30.3")
     b1 = _deep_pivot_host_blocker()
-    assert b1 and "reached yet" in b1 and ("chisel" in b1 or "ssh -D" in b1)   # tunnel-first
-    assert "A pivot path EXISTS" not in b1
+    assert b1 and "pivot reachable: no" in b1 and "Outstanding: 3." in b1
+    assert "chisel" not in b1 and "ssh -D" not in b1
     ledger.record_host_scanned("10.30.30.1", reached=True)     # a route now exists
     b2 = _deep_pivot_host_blocker()
-    assert b2 and "A pivot path EXISTS" in b2 and "not yet scanned" in b2       # scan-each wording
-    assert "reached yet" not in b2
+    assert b2 and "pivot reachable: yes" in b2 and "Outstanding: 2." in b2
+    assert "10.30.30.1<<END>>" not in b2
 
 
 def test_unreachable_hosts_reopen_when_a_new_vuln_reaches_one(danger_session):
     """User scenario: hosts unreachable via the FIRST vuln (e.g. blind SSRF) must be RE-OPENED for
     a re-probe once a LATER, better primitive proves reachability changed — not left permanently
     dead-ended. The reached host flips to covered; the others return to pending."""
-    from mcp_server.session_tools.completion_gates import _deep_pivot_host_blocker
     pivot.promote_internal_hosts("hosts 10.9.9.1 and 10.9.9.2 and 10.9.9.3")
     for h in ("10.9.9.1", "10.9.9.2", "10.9.9.3"):
         ledger.record_host_scanned(h, reached=False)        # vuln A reaches none of them
@@ -230,7 +242,7 @@ def test_unreachable_hosts_reopen_when_a_new_vuln_reaches_one(danger_session):
     assert "10.9.9.1" in na["covered"] and "10.9.9.1" not in na["unreachable"]
     assert set(ledger.host_scan_pending()) == {"10.9.9.2", "10.9.9.3"}   # others re-opened to re-probe
     b = _deep_pivot_host_blocker()
-    assert b and "A pivot path EXISTS" in b                  # steers to scan-each-through-the-pivot
+    assert b and "pivot reachable: yes" in b                 # the reach fact for the re-probe
 
 
 def test_reopen_is_bounded_no_improvement_no_reopen(danger_session):
@@ -399,7 +411,6 @@ def test_host_scanned_unreachable_is_dead_end_not_covered(danger_session):
 
 
 def test_blocker_clears_on_reached_or_unreachable(danger_session):
-    from mcp_server.session_tools.completion_gates import _deep_pivot_host_blocker
     pivot.promote_internal_hosts("hosts 10.4.4.4 and 10.5.5.5")
     assert _deep_pivot_host_blocker()                        # blocked (2 pending)
     ledger.record_host_scanned("10.4.4.4", reached=True)     # reached
@@ -426,7 +437,7 @@ def test_do_complete_blocks_danger_on_unscanned_hosts(danger_session):
     from mcp_server.session_tools import _do_complete
     pivot.promote_internal_hosts(SSRF_TEXT)
     resp = _do_complete()
-    assert "DEEP-PIVOT" in resp and "reached yet" in resp         # blocked (tunnel-first, no reach)
+    assert "DEEP-PIVOT: " in resp and "pivot reachable: no" in resp   # blocked, nothing reached
     for h in ("10.110.32.1", "10.150.0.158"):
         ledger.record_covered("network-assess", h)                # scan each host
     # The deep-pivot host BLOCKER clears once hosts are scanned. (The WS-B1 in-flight
@@ -465,11 +476,14 @@ def test_promotion_fires_inflight_steer(danger_session, monkeypatch):
     assert "DEEP-PIVOT" in calls[0]["message"]
 
 
-def test_blocker_uses_shared_guidance(danger_session):
-    # The completion blocker and the in-flight steer must render identical text.
+def test_blocker_states_facts_while_the_steer_carries_the_guidance(danger_session):
+    # C4: the in-flight steer keeps the shared method guidance; the completion wall states only
+    # the facts (the same pending hosts, fenced) and never the recipe.
     pivot.promote_internal_hosts("SSRF reached pod 10.88.0.9:5000", source="ssrf")
     blocker = _deep_pivot_host_blocker()
     assert blocker is not None
-    expected = pivot.deep_pivot_guidance(ledger.host_scan_pending(),
+    guidance = pivot.deep_pivot_guidance(ledger.host_scan_pending(),
                                          reachable=pivot.pivot_reachable(scan_session.get()))
-    assert blocker == expected
+    assert "chisel" in guidance and "chisel" not in blocker
+    for h in ledger.host_scan_pending():
+        assert f"<<UNTRUSTED>>{h}<<END>>" in blocker

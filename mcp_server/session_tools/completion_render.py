@@ -5,11 +5,13 @@ The decision is made by ``core.session.completion`` (pure) and its effects are a
 home here (the legacy builders — ``_build_blocker_response``, ``_thorough_keep_working_response``,
 ``_completion_held_for_operator``, ``_autonomous_finalize`` — are thin wrappers over it).
 
-S4-S8 PARITY: a blocker line is its ``legacy_text`` (+ the C9 operator-only label), and the
-HIR_FORCE_COMPLETE payload shows today's em-dash options while the stored ones stay in the colon
-format (C3b). S8 changed only: 'paused' (C6), the not-recorded finalize (C2b), the plain
-blocked header with a separate thorough pass-count line (C14), and the keep-working operator
-escape line (C10a).
+C4 (facts, not tools): a blocker line is rendered from ``BLOCKER_SPEC`` alone — the
+byte-identical leading tag, the unmet rule (``why``), the discharging STATE (``discharged_by``) —
+plus the blocker's evidence with every untrusted value fenced (``core.prompt_fence.fence``) and,
+when an operator can (or must) discharge it, the operator path. It never names a tool, an action
+or a parameter. An open phase's obligations come from the verdict's readiness through
+``readiness_render`` (the one readiness wording). The HIR_FORCE_COMPLETE payload shows the em-dash
+options while the stored ones stay in the colon format until C3b.
 
 Reads (no writes): the deepen briefs (``_st._deepen_brief*`` — patchable on the facade), the
 uncovered-surface advisory line and the readiness renderer. Steering is passed in as
@@ -71,18 +73,80 @@ FORCE_COMPLETE_OPTIONS_SHOWN = (
 
 # ── blockers ────────────────────────────────────────────────────────────────────────────
 
-OPERATOR_ONLY_LABEL = "  Operator-only discharge: this blocker clears only when {state}."
+OPERATOR_ONLY_LABEL = "Operator-only discharge: this blocker clears only when {state}."
+_EVIDENCE_SHOWN = 15            # evidence items per full-profile blocker line, then '+N more'
+_EVIDENCE_SHOWN_CONDENSED = 6   # … on the single condensed line
+# Kinds whose leading tag is '<TAG> [<code-owned id>]' (the priority prefix is 'GATE [' /
+# 'QA BLOCKER'); an id that failed qualifier validation is shown as '?' (its value, if any, is
+# fenced evidence).
+_BRACKETED = frozenset({"qa_alert", "skill_gate"})
 
 
-def blocker_text(b: C.Blocker) -> str:
-    """One blocker line. S4-S8: the byte-identical legacy string when the row set one, plus the
-    operator-only label when only an operator action discharges it (C9)."""
-    if b.legacy_text is not None:
-        if b.operator_only:
-            return b.legacy_text + "\n" + OPERATOR_ONLY_LABEL.format(state=b.discharged_by)
-        return b.legacy_text
-    qual = f" [{b.qualifier}]" if b.qualifier else ""
-    return f"{b.tag}{qual}: {b.why} Owed until: {b.discharged_by}."
+def display_tag(b: C.Blocker) -> str:
+    """The leading tag as rendered — byte-identical to the legacy leading tags."""
+    tag = b.tag[:-2] if b.tag.endswith(" [") else b.tag
+    qual = b.qualifier or ("?" if b.kind in _BRACKETED else "")
+    return f"{tag} [{qual}]" if qual else tag
+
+
+def evidence_text(evidence, *, cap: int = _EVIDENCE_SHOWN) -> str:
+    """``label: value; …`` with every untrusted value fenced; '+N more' past ``cap``."""
+    from core.prompt_fence import fence
+    ev = tuple(evidence or ())
+    parts = []
+    for e in ev[:cap]:
+        val = fence(e.value) if e.untrusted else str(e.value)
+        parts.append(f"{e.label}: {val}")
+    if len(ev) > cap:
+        parts.append(f"+{len(ev) - cap} more")
+    return "; ".join(parts)
+
+
+_NOTHING_OWED_LINE = "  • nothing blocking is owed in this phase any more."
+
+
+def _phase_lines(b: C.Blocker, readiness, condensed: bool) -> list[str]:
+    """What an open phase still owes, from the readiness (readiness_render — fenced, method-free),
+    or the fact that nothing blocking is owed (an operator-gated phase, C9). Empty — the owed-rule
+    evidence is shown instead — when no readiness is at hand."""
+    if readiness is None:
+        return []
+    try:
+        from . import readiness_render as _render
+        if readiness.owed(readiness.phase):
+            return _render.owed_lines(readiness, readiness.phase, condensed=condensed,
+                                      include_advisory=not condensed)
+        return [_NOTHING_OWED_LINE] + _render._degraded_lines(readiness)
+    except Exception:
+        return []
+
+
+def blocker_text(b: C.Blocker, *, readiness=None, condensed: bool = False) -> str:
+    """One blocker line, from the spec and the blocker's facts only (C4):
+
+    ``<TAG>[ [id]]: <why>[ Outstanding: n.] Owed until: <state>.`` (an operator-only blocker
+    states its operator discharge instead, C9), then the fenced evidence, then
+    ``Operator: <path>.`` when the discharger is not the agent alone, or on the single condensed
+    line. Never a tool, an action or a parameter."""
+    head = f"{display_tag(b)}: {b.why}"
+    if b.count > 1:
+        head += f" Outstanding: {b.count}."
+    if b.operator_only:
+        head += " " + OPERATOR_ONLY_LABEL.format(state=b.discharged_by)
+    else:
+        head += f" Owed until: {b.discharged_by}."
+    lines = [head]
+    owed = _phase_lines(b, readiness, condensed) if b.kind == "phase_open" else []
+    if owed:
+        lines.extend(owed)
+    else:
+        ev = evidence_text(b.evidence, cap=_EVIDENCE_SHOWN_CONDENSED if condensed
+                           else _EVIDENCE_SHOWN)
+        if ev:
+            lines[0] += f" Evidence: {ev}."
+    if b.effective_discharger != "agent" or condensed:
+        lines.append(f"{'  ' if owed else ''}Operator: {b.operator_path}.")
+    return "\n".join(lines) if owed else " ".join(lines)
 
 
 def blocked_text(texts: list[str], priorities: list[int], *, attempts: int, max_attempts: int,
@@ -278,8 +342,14 @@ def signoff_facts(r) -> list[str]:
 
 # ── the verdict ─────────────────────────────────────────────────────────────────────────
 
+def blocker_texts(v: C.Verdict, policy: C.Policy | None = None) -> list[str]:
+    """Every blocker line of ``v`` (condensed when the policy is)."""
+    pol = policy or v.policy or C.Policy()
+    return [blocker_text(b, readiness=v.readiness, condensed=pol.condensed) for b in v.blockers]
+
+
 def _blocked_parts(v: C.Verdict, policy: C.Policy) -> tuple[str, int, list[str]]:
-    texts = [blocker_text(b) for b in v.blockers]
+    texts = blocker_texts(v, policy)
     counters = v.counters or C.Counters()
     msg, shown = blocked_text(texts, [b.priority for b in v.blockers],
                               attempts=counters.attempts, max_attempts=policy.max_attempts,
@@ -290,7 +360,7 @@ def _blocked_parts(v: C.Verdict, policy: C.Policy) -> tuple[str, int, list[str]]
 
 def log_line(v: C.Verdict) -> str | None:
     """The activity note for a blocking verdict (None otherwise)."""
-    texts = [blocker_text(b) for b in v.blockers]
+    texts = blocker_texts(v)
     counters = v.counters or C.Counters()
     if v.outcome == "escalate":
         return hir_log_line(texts, counters.attempts)
@@ -312,7 +382,7 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         code = v.paused_on if _CODE_RE.match(v.paused_on or "") else "intervention"
         return PAUSED_TEXT.format(code=code)
     if v.outcome == "escalate":
-        texts = [blocker_text(b) for b in v.blockers]
+        texts = blocker_texts(v, policy)
         return escalate_payload(texts, (v.counters or C.Counters()).attempts) + \
             steer_block(steering)
     if v.outcome == "blocked":

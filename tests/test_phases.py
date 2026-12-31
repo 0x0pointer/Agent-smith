@@ -453,20 +453,16 @@ class TestTransitions:
 
 class TestPhaseCompletionBlocker:
     def test_blocks_before_synthesis(self, monkeypatch):
-        from mcp_server.session_tools.completion_gates import _phase_completion_blocker
-        import core.session as sess
+        # C4: the typed phase row over a readiness (the string shim is gone). A pure read: it
+        # must never advance the phase itself (complete() advances once).
         from core.session import readiness
-        # A pure read now: it must never advance the phase itself (complete() advances once).
+        from core.session.completion_gates import phase_open_rows
         monkeypatch.setattr(readiness, "advance",
                             lambda **k: pytest.fail("phase blocker must not advance"))
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "exploit"})
-        assert "PHASE A" in _phase_completion_blocker()
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "coverage"})
-        assert "PHASE B" in _phase_completion_blocker()
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "synthesis"})
-        assert _phase_completion_blocker() is None
-        monkeypatch.setattr(sess, "get", lambda: None)
-        assert _phase_completion_blocker() is None    # no session → no block
+        for phase, tag in (("exploit", "PHASE A NOT COMPLETE"),
+                           ("coverage", "PHASE B NOT COMPLETE"), ("synthesis", None)):
+            rows = phase_open_rows(readiness.Readiness(phase=phase, enforce_deep=True))
+            assert [b.tag for b in rows] == ([tag] if tag else [])
 
 
 class TestOpenBridgesWedgeCure:

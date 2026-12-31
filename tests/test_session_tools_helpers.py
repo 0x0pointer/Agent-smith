@@ -220,11 +220,10 @@ def test_do_start_resumes_same_target_and_refuses_different_target(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _na_untooled_blocker — >5 items branch (line 384)
+# the N/A-untooled integrity row — capped evidence (C4: facts, '+N more' past the cap)
 # ---------------------------------------------------------------------------
 
 from mcp_server.session_tools import (
-    _na_untooled_blocker,
     _build_status_base,
     _add_status_work_queue,
     _add_status_qa_alerts,
@@ -237,12 +236,13 @@ def _na_cell(cid, inj, tested_by=""):
     return {"id": cid, "status": "not_applicable", "injection_type": inj, "tested_by": tested_by}
 
 
-def test_na_untooled_blocker_truncates_after_five():
-    cells = [_na_cell(f"cell-{i}", "sqli") for i in range(7)]
-    msg = _na_untooled_blocker(cells, _BYPASS)
-    assert msg is not None
-    assert "7 more)" not in msg or "2 more)" in msg   # 7-5=2 shown
-    assert "more)" in msg
+def test_na_untooled_row_counts_every_cell_and_caps_the_evidence():
+    from core.session.completion_gates import integrity_na_untooled_rows
+    from mcp_server.session_tools.completion_render import blocker_text
+    [b] = integrity_na_untooled_rows([_na_cell(f"cell-{i}", "sqli") for i in range(7)], _BYPASS)
+    assert b.count == 7 and len(b.evidence) == 7
+    assert "Outstanding: 7." in blocker_text(b)
+    assert "+1 more" in blocker_text(b, condensed=True)       # condensed shows 6 of 7
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +721,11 @@ def _by_kind(blockers, kind):
     return [b for b in blockers if b.kind == kind]
 
 
+def _text(b, **kw):
+    from mcp_server.session_tools.completion_render import blocker_text
+    return blocker_text(b, **kw)
+
+
 class TestCollectCompletionBlockers:
 
     def test_returns_typed_blockers(self):
@@ -735,13 +740,13 @@ class TestCollectCompletionBlockers:
         """Missing diagrams key triggers the NO DIAGRAM blocker."""
         result = _collected({"findings": [], "diagrams": []})
         [b] = _by_kind(result, "diagram_missing")
-        assert b.tag == "NO DIAGRAM" and b.legacy_text.startswith("NO DIAGRAM")
+        assert b.tag == "NO DIAGRAM" and _text(b).startswith("NO DIAGRAM: ")
 
     def test_httpx_without_spider_adds_blocker(self):
         """httpx ran but spider never called → NO SPIDER blocker."""
         result = _collected({"findings": [], "diagrams": ["d"]}, effective={"httpx"})
         [b] = _by_kind(result, "spider_missing")
-        assert b.legacy_text.startswith("NO SPIDER")
+        assert _text(b).startswith("NO SPIDER: ")
         assert not _by_kind(_collected({"findings": [], "diagrams": ["d"]},
                                        effective={"httpx", "spider"}), "spider_missing")
 
@@ -852,7 +857,7 @@ class TestCollectCompletionBlockersAdditional:
             "diagrams": ["d"],
         }
         [b] = _by_kind(_collected(data), "poc_missing")
-        assert b.count == 1 and "NO POC" in b.legacy_text
+        assert b.count == 1 and _text(b).startswith("NO POC FILES: ")
         # the title is target-derived: carried as untrusted evidence
         assert any(e.untrusted and e.value == "SQL Injection" for e in b.evidence)
 
@@ -863,7 +868,8 @@ class TestCollectCompletionBlockersAdditional:
                 "diagrams": ["d"]}
         result = _collected(data)
         [b] = _by_kind(result, "finding_quality")
-        assert "QUALITY" in b.legacy_text and "missing evidence, reproduction" in b.legacy_text
+        assert _text(b).startswith("FINDING QUALITY: ")
+        assert "missing: evidence, reproduction" in _text(b)
         assert not _by_kind(result, "poc_missing")
         data["findings"][0].update(evidence="HTTP/1.1 200 reflected",
                                    reproduction={"type": "http", "command": "curl x"})
@@ -876,8 +882,8 @@ class TestCollectCompletionBlockersAdditional:
         ]
         [b] = _by_kind(_collected({"findings": findings, "diagrams": ["d"]}), "poc_missing")
         assert b.count == 8
-        # Should have a "+3 more" note since 8 > 5
-        assert "+3 more" in b.legacy_text
+        # 8 findings x (id, title) evidence = 16 items; the full line shows 15, then '+1 more'
+        assert "Outstanding: 8." in _text(b) and "+1 more" in _text(b)
 
 
 # ---------------------------------------------------------------------------
@@ -1100,11 +1106,17 @@ class TestDoIntervene:
 # _do_complete — validation paths with mocked dependencies
 # ---------------------------------------------------------------------------
 
+_KIND_BY_TAG = {"NO DIAGRAM": "diagram_missing", "NO SPIDER": "spider_missing",
+                "NO POC": "poc_missing"}
+
+
 def _collect_returns(monkeypatch, *texts):
     """S5: the completion decision walks ``core.session.completion.collect`` — tests inject typed
-    blockers there (their ``legacy_text`` is what the reply shows)."""
+    blockers there. Each text names the blocker by its leading tag (C4: the reply renders the
+    spec wording of that kind; an unknown tag stands for NO DIAGRAM)."""
     from core.session import completion as C
-    bs = tuple(C.Blocker("diagram_missing", f"b{i}", legacy_text=t) for i, t in enumerate(texts))
+    bs = tuple(C.Blocker(next((k for tag, k in _KIND_BY_TAG.items() if t.startswith(tag)),
+                              "diagram_missing"), f"b{i}") for i, t in enumerate(texts))
     monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
 
 
@@ -1413,10 +1425,10 @@ class TestPendingSteerInjection:
         )
 
     @staticmethod
-    def _blocked(outcome="blocked", attempts=1, text="NO DIAGRAM: on /admin"):
+    def _blocked(outcome="blocked", attempts=1):
         """A hand-built blocked / escalate Verdict (one blocker), as decide would return it."""
         from core.session import completion as C
-        b = C.Blocker("diagram_missing", "diagram", legacy_text=text)
+        b = C.Blocker("diagram_missing", "diagram")
         counters = C.Counters(attempts=attempts)
         hir = C.force_complete_hir(1, attempts) if outcome == "escalate" else None
         return C.Verdict(outcome, blockers=(b,), counters=counters, hir=hir, policy=C.Policy(),
@@ -1875,7 +1887,13 @@ def test_next_pending_probe_picks_highest_priority(monkeypatch):
 
 # ── Item 1 re-tune: findings-rich scans must reflect injection findings in matrix ──
 
-from mcp_server.session_tools import _findings_mapped_blocker
+from core.session.completion_gates import findings_unmapped_rows
+
+
+def _findings_mapped_blocker(cov, data):
+    """The findings-mapped row (C4: typed — the first blocker, or None)."""
+    rows = findings_unmapped_rows(cov, data)
+    return rows[0] if rows else None
 
 
 def test_findings_mapped_blocker_fires_when_unmapped():
@@ -1883,7 +1901,7 @@ def test_findings_mapped_blocker_fires_when_unmapped():
     data = {"findings": [{"severity": "critical", "title": "SQL Injection auth bypass"},
                          {"severity": "high", "title": "Stored XSS in profile"}]}
     b = _findings_mapped_blocker(cov, data)
-    assert b is not None and "FINDINGS NOT MAPPED" in b
+    assert b is not None and b.tag == "FINDINGS NOT MAPPED TO MATRIX" and b.count == 2
 
 
 def test_findings_mapped_blocker_clears_when_mapped():

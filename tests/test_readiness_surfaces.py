@@ -105,19 +105,24 @@ def test_F7_exploit_keep_working_renders_owed_then_optional_hints(running, monke
 
 
 def test_F7_phase_blocker_names_what_a_owes(running, monkeypatch):
-    from mcp_server.session_tools.completion_gates import _phase_completion_blocker
+    from core.session.completion_gates import phase_open_rows
+    from tests._completion_texts import text
     _set_findings(monkeypatch, [_high()])
-    out = _phase_completion_blocker()
-    assert out.startswith("PHASE A NOT COMPLETE — ")
+    r = readiness.assess()
+    (b,) = phase_open_rows(r)
+    out = text(b, readiness=r)
+    assert out.startswith("PHASE A NOT COMPLETE: ")
     assert fence(HOSTILE) in out and "discharged by:" in out
     assert "report(" not in out.replace(fence(HOSTILE), "")
 
 
 def test_F7_phase_b_blocker_no_longer_names_a_tool(running):
-    from mcp_server.session_tools.completion_gates import _phase_completion_blocker
+    from core.session.completion_gates import phase_open_rows
+    from tests._completion_texts import text
     r = readiness.Readiness(phase=ph.COVERAGE, enforce_deep=True)
-    out = _phase_completion_blocker(r)
-    assert out.startswith("PHASE B NOT COMPLETE — ")
+    (b,) = phase_open_rows(r)
+    out = text(b, readiness=r)
+    assert out.startswith("PHASE B NOT COMPLETE: ")
     assert "report(" not in out and "(action=" not in out
 
 

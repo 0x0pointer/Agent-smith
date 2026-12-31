@@ -4,7 +4,7 @@ Before F4 the Phase-A exit read the RAW ``worked`` flag while the GATE blocker (
 ``reconcile_worked_gates`` → ``gates.skill_worked``) demanded the ai-redteam deep requirement and
 the frontier-only >=3-call / 2-entry mined bar for hunt skills — so a phase could advance with a
 skill the completion wall still called un-run. Now ``skill_owed`` is evaluated with
-``gates.skill_worked_in`` against the snapshot, and ``_gate_blockers`` plus the Phase-B
+``gates.skill_worked_in`` against the snapshot, and the GATE blocker rows plus the Phase-B
 keep-working text derive from ``skill_owed`` (non-deferred gates only, for presentation)."""
 from __future__ import annotations
 
@@ -17,7 +17,14 @@ import core.session.gates as gates
 import core.session.phases as ph
 import mcp_server.session_tools.complete as cmod
 from core.session import readiness as rd
-from mcp_server.session_tools.completion_gates import _gate_blockers
+from core.session import completion_gates as G
+from tests._completion_texts import texts as _render
+
+
+def _gate_blockers(r=None) -> list[str]:
+    """The rendered GATE blockers complete() would collect (C4: typed rows + renderer)."""
+    sess = scan_session.get() or {}
+    return _render(G.skill_gate_rows(sess.get("gates", []), r if r is not None else rd.assess()))
 
 EMPTY = {"matrix": [], "endpoints": []}
 CLOSED = {"matrix": [{"status": "tested_clean", "injection_type": "sqli"}], "endpoints": []}
@@ -140,9 +147,8 @@ def test_F4_gate_blocker_and_phase_a_agree_after_reconcile(running):
     scan_session.reconcile_worked_gates()
     out = _gate_blockers()
     assert len(out) == 2
-    assert out[0].startswith("GATE [params]: <<UNTRUSTED>>params trigger<<END>> — "
-                             "required skill(s) not yet "
-                             "invoked: param-fuzz.")
+    assert out[0].startswith("GATE [params]: ")
+    assert "trigger: <<UNTRUSTED>>params trigger<<END>>; skill owed: param-fuzz." in out[0]
     assert out[1].startswith("GATE [creds]:")
     assert set(_owed_skills(rd.assess())) == {"skill:params:param-fuzz",
                                              "skill:creds:credential-audit"}

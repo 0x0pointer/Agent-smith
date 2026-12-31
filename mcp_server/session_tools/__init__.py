@@ -68,28 +68,11 @@ from .start_helpers import (
     _start_first_move,
 )
 from .start import _start_response, _do_start, _do_start_async
-from .integrity_gates import (
-    _skipped_no_evidence_blocker,
-    _integrity_blockers,
-    _na_untooled_blocker,
-    _injection_breadth_blocker,
-    _suspect_na_cells,
-)
 from .coverage_gates import (
     _floor_view,
     _rich_exploitation,
     _CROSSCUTTING_CELL_TYPES,
     _INJECTION_FINDING_KEYWORDS,
-    _findings_mapped_blocker,
-    _completeness_blockers,
-    _coverage_blockers,
-)
-from .completion_gates import (
-    _qa_blockers,
-    _gate_blockers,
-    _escalation_lead_blockers,
-    _finding_quality_blockers,
-    _collect_completion_blockers,
 )
 from .whitebox import _is_whitebox_scan, _deepen_brief_condensed, _deepen_brief_whitebox
 from .deepen import _deepen_steps_pass1, _deepen_steps_pass2, _deepen_brief

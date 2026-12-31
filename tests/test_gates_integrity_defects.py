@@ -14,6 +14,7 @@ import pytest
 import core.session
 import mcp_server.session_tools as st
 from core.qa_agent import _check_na_abuse
+from core.session import completion_gates as G
 
 
 def _na(cid, **kw):
@@ -28,14 +29,14 @@ def _na(cid, **kw):
 
 def test_integrity_gate_rejects_na_evidenced_only_by_free_text_tested_by():
     cells = [_na("c1", tested_by="manual")]
-    out = st._integrity_blockers(cells, enforce_cov=False, ctf_mode=False)
-    assert any("injection-type N/A cell(s) cite no artifact_id" in b for b in out), out
+    out = G.integrity_rows(cells, enforce_cov=False, ctf=False)
+    assert any(b.kind == "integrity_na_untooled" for b in out), out
 
 
 def test_integrity_gate_accepts_na_with_artifact_or_basis():
     cells = [_na("c1", artifact_id="http_request_1"), _na("c2", na_basis="fact")]
-    out = st._integrity_blockers(cells, enforce_cov=False, ctf_mode=False)
-    assert not any("injection-type N/A" in b for b in out), out
+    out = G.integrity_rows(cells, enforce_cov=False, ctf=False)
+    assert not any(b.kind == "integrity_na_untooled" for b in out), out
 
 
 def test_na_abuse_does_not_count_artifact_backed_na(tmp_path, monkeypatch):
@@ -101,14 +102,14 @@ def test_confirmed_high_finding_still_requires_poc():
 def test_free_text_pending_lead_blocks_completion():
     data = {"findings": [{"title": "SQLi", "escalation_leads":
                           "will try stacked queries for RCE next"}]}
-    out = st._escalation_lead_blockers(data)
-    assert out and "PENDING LEADS: 1" in out[0], out
+    out = G.lead_rows(data)
+    assert out and out[0].tag == "PENDING LEADS" and out[0].count == 1, out
 
 
 def test_free_text_string_list_element_pending_lead_blocks():
     data = {"findings": [{"title": "SQLi", "escalation_leads":
                           ["will try stacked queries for RCE next"]}]}
-    assert st._escalation_lead_blockers(data)
+    assert G.lead_rows(data)
 
 
 def test_completion_and_phases_agree_on_leads():
@@ -117,7 +118,7 @@ def test_completion_and_phases_agree_on_leads():
                 [{"lead": "x", "status": "pending"}], [{"lead": "y", "status": "done"}]):
         f = {"title": "t", "escalation_leads": raw}
         phases_pending = any(l.get("status") == "pending" for l in _lead_dicts(f))
-        gate_pending = bool(st._escalation_lead_blockers({"findings": [f]}))
+        gate_pending = bool(G.lead_rows({"findings": [f]}))
         assert phases_pending == gate_pending, raw
 
 
@@ -188,13 +189,13 @@ def test_small_profile_gets_no_phase_blocker_but_cannot_finalize_in_a(monkeypatc
 def test_pending_lead_on_false_positive_does_not_block():
     data = {"findings": [{"title": "Bogus SQLi", "status": "false_positive",
                           "escalation_leads": [{"lead": "try RCE", "status": "pending"}]}]}
-    assert st._escalation_lead_blockers(data) == []
+    assert G.lead_rows(data) == []
 
 
 def test_pending_lead_on_confirmed_finding_still_blocks():
     data = {"findings": [{"title": "Real SQLi", "status": "confirmed",
                           "escalation_leads": [{"lead": "try RCE", "status": "pending"}]}]}
-    assert st._escalation_lead_blockers(data)
+    assert G.lead_rows(data)
 
 
 # ── (g) public lead_dicts alias ──────────────────────────────────────────────

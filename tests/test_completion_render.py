@@ -1,7 +1,8 @@
-"""S4 — mcp_server.session_tools.completion_render: the text for a Verdict (byte-parity era).
+"""mcp_server.session_tools.completion_render: the text for a Verdict.
 
-End-to-end byte parity is pinned by tests/test_completion_characterization.py; these pin the
-renderer over hand-built Verdicts, and that the legacy _build_blocker_response is now render-only.
+These pin the renderer over hand-built Verdicts, and that the legacy _build_blocker_response is
+render-only. C4 (facts, not tools) — the blocker line wording, fencing and no-tool-shape lint — is
+pinned in tests/test_completion_c4_wording.py.
 """
 from __future__ import annotations
 
@@ -17,12 +18,12 @@ from mcp_server.session_tools import completion_render as CR
 SYN = Readiness(phase=ph.SYNTHESIS, enforce_deep=True)
 
 
-def B(kind, text):
-    return C.Blocker(kind, kind, legacy_text=text)
+def B(kind, qualifier=""):
+    return C.Blocker(kind, kind, qualifier=qualifier)
 
 
-WALL = (B("diagram_missing", "NO DIAGRAM: d"), B("qa_alert", "QA BLOCKER [X]: q"),
-        B("poc_missing", "NO POC FILES: p"))
+WALL = (B("diagram_missing"), B("qa_alert", "X"), B("poc_missing"))
+LINES = [CR.blocker_text(b) for b in WALL]
 
 
 def blocked(policy=C.Policy(), counters=C.Counters(attempts=2), blockers=WALL, outcome="blocked",
@@ -35,13 +36,14 @@ def blocked(policy=C.Policy(), counters=C.Counters(attempts=2), blockers=WALL, o
 def test_full_wall_in_collection_order():
     out = CR.render_text(blocked())
     assert out.startswith("complete BLOCKED (attempt 2/4) — fix the following first:\n\n")
-    assert out.endswith("  [1] NO DIAGRAM: d\n\n  [2] QA BLOCKER [X]: q\n\n  [3] NO POC FILES: p")
+    assert out.endswith(f"  [1] {LINES[0]}\n\n  [2] {LINES[1]}\n\n  [3] {LINES[2]}")
+    assert LINES[0].startswith("NO DIAGRAM: ") and LINES[1].startswith("QA BLOCKER [X]: ")
 
 
 def test_condensed_shows_the_top_blocker_only():
     out = CR.render_text(blocked(policy=C.Policy(condensed=True)))
     assert out.startswith("complete BLOCKED — 3 blockers remain; fixing them ONE AT A TIME")
-    assert "QA BLOCKER [X]: q" in out and "NO DIAGRAM" not in out and "NO POC" not in out
+    assert "QA BLOCKER [X]: " in out and "NO DIAGRAM" not in out and "NO POC" not in out
 
 
 def test_thorough_header_below_the_floor():
@@ -59,7 +61,7 @@ def test_escalate_payload_shape_and_steer_block():
                                  steering=steer))
     payload = json.loads(out.split("\n\nPENDING DIRECTIVES")[0])
     assert payload["code"] == "HIR_FORCE_COMPLETE" and payload["scan_paused"] is True
-    assert payload["blockers"] == [b.legacy_text for b in WALL]
+    assert payload["blockers"] == LINES
     assert [o.split(" — ")[0] for o in payload["options"]] == ["CONTINUE", "SKIP_CELLS",
                                                                "REDUCE_SCOPE", "ACCEPT_PARTIAL"]
     tail = out.split("PENDING DIRECTIVES", 1)[1]
@@ -103,7 +105,7 @@ def test_thorough_pass_uses_the_facade_briefs(monkeypatch):
     assert CR.render_text(C.Verdict("keep_working", directive=d2)).endswith("WB-2" + tail)
 
 
-def test_blocker_text_falls_back_to_the_spec_without_legacy_text():
+def test_blocker_text_is_rendered_from_the_spec():
     b = C.Blocker("diagram_missing", "diagram")
     assert CR.blocker_text(b).startswith("NO DIAGRAM: ")
 

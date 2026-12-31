@@ -4,8 +4,8 @@ Adjudication completion gate
 Selects the findings that must carry a senior-review verdict before a scan may
 complete, and emits the adjudication directive as a completion blocker.
 
-Scope defaults to high/critical (matches mcp_server.session_tools
-._finding_quality_blockers) — that's where over-estimation and false positives
+Scope defaults to high/critical (matches the completion FINDING QUALITY row,
+core.session.completion_gates.quality_rows) — that's where over-estimation and false positives
 hurt most. Widen via ADJUDICATION_SEVERITIES if ever needed; no config flag,
 adjudication is always on.
 

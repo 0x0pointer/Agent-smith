@@ -197,7 +197,8 @@ def record_covered(skill: str, key: str) -> None:
 
 
 # Host-unit skills re-triggered per discovered internal host (deep-pivot). network-assess
-# is first — its scan-pending set is what ``_deep_pivot_host_blocker`` enforces.
+# is first — its scan-pending set is what the completion DEEP-PIVOT wall enforces
+# (``core.session.completion.precheck`` over ``completion_gates.deep_pivot_rows``).
 HOST_UNIT_SKILLS = ("network-assess", "post-exploit", "lateral-movement", "reverse-shell")
 
 

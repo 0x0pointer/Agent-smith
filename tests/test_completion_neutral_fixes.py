@@ -235,7 +235,7 @@ def test_c15_finalize_records_the_notes(live, monkeypatch, notes, recorded):
 
 def test_c15_terminate_partial_records_the_notes(live, monkeypatch):
     monkeypatch.setattr(run_mod, "schedule_digest", lambda: None)
-    b = C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x")
+    b = C.Blocker("diagram_missing", "d")
     v = C.Verdict("terminate_partial", blockers=(b,), finalize=("failed", "benchmark_unresolved"),
                   counters=C.Counters(), policy=C.Policy())
     out = run_mod.apply(v, "benchmark ended")
@@ -303,10 +303,9 @@ def test_c14_thorough_pass_text_and_brief_agree_on_m(live, monkeypatch):
 
 
 def test_c14_blocked_header_is_not_relabelled_below_the_thorough_floor():
-    b = C.Blocker("deep_pivot", "deep_pivot", legacy_text="DEEP-PIVOT — x")
+    b = C.Blocker("deep_pivot", "deep_pivot")
     for condensed in (False, True):
-        v = C.Verdict("blocked", blockers=(b, C.Blocker("diagram_missing", "d",
-                                                        legacy_text="NO DIAGRAM: x")),
+        v = C.Verdict("blocked", blockers=(b, C.Blocker("diagram_missing", "d")),
                       counters=C.Counters(attempts=1, passes=1),
                       policy=C.Policy(thorough=True, min_passes=3, condensed=condensed))
         out = render.render_text(v)
@@ -381,20 +380,20 @@ def test_c9_decide_carries_the_degraded_note_and_never_an_empty_block(monkeypatc
     assert CG.PHASE_NOTHING_OWED in v.degraded
 
 
-def test_c9_legacy_shim_keeps_one_string_per_phase():
-    # The transitional string shim (removed at S9) is unchanged: it still emits the phase string.
-    assert CG.phase_open_rows(R(EXP))[0].legacy_text.startswith("PHASE A NOT COMPLETE")
+def test_c9_phase_rows_stay_one_per_phase():
+    # One phase blocker per phase (the condensed refund compares blocker COUNTS).
+    rows = CG.phase_open_rows(R(EXP, (_ob("hunt_not_started", EXP), _ob("recon_not_run", EXP))))
+    assert len(rows) == 1 and rows[0].tag == "PHASE A NOT COMPLETE" and rows[0].count == 2
 
 
 def test_c9_operator_only_label_is_rendered():
-    b = C.Blocker("phase_open", "phase:exploit", variant="A", discharger="operator",
-                  legacy_text="PHASE A NOT COMPLETE — x")
+    b = C.Blocker("phase_open", "phase:exploit", variant="A", discharger="operator")
     text = render.blocker_text(b)
-    assert text.startswith("PHASE A NOT COMPLETE — x\n")              # tag unchanged
+    assert text.startswith("PHASE A NOT COMPLETE: ")                  # tag unchanged
     assert render.OPERATOR_ONLY_LABEL.format(state=b.discharged_by) in text
-    plain = C.Blocker("phase_open", "phase:exploit", variant="A",
-                      legacy_text="PHASE A NOT COMPLETE — x")
-    assert render.blocker_text(plain) == "PHASE A NOT COMPLETE — x"
+    assert "Owed until" not in text                 # the operator discharge replaces the agent one
+    plain = C.Blocker("phase_open", "phase:exploit", variant="A")
+    assert render.OPERATOR_ONLY_LABEL.split(":")[0] not in render.blocker_text(plain)
 
 
 # ── C13 priorities ──────────────────────────────────────────────────────────────────────
@@ -412,9 +411,9 @@ def test_c13_previously_unranked_tags_now_outrank_hygiene(kind, outranks):
 
 def test_c13_condensed_render_shows_the_ranked_blocker():
     v = C.Verdict("blocked", blockers=(
-        C.Blocker("poc_missing", "poc", legacy_text="NO POC FILES: 1"),
-        C.Blocker("underregistered_endpoints", "u", legacy_text="UNDER-REGISTERED ENDPOINTS: 1"),
-        C.Blocker("findings_unmapped", "f", legacy_text="FINDINGS NOT MAPPED TO MATRIX: 1")),
+        C.Blocker("poc_missing", "poc"),
+        C.Blocker("underregistered_endpoints", "u"),
+        C.Blocker("findings_unmapped", "f")),
         counters=C.Counters(attempts=1), policy=C.Policy(condensed=True))
     out = render.render_text(v)
     assert "UNDER-REGISTERED ENDPOINTS" in out
@@ -472,7 +471,7 @@ def test_c10a_escape_line_precedes_the_steering_block(live):
 
 @pytest.mark.parametrize("outcome", ["blocked", "hold", "finalize"])
 def test_c10a_escape_line_only_on_keep_working(outcome):
-    b = C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x")
+    b = C.Blocker("diagram_missing", "d")
     kw = {"blocked": dict(blockers=(b,), counters=C.Counters()),
           "hold": dict(readiness=R(SYN)),
           "finalize": dict(finalize=C.FINALIZE_PASSED, readiness=R(SYN))}[outcome]

@@ -873,9 +873,20 @@ def test_update_known_assets_multiple_types_independent():
     assert "Apache" in assets["technologies"]
 
 
-# ── _injection_breadth_blocker ────────────────────────────────────────────────
+# ── injection breadth / N/A-untooled rows (C4: typed rows; first blocker or None) ──
 
-from mcp_server.session_tools import _injection_breadth_blocker, _na_untooled_blocker
+from core.session import completion_gates as _rows
+from tests._completion_texts import coverage_rows_live
+
+
+def _injection_breadth_blocker(cells, coverage_enforced):
+    rows = _rows.injection_breadth_rows(cells, coverage_enforced)
+    return rows[0] if rows else None
+
+
+def _na_untooled_blocker(cells, bypass_types):
+    rows = _rows.integrity_na_untooled_rows(cells, bypass_types)
+    return rows[0] if rows else None
 
 
 def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", artifact_id=""):
@@ -893,12 +904,10 @@ def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", ar
 
 def test_coverage_floor_decoupled_from_completion():
     """DEPTH-PRIMACY (2026-12-21): the coverage-% floor no longer blocks completion.
-    _completeness_blockers must NOT emit a low-coverage 'SCAN NOT COMPLETE' message
-    even at near-zero coverage — matrix % is advisory, not a completion gate."""
-    from mcp_server.session_tools import _completeness_blockers
+    The completeness row (findings-mapped) must NOT block at near-zero coverage — matrix % is
+    advisory, not a completion gate."""
     cov = {"matrix": [{"id": "c1", "status": "pending", "injection_type": "sqli"}]}
-    out = _completeness_blockers(cov, data={})
-    assert not any("SCAN NOT COMPLETE" in b for b in out)
+    assert _rows.findings_unmapped_rows(cov, {}) == []
 
 
 def _low_cov_matrix():
@@ -916,9 +925,8 @@ def test_coverage_blockers_no_floor_even_for_full_profile(monkeypatch):
     mapped + integrity, not by how many cells are closed."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": True})
-    from mcp_server.session_tools import _coverage_blockers
-    blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
+    blockers = coverage_rows_live(_low_cov_matrix(), data={}, ctf_mode=False)
+    assert blockers == []        # a pending cell at 2% coverage owes nothing to completion
 
 
 def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):
@@ -928,10 +936,9 @@ def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):
     a forced floor against an unservable 700-cell matrix broke into game-or-stall)."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": False})
-    from mcp_server.session_tools import _coverage_blockers
-    blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
-    assert not any("INJECTION BREADTH" in b for b in blockers)
+    blockers = coverage_rows_live(_low_cov_matrix(), data={}, ctf_mode=False)
+    assert blockers == []
+    assert not any(b.kind == "injection_breadth" for b in blockers)
 
 
 def test_set_last_artifact_stashes_on_running_session(monkeypatch):
@@ -966,8 +973,8 @@ def test_injection_breadth_blocker_gap_enforced():
     cells = [_cell("ep1", "username", "body_json", "sqli")]
     result = _injection_breadth_blocker(cells, coverage_enforced=True)
     assert result is not None
-    assert "INJECTION BREADTH" in result
-    assert "username" in result
+    assert result.tag == "INJECTION BREADTH"
+    assert ("param", "username", True) in [(e.label, e.value, e.untrusted) for e in result.evidence]
 
 
 def test_injection_breadth_blocker_gap_not_enforced():
@@ -998,8 +1005,7 @@ def test_na_untooled_blocker_fires():
     cells = [_cell("ep1", "q", "query", "sqli", status="not_applicable", tested_by="")]
     result = _na_untooled_blocker(cells, {"sqli": "blind bypass"})
     assert result is not None
-    assert "INTEGRITY" in result
-    assert "artifact_id" in result
+    assert result.tag == "INTEGRITY" and result.kind == "integrity_na_untooled"
 
 
 def test_na_untooled_blocker_free_text_tested_by_not_evidence():

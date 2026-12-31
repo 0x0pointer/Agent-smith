@@ -49,8 +49,8 @@ def inputs(**kw) -> C.CompletionInputs:
     return C.CompletionInputs(**base)
 
 
-def B(kind="diagram_missing", text=None, **kw) -> C.Blocker:
-    return C.Blocker(kind, kind, legacy_text=text or f"{C.BLOCKER_SPEC[kind].tag}: x", **kw)
+def B(kind="diagram_missing", **kw) -> C.Blocker:
+    return C.Blocker(kind, kind, **kw)
 
 
 @pytest.fixture
@@ -90,7 +90,7 @@ def test_deep_pivot_wall_blocks_uncounted():              # S0 test_danger_pendi
     v = C.precheck(pre(policy=pol(deep_pivot=True, thorough=True),
                        deep_pivot_pending=_hosts("10.0.0.5", "10.0.0.6")))
     assert v.outcome == "blocked" and [b.kind for b in v.blockers] == ["deep_pivot"]
-    assert v.blockers[0].legacy_text.startswith("DEEP-PIVOT")
+    assert v.blockers[0].tag == "DEEP-PIVOT"
     assert v.blockers[0].count == 2
     assert v.counters == C.Counters()                               # C11 off: not counted
     assert "steer" in v.effects
@@ -111,8 +111,7 @@ def test_deep_pivot_off_or_nothing_pending_is_no_wall():
 
 # ── nudge ───────────────────────────────────────────────────────────────────────────────
 
-GAP = C.SurfaceGap("fp1", (Evidence("skill", "ai-redteam", False),),
-                   legacy_text="COVER UNCOVERED SURFACE BEFORE COMPLETING — x")
+GAP = C.SurfaceGap("fp1", (Evidence("skill", "ai-redteam", False),))
 
 
 def test_nudge_once_per_fingerprint():                    # S0 test_nudge_once_then_proceed
@@ -180,7 +179,7 @@ def test_thorough_post_floor_holds_for_an_attending_operator():
 # ── decide: standard ────────────────────────────────────────────────────────────────────
 
 def test_standard_blocked_counts_the_attempt(blocks):     # S0 test_standard_full_wall_*
-    blocks(B("qa_alert", "QA BLOCKER [X]: m"), B())
+    blocks(B("qa_alert", qualifier="X"), B())
     v = C.decide(inputs(counters=C.Counters(passes=2)))
     assert v.outcome == "blocked"
     assert [b.kind for b in v.blockers] == ["qa_alert", "diagram_missing"]   # collection order
@@ -224,7 +223,7 @@ def test_benchmark_escalates_too(blocks):                 # S0 row C7
 
 
 def test_adjudication_blocker_logs_the_directive(blocks):
-    blocks(B("adjudication_pending", "ADJUDICATION REQUIRED — x"))
+    blocks(B("adjudication_pending"))
     assert "log_adjudication" in C.decide(inputs()).effects
 
 
@@ -343,8 +342,7 @@ PHASES = [EXP, COV, SYN]
 def _random_blocker(rng):
     kind = rng.choice(KINDS)
     variant = rng.choice(["A", "B"]) if kind == "phase_open" else ""
-    return C.Blocker(kind, f"{kind}:{rng.randint(0, 9)}", variant=variant,
-                     legacy_text=rng.choice([None, "x"]))
+    return C.Blocker(kind, f"{kind}:{rng.randint(0, 9)}", variant=variant)
 
 
 def _random_inputs(rng):
@@ -364,7 +362,7 @@ def _random_inputs(rng):
         policy=policy, counters=counters, readiness=r,
         final_readiness=rng.choice([None, R(SYN), r]),
         deep_pivot_pending=_hosts(*rng.sample(["10.0.0.1", "10.0.0.2", "a b"], rng.randint(0, 2))),
-        surface=rng.choice([None, GAP, C.SurfaceGap(None), C.SurfaceGap("fp2", (), None)]),
+        surface=rng.choice([None, GAP, C.SurfaceGap(None), C.SurfaceGap("fp2", ())]),
         signed_off_complete=rng.random() < .3,
         intervention_pending=rng.random() < .3, whitebox=rng.random() < .5,
         findings=rng.choice([{}, {"findings": "junk"}, {"findings": [], "diagrams": []}]),

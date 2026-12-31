@@ -1,10 +1,10 @@
-"""Coverage-completeness completion gates (floor + findings-mapped)."""
-import mcp_server.session_tools as _st
-from core.session import completion_gates as _rows
-from .integrity_gates import _integrity_blockers
+"""Coverage views the completion / recovery / status surfaces share (floor view, findings-rich
+test, the cross-cutting / injection-keyword tables).
 
-# S2 (completion verdict): the findings-mapped / empty-matrix / under-registered gates are STRING
-# SHIMS over the typed rows in core.session.completion_gates (same wording, same signatures).
+The coverage completion blockers themselves (findings-mapped, empty matrix, integrity,
+under-registered) are typed rows in ``core.session.completion_gates``; C4 removed the string
+shims that used to live here."""
+from core.session import completion_gates as _rows
 
 
 # DEPTH-PRIMACY (2026-12-21): the coverage-% FLOOR no longer blocks completion, on ANY
@@ -14,8 +14,8 @@ from .integrity_gates import _integrity_blockers
 # cells in one run) instead of turning a confirmed SQLi/console/SSRF primitive into RCE. The
 # matrix is now a REPORT of what was tested (its % stays visible in session(status)/recovery
 # via _floor_view below and meta.addressed/total), not a gate the model games to satisfy.
-# What STILL gates completion: findings-mapped (_findings_mapped_blocker — reflect what you
-# exploited), the closure-INTEGRITY guards (_integrity_blockers — artifact-backed / not
+# What STILL gates completion: findings-mapped (completion_gates.findings_unmapped_rows — reflect
+# what you exploited), the closure-INTEGRITY guards (integrity_rows — artifact-backed / not
 # auth-blocked / no mass-reuse), empty-matrix / under-registered advisories, the depth/foothold
 # phase logic, and the operator completion HOLD. The prior 40→85 floor raise was reverted here.
 
@@ -78,96 +78,3 @@ def _rich_exploitation(data: dict | None) -> bool:
 # objects the typed row uses (core.session.completion_gates).
 _CROSSCUTTING_CELL_TYPES = _rows.CROSSCUTTING_CELL_TYPES
 _INJECTION_FINDING_KEYWORDS = _rows.INJECTION_FINDING_KEYWORDS
-
-
-def _findings_mapped_blocker(cov: dict, data: dict | None) -> str | None:
-    """Require a findings-rich scan to REFLECT its injection findings in the matrix.
-
-    The % coverage floor is intentionally not enforced for a findings-rich scan
-    (we don't grind every cell), but a scan that confirmed SQLi/XSS/… and filed
-    findings yet marked ZERO injection cells leaves the matrix not reflecting what
-    it actually exploited. This requirement is achievable (close one cell per
-    finding) and does NOT re-create the grind stall — it asks only that the
-    findings be mapped, not that every cell be tested.
-    """
-    return _rows._first(_rows.findings_unmapped_rows(cov, data))
-
-
-def _completeness_blockers(cov: dict, data: dict | None) -> list[str]:
-    """Coverage-COMPLETENESS gate: findings-mapped ONLY.
-
-    The low-coverage % FLOOR was removed from completion (2026-12-21, depth-primacy —
-    see the module header): a cell-% requirement is an escape hatch a stalling model
-    games by closing cells instead of weaponizing a confirmed primitive. What remains
-    is findings-mapped — reflect the injection findings you actually confirmed as
-    vulnerable cells — which is cheap (one cell per finding) and never drives breadth
-    busywork. Still profile-gated + CTF-bypassed by the caller."""
-    out: list[str] = []
-    mapped = _findings_mapped_blocker(cov, data)
-    if mapped:
-        out.append(mapped)
-    return out
-
-
-def _coverage_blockers(cov: dict, data: dict | None = None, ctf_mode: bool = False) -> list[str]:
-    """Return coverage-related completion blockers for the given matrix state.
-
-    For non-CTF runs, an empty matrix is a hard blocker if web testing happened —
-    the agent must register endpoints in the matrix so the methodology is auditable
-    and so re-spidering picks up new endpoints later. CTF mode bypasses this because
-    benchmarks have a single flag goal where matrix bookkeeping is overhead.
-    """
-    # Phase A (deep exploitation) is MATRIX-FREE by design — the coverage matrix is built and
-    # drained in Phase B. So no coverage pressure while an ACTIVE session is in scan_phase ==
-    # exploit; otherwise the empty-matrix gate would wrongly demand matrix bookkeeping during
-    # the deep hunt. (No active session → run the normal logic.)
-    from core import session as _sess
-    from core.session import phases as _phases
-    _cur = _sess.get()
-    if _cur and _phases.current_phase(_cur) == _phases.EXPLOIT:
-        return []
-
-    blockers: list[str] = []
-    meta = cov.get("meta", {})
-    total = meta.get("total_cells", 0)
-
-    # Empty matrix gate — only enforced for non-CTF runs where web OR AI work happened.
-    web_work_done = any(t in _st._effective_tools() for t in ("httpx", "spider", "ffuf", "nuclei"))
-    ai_work_done = any(t in _st._effective_tools() for t in ("garak", "transform"))
-    if total == 0:
-        blockers.extend(b.legacy_text for b in _rows.empty_matrix_rows(
-            ctf=bool(ctf_mode), web_work=web_work_done, ai_work=ai_work_done))
-        return blockers
-
-    # skipped cells do NOT count toward coverage — they are deferrals, not evidence.
-    # Only tested_clean, vulnerable, and not_applicable are real coverage signals.
-    # Use the pre-computed "addressed" counter from _recount(); fall back to the sum for
-    # matrices written before this field existed.
-    addressed = meta.get("addressed", meta.get("tested", 0) + meta.get("not_applicable", 0))
-
-    # Coverage-COMPLETENESS gate (findings-mapped only — the low-coverage % floor was
-    # removed from completion, see module header). Still profile-gated via
-    # enforce_coverage so CTF/local runs stay findings-driven. The coverage % stays
-    # visible in session(status)/recovery as an advisory (meta.addressed/total,
-    # _floor_view). The closure-INTEGRITY guards below (artifact-backed, suspect-N/A,
-    # skipped-no-evidence) stay on for EVERY profile.
-    from mcp_server.scan_engine.budget import get_profile
-    enforce_cov = bool(get_profile().get("enforce_coverage", True))
-
-    if enforce_cov and not ctf_mode:
-        blockers.extend(_completeness_blockers(cov, data))
-
-    blockers.extend(_integrity_blockers(cov.get("matrix", []), enforce_cov, ctf_mode))
-    under_blocker = _underregistered_endpoints_blocker(cov, enforce_cov and not ctf_mode)
-    if under_blocker:
-        blockers.append(under_blocker)
-    return blockers
-
-
-def _underregistered_endpoints_blocker(cov: dict, coverage_enforced: bool) -> str | None:
-    """Flag write endpoints (POST/PUT/PATCH) registered with NO params — they generated
-    only cross-cutting cells and ZERO per-parameter injection coverage. A body-bearing
-    method with no body params is almost always an under-registration (the params were
-    dropped at registration), unlike a static GET page which legitimately has none — so
-    this stays high-precision. Advisory: follows enforce_coverage, never deadlocks local."""
-    return _rows._first(_rows.underregistered_rows(cov, coverage_enforced))

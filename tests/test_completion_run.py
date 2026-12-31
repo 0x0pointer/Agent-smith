@@ -240,7 +240,7 @@ def test_apply_escalate_raises_the_force_hir_with_stored_options(live, monkeypat
     seen = []
     monkeypatch.setattr(scan_session, "trigger_intervention",
                         lambda code, situation, tried, options: seen.append((code, options)))
-    b = C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x")
+    b = C.Blocker("diagram_missing", "d")
     v = C.Verdict("escalate", blockers=(b,), counters=C.Counters(attempts=4),
                   hir=C.force_complete_hir(1, 4), effects=frozenset({"steer"}))
     out = run_mod.apply(v)
@@ -282,7 +282,7 @@ def _steer(*msgs):
 
 def test_apply_blocked_marks_all_steering_human_first(live):
     q = _steer(("other", "QA"), ("reply", "HUMAN_STEER"))
-    b = C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x")
+    b = C.Blocker("diagram_missing", "d")
     out = run_mod.apply(C.Verdict("blocked", blockers=(b,), counters=C.Counters(attempts=1),
                                   effects=frozenset({"steer"})))
     assert [s[3] for s in out.steering] == ["reply", "other"]
@@ -307,7 +307,7 @@ def test_apply_without_steer_effect_reads_no_steering(live):
 def test_apply_steps_are_fail_soft(live, monkeypatch):
     monkeypatch.setattr(scan_session, "trigger_intervention",
                         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    b = C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x")
+    b = C.Blocker("diagram_missing", "d")
     out = run_mod.apply(C.Verdict("escalate", blockers=(b,), counters=C.Counters(attempts=4),
                                   hir=C.force_complete_hir(1, 4)))
     assert "hir:HIR_FORCE_COMPLETE:failed" in out.applied

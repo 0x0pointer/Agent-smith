@@ -1,16 +1,19 @@
-"""S2 — typed completion gate rows (core.session.completion_gates).
+"""Typed completion gate rows (core.session.completion_gates).
 
-Each row returns typed ``Blocker``s whose ``legacy_text`` must equal the PRE-REFACTOR leaf output
-on the same data. The oracle is a VERBATIM copy of the ea69672 leaf bodies (``_legacy_*`` below),
-so a wording drift in a row fails here even though the mcp_server leaves are now shims over the
-rows. The legacy oracles and ``legacy_text`` are deleted together at C4.
+The ``_legacy_*`` functions below are a VERBATIM copy of the ea69672 leaf bodies. Since C4 the
+rows carry facts, not wording, so the oracles are used as TRIGGER oracles: on the same data each
+row must fire exactly when the legacy leaf fired, in the same order, under the same leading tag,
+and with the same outstanding count wherever the legacy text stated one (``_sig`` / ``_parity``).
+The C4 wording itself (spec + fenced evidence, no tool shapes) is pinned in
+tests/test_completion_c4_wording.py.
 
 Also pinned: kind / key / count, the ``untrusted`` flag on every target-derived evidence value, and
-that walking ``GATES`` over ``CompletionInputs`` reproduces the live ``_collect_completion_blockers``
-list on the same state (minus the dead deep-pivot duplicate)."""
+that walking ``GATES`` over hand-built ``CompletionInputs`` gives the same blockers as
+``completion.collect`` over the production gather (``completion_run.gather``) on the same state."""
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 
 import pytest
@@ -369,10 +372,35 @@ CELL_SETS = {
 }
 
 
-# ═══ row parity: legacy_text == legacy leaf output ══════════════════════════════════════
+# ═══ row parity: the rows fire exactly where the legacy leaves fired ═════════════════════
+
+_TAGS = sorted({t for t, _p in C.priority_table()}
+               | {"COVER UNCOVERED SURFACE BEFORE COMPLETING"}, key=len, reverse=True)
+# Kinds whose legacy text began '<TAG>: <n> …' with n == the row's outstanding count.
+_COUNTED = {"poc_missing", "finding_quality", "lead_pending", "integrity_untooled",
+            "integrity_suspect_na", "integrity_skipped_unevidenced", "integrity_na_untooled",
+            "injection_breadth", "underregistered_endpoints"}
+
+
+def _legacy_tag(text: str) -> str:
+    return next(t for t in _TAGS if text.startswith(t))
+
 
 def _texts(rows):
-    return [b.legacy_text for b in rows]
+    """The (leading tag, count-or-None) signature of typed rows."""
+    return [(b.tag, b.count if b.kind in _COUNTED else None) for b in rows]
+
+
+def _sig(texts):
+    """The same signature of legacy blocker strings (count parsed from '<TAG>: <n> …')."""
+    out = []
+    for t in texts:
+        tag = _legacy_tag(t)
+        m = re.match(r"^[^:]+: (\d+) ", t)
+        counted = tag in {"NO POC FILES", "FINDING QUALITY", "PENDING LEADS", "INTEGRITY",
+                          "INJECTION BREADTH", "UNDER-REGISTERED ENDPOINTS"}
+        out.append((tag, int(m.group(1)) if (m and counted) else None))
+    return out
 
 
 @pytest.mark.parametrize("name", list(FINDING_SETS))
@@ -380,23 +408,22 @@ def test_finding_rows_match_legacy(name):
     data = json.loads(json.dumps(FINDING_SETS[name]))
     for eff in (set(), {"httpx"}, {"httpx", "spider"}):
         assert (_texts(G.diagram_rows(data)) + _texts(G.spider_rows(eff))
-                + _texts(G.poc_rows(G.high_findings(data)))) == _legacy_inline(data, eff)
+                + _texts(G.poc_rows(G.high_findings(data)))) == _sig(_legacy_inline(data, eff))
     assert G.high_findings(data) == _legacy_high(data)
-    assert _texts(G.lead_rows(data)) == _legacy_leads(data)
+    assert _texts(G.lead_rows(data)) == _sig(_legacy_leads(data))
     q = _legacy_quality(_legacy_high(data))
-    assert _texts(G.quality_rows(G.high_findings(data))) == ([q] if q else [])
+    assert _texts(G.quality_rows(G.high_findings(data))) == _sig([q] if q else [])
     from core.adjunction import adjudication_blockers
     for digest in (False, True):
-        assert _texts(G.adjudication_rows(data, digest=digest)) == adjudication_blockers(
-            data, digest=digest)
+        assert _texts(G.adjudication_rows(data)) == _sig(adjudication_blockers(data, digest=digest))
 
 
 @pytest.mark.parametrize("name", list(CELL_SETS))
 @pytest.mark.parametrize("enforce_cov,ctf", [(True, False), (False, False), (True, True)])
 def test_integrity_rows_match_legacy(name, enforce_cov, ctf):
     cells = json.loads(json.dumps(CELL_SETS[name]))
-    assert _texts(G.integrity_rows(cells, enforce_cov=enforce_cov, ctf=ctf)) == _legacy_integrity(
-        cells, enforce_cov, ctf)
+    assert _texts(G.integrity_rows(cells, enforce_cov=enforce_cov, ctf=ctf)) == _sig(
+        _legacy_integrity(cells, enforce_cov, ctf))
     assert G.suspect_na_cells(cells, BYPASS_REQUIRED_TYPES) == _legacy_suspect_na_cells(
         cells, BYPASS_REQUIRED_TYPES)
 
@@ -408,7 +435,7 @@ def test_findings_unmapped_matches_legacy(fset, vuln):
     cov = {"matrix": [_c(f"v{i}", status="vulnerable") for i in range(vuln)]
            + [_c("x", "cors", "vulnerable")]}
     exp = _legacy_findings_mapped(cov, data)
-    assert _texts(G.findings_unmapped_rows(cov, data)) == ([exp] if exp else [])
+    assert _texts(G.findings_unmapped_rows(cov, data)) == _sig([exp] if exp else [])
 
 
 @pytest.mark.parametrize("n,enforced", [(0, True), (2, True), (7, True), (7, False)])
@@ -417,14 +444,14 @@ def test_underregistered_matches_legacy(n, enforced):
            + [{"id": "g", "method": "GET", "path": "/g"}, {"id": "e1", "method": "PUT", "path": "/p"}],
            "matrix": [_c("c", ep="e1")]}
     exp = _legacy_underregistered(cov, enforced)
-    assert _texts(G.underregistered_rows(cov, enforced)) == ([exp] if exp else [])
+    assert _texts(G.underregistered_rows(cov, enforced)) == _sig([exp] if exp else [])
 
 
 @pytest.mark.parametrize("ctf", [False, True])
 @pytest.mark.parametrize("web,ai", [(False, False), (True, False), (False, True), (True, True)])
 def test_empty_matrix_matches_legacy(ctf, web, ai):
-    assert _texts(G.empty_matrix_rows(ctf=ctf, web_work=web, ai_work=ai)) == _legacy_empty(
-        0, ctf, web, ai)
+    assert _texts(G.empty_matrix_rows(ctf=ctf, web_work=web, ai_work=ai)) == _sig(_legacy_empty(
+        0, ctf, web, ai))
 
 
 def test_qa_rows_match_legacy():
@@ -444,7 +471,7 @@ def test_qa_rows_match_legacy():
         with open(path, "w") as fh:
             json.dump(doc, fh)
         alerts = legacy_mod._read_qa_alerts(path)
-    assert _texts(G.qa_rows(alerts)) == _legacy_qa(doc)
+    assert _texts(G.qa_rows(alerts)) == _sig(_legacy_qa(doc))
     rows = G.qa_rows(alerts)
     assert [b.qualifier for b in rows] == ["BULK_MARKING", "", "None"]   # '?' is not an id
     assert all(e.untrusted for b in rows for e in b.evidence)
@@ -471,7 +498,7 @@ def test_skill_gate_rows_match_legacy():
     r = _skill_readiness(("web", "param-fuzz"), ("graphql_coverage", "api-security"),
                          ("web", "web-exploit"), ("deferred_one", "x"), deferred=("deferred_one",))
     rows = G.skill_gate_rows(gates, r)
-    assert _texts(rows) == _legacy_gate(gates, owed_skills_by_gate(r))
+    assert _texts(rows) == _sig(_legacy_gate(gates, owed_skills_by_gate(r)))
     assert [b.key for b in rows] == ["gate:graphql_coverage", "gate:web"]
     assert [b.qualifier for b in rows] == ["graphql_coverage", "web"]
     assert rows[1].count == 2
@@ -489,35 +516,47 @@ def test_phase_open_rows_match_the_renderer(phase, condensed):
                    why="w", discharged_by="d"),
         Obligation(kind="coverage_open", phase=ph.COVERAGE, key="cells:open", blocking=True,
                    why="w", discharged_by="d", count=3)))
-    rows = G.phase_open_rows(r, condensed=condensed)
+    from mcp_server.session_tools import completion_render as CR
+    rows = G.phase_open_rows(r)
     exp = readiness_render.phase_blocker(r, condensed=condensed)
-    assert _texts(rows) == ([exp] if exp else [])
+    assert _texts(rows) == _sig([exp] if exp else [])
     if rows:
         b = rows[0]
         assert b.variant == ("A" if phase == ph.EXPLOIT else "B")
         assert b.tag == ("PHASE A NOT COMPLETE" if phase == ph.EXPLOIT else "PHASE B NOT COMPLETE")
-        assert b.legacy_text.startswith(b.tag)
+        text = CR.blocker_text(b, readiness=r, condensed=condensed)
+        assert text.startswith(b.tag)
+        # the owed obligations are the readiness renderer's own lines (one wording)
+        for line in readiness_render.owed_lines(r, r.phase, condensed=condensed,
+                                                include_advisory=not condensed):
+            assert line in text
         assert b.count == 1 and b.key == f"phase:{phase}"
 
 
 @pytest.mark.parametrize("reachable", [False, True])
-def test_deep_pivot_rows_match_the_guidance(reachable):
-    from core import pivot
+def test_deep_pivot_rows_carry_hosts_and_reachability(reachable):
     hosts = [f"10.0.0.{i}" for i in range(10)]
     rows = G.deep_pivot_rows(hosts, reachable)
-    assert _texts(rows) == [pivot.deep_pivot_guidance(hosts, reachable=reachable)]
-    assert rows[0].count == 10 and all(e.untrusted and e.label == "host" for e in rows[0].evidence)
+    assert [b.tag for b in rows] == ["DEEP-PIVOT"]
+    assert rows[0].count == 10
+    reach, *host_ev = rows[0].evidence
+    assert (reach.label, reach.value, reach.untrusted) == ("pivot reachable",
+                                                           "yes" if reachable else "no", False)
+    assert [e.value for e in host_ev] == hosts
+    assert all(e.untrusted and e.label == "host" for e in host_ev)
     assert G.deep_pivot_rows([], reachable) == []
 
 
 def test_surface_rows_bound_by_fingerprint():
-    items = (Evidence("skill", "ai-redteam", False), Evidence("instance", "/chat", True))
-    gap = C.SurfaceGap("fp1", items, legacy_text="COVER UNCOVERED SURFACE BEFORE COMPLETING — x")
+    items = (Evidence("skill", "ai-redteam", False), Evidence("uncovered", "3", False),
+             Evidence("instance", "/chat", True))
+    gap = C.SurfaceGap("fp1", items)
     rows = G.surface_rows(gap, nudged=None)
     assert rows[0].kind == "surface_uncovered" and rows[0].key == "surface:fp1"
-    assert rows[0].legacy_text == gap.legacy_text
+    assert rows[0].evidence == items and rows[0].count == 3     # the ledger's full count
     assert G.surface_rows(gap, nudged="fp1") == []
     assert G.surface_rows(C.SurfaceGap(None), nudged=None) == []
+    assert G.surface_rows(C.SurfaceGap("fp2", ()), nudged=None) == []   # nothing to show
 
 
 # ═══ typed fields ═══════════════════════════════════════════════════════════════════════
@@ -535,18 +574,19 @@ def test_typed_fields_and_untrusted_flags():
     q = G.quality_rows(G.high_findings(data))[0]
     assert (q.kind, q.count) == ("finding_quality", 2)
     assert {e.label for e in q.evidence if not e.untrusted} == {"missing"}
-    adj = G.adjudication_rows(data, digest=False)[0]
+    adj = G.adjudication_rows(data)[0]
     assert (adj.kind, adj.count) == ("adjudication_pending", 2)
     integ = G.integrity_rows(CELL_SETS["dirty"], enforce_cov=True, ctf=False)
     assert [b.kind for b in integ] == ["integrity_untooled", "integrity_suspect_na",
                                        "integrity_skipped_unevidenced", "integrity_na_untooled",
                                        "injection_breadth"]
     assert [b.count for b in integ] == [1, 1, 1, 1, 2]
-    for b in integ:
-        assert all(e.untrusted for e in b.evidence)
-    # every row's legacy_text starts with its byte-identical tag
+    for b in integ:   # target-derived values untrusted; the code-owned missing-type list not
+        assert all(e.untrusted == (e.label != "missing") for e in b.evidence)
+    # every rendered row starts with its byte-identical tag
+    from mcp_server.session_tools import completion_render as CR
     for b in integ + [poc, lead, q, adj]:
-        assert b.legacy_text.startswith(b.tag)
+        assert CR.blocker_text(b).startswith(b.tag)
 
 
 def test_a_title_cannot_spoof_a_tag_or_priority():
@@ -556,7 +596,7 @@ def test_a_title_cannot_spoof_a_tag_or_priority():
     assert b.tag == "NO POC FILES" and b.priority == 5
 
 
-# ═══ GATES walk == live _collect_completion_blockers ════════════════════════════════════
+# ═══ GATES walk == completion.collect over the production gather ════════════════════════
 
 @pytest.fixture
 def live(tmp_path, monkeypatch):
@@ -625,35 +665,26 @@ GATE_ROW = {"id": "web", "trigger": "t", "required_skills": ["param-fuzz"], "sta
 @pytest.mark.parametrize("phase", [ph.EXPLOIT, ph.COVERAGE, ph.SYNTHESIS])
 @pytest.mark.parametrize("fset,cset", [("gaps", "dirty"), ("many", "many"), ("clean", "empty"),
                                         ("fp_only", "clean")])
-def test_gates_walk_matches_live_collector(live, profile, phase, fset, cset):
-    import mcp_server.session_tools as st
-    from core.session import readiness
+def test_gates_walk_matches_the_production_gather(live, profile, phase, fset, cset):
+    from mcp_server.session_tools import completion_run
     live(profile=profile, phase=phase, findings=FINDING_SETS[fset], cells=CELL_SETS[cset],
          endpoints=[{"id": "w", "method": "POST", "path": "/w"}], tools=["httpx", "garak"],
          qa=QA, gates=[dict(GATE_ROW)])
-    inp = _inputs_from_live()
-    expected = st._collect_completion_blockers(inp.findings, set(inp.effective_tools),
-                                               r=readiness.assess())
-    # C9: the GATES row drops a PHASE blocker with NOTHING owed on a non-gated run (it was
-    # undischargeable); the legacy string collector still emits it.
-    r = inp.readiness
-    if inp.policy.enforce_coverage and not r.owed(r.phase):
-        expected = [t for t in expected if not t.startswith(("PHASE A NOT", "PHASE B NOT"))]
-    rows = _walk(inp)
-    assert _texts(rows) == expected
+    rows = _walk(_inputs_from_live())
+    gathered = tuple(C.collect(completion_run.gather(completion_run.gather_pre())))
+    assert [(b.kind, b.key, b.count, b.evidence) for b in rows] == [
+        (b.kind, b.key, b.count, b.evidence) for b in gathered]
     assert len(rows) >= 2          # the sets above always raise something
 
 
 def test_gates_walk_ctf_exemptions(live):
-    import mcp_server.session_tools as st
-    from core.session import readiness
     live(profile="full", phase=ph.COVERAGE, findings=FINDING_SETS["gaps"], cells=[],
          tools=["httpx"], ctf=True)
     inp = _inputs_from_live()
     assert inp.policy.ctf
     rows = _walk(inp)
-    assert _texts(rows) == st._collect_completion_blockers(inp.findings, set(inp.effective_tools),
-                                                          r=readiness.assess())
+    assert [b.kind for b in rows] == ["lead_pending", "diagram_missing", "spider_missing",
+                                      "poc_missing", "finding_quality", "adjudication_pending"]
     assert not {b.kind for b in rows} & {"phase_open", "coverage_empty_matrix"}
 
 
