@@ -1,0 +1,694 @@
+"""S0 — characterization of session(action='complete') BEFORE the completion-verdict refactor.
+
+Every row drives the REAL ``mcp_server.session_tools._do_complete()`` end to end on a real tmp
+session dir (session.json + findings.json + coverage_matrix.json + qa_state.json + steering
+queue). Only ``core.session.phases.bridge_items`` is stubbed (the graph engine). Each row records
+the observable outcome — outcome class (by prefix), ordered leading blocker tags, doc counters,
+advance count, HIR code + stored options, lifecycle.complete args + status after, surface writes,
+digest scheduling, steering marks, file recreation — and pins it.
+
+Each row is tagged with ``ROW`` = ``"KEEP"`` (behaviour the refactor must preserve) or the named
+fix id that deliberately FLIPS it (``C1`` … ``C15``, see the completion-verdict design). A fix that
+flips a row updates that row's expectation in its own commit and says so; a KEEP row must stay
+byte-for-byte behaviourally identical through the whole migration.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+
+import pytest
+
+import core.coverage as cov_mod
+import core.findings as findings_mod
+import core.session as scan_session
+import core.session.phases as ph
+from core.session import readiness
+import mcp_server.session_tools as st
+import mcp_server.session_tools.complete as cmod
+import mcp_server.session_tools.completion_gates as cg
+
+
+def row(tag: str):
+    """Tag a characterization row: KEEP, or the named fix (C1..C15) that flips it."""
+    def deco(fn):
+        fn.ROW = tag
+        return fn
+    return deco
+
+
+# The byte-identical leading tags (longest-first so 'EMPTY AI COVERAGE MATRIX' wins over 'EMPTY').
+KNOWN_TAGS = sorted((
+    "QA BLOCKER", "GATE [", "DEEP-PIVOT", "PHASE A NOT COMPLETE", "PHASE B NOT COMPLETE",
+    "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
+    "INJECTION BREADTH", "INTEGRITY", "ADJUDICATION REQUIRED", "NO POC FILES", "FINDING QUALITY",
+    "PENDING LEADS", "NO SPIDER", "NO DIAGRAM", "FINDINGS NOT MAPPED TO MATRIX",
+    "UNDER-REGISTERED ENDPOINTS",
+), key=len, reverse=True)
+
+WORKED = [{"skill": "web-exploit", "worked": True, "tools": ["http_request"], "tool_calls": 5}]
+CLOSED_CELL = {"id": "c-closed", "endpoint_id": "e1", "param": "id", "param_type": "path",
+               "injection_type": "sqli", "status": "tested_clean", "notes": "",
+               "artifact_id": "a1"}
+
+
+def tag_of(text: str) -> str:
+    head = str(text).lstrip()
+    for t in KNOWN_TAGS:
+        if head.startswith(t):
+            return t
+    return "?"
+
+
+def classify(out: str) -> str:
+    if out.startswith("SCAN IS OVER"):
+        return "over"
+    if out.lstrip().startswith("{") and "HUMAN_INTERVENTION_REQUIRED" in out:
+        return "escalate"
+    if out.startswith("complete BLOCKED"):
+        return "blocked"
+    if out.startswith("THOROUGH PASS"):
+        return "thorough_pass"
+    if out.startswith("SCAN NOT YET COMPLETE"):
+        return "keep_working"
+    if out.startswith("COMPLETION HELD"):
+        return "hold"
+    if out.startswith("SCAN COMPLETE"):
+        return "finalize"
+    return "?"
+
+
+def hir_json(out: str) -> dict:
+    return json.loads(out.split("\n\nPENDING DIRECTIVES")[0])
+
+
+def tags(out: str) -> list[str]:
+    if classify(out) == "escalate":
+        return [tag_of(b) for b in hir_json(out)["blockers"]]
+    # Blocker entries are joined as '\n\n  [k] <blocker>' (an adjudication directive's own
+    # '  [k] id=…' finding lines follow a single newline, so they are not entries).
+    return [tag_of(m) for m in re.findall(r"\n\n  \[\d+\] ([^\n]+)", out)]
+
+
+@dataclass
+class Obs:
+    out: str
+    outcome: str
+    tags: list
+    doc: dict
+    file_exists: bool
+    g_attempts: int
+    g_passes: int
+    g_last: object
+    advances: list = field(default_factory=list)
+    hirs: list = field(default_factory=list)
+    completes: list = field(default_factory=list)
+    digests: int = 0
+
+
+class Env:
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp = tmp_path
+        self.mp = monkeypatch
+        self.advances: list = []
+        self.hirs: list = []
+        self.completes: list = []
+        self.digests = 0
+
+    # ── state builders ──────────────────────────────────────────────────────────────
+    def session(self, *, depth="standard", profile="full", phase="exploit", scan_mode="pentest",
+                **fields) -> dict:
+        scan_session.start("https://example.com", depth=depth, scan_mode=scan_mode)
+        cur = scan_session.get()
+        cur.update({"model_profile": profile, "scan_phase": phase, "tools_called": ["nmap"],
+                    "gates": [], "deferred_gates": [], "skill_history": list(WORKED)})
+        cur.update(fields)
+        scan_session._flush()
+        return cur
+
+    def edit(self, **fields) -> dict:
+        cur = scan_session.get()
+        cur.update(fields)
+        scan_session._flush()
+        return cur
+
+    def findings(self, findings=(), diagrams=("graph TD; a-->b",), chains=()):
+        findings_mod.FINDINGS_FILE.write_text(json.dumps(
+            {"meta": {}, "findings": list(findings), "diagrams": list(diagrams),
+             "chains": list(chains)}))
+
+    def matrix(self, cells=(), endpoints=()):
+        cells = list(cells)
+        cov_mod.COVERAGE_FILE.write_text(json.dumps(
+            {"meta": {"total_cells": len(cells)}, "endpoints": list(endpoints),
+             "matrix": cells}))
+
+    def qa(self, alerts, updated_at="2020-01-01T00:00:00+00:00"):
+        (self.tmp / st._QA_STATE_FILENAME).write_text(json.dumps(
+            {"alerts": alerts, "updated_at": updated_at}))
+
+    def steer(self, msg, trigger="HUMAN_STEER", code="RESUME_REQUIRED"):
+        from core import steering as steering_mod
+        return steering_mod.steering_queue.add_directive(
+            code=code, trigger=trigger, message=msg, priority="high")
+
+    # ── the call under test ─────────────────────────────────────────────────────────
+    def run(self) -> Obs:
+        self.advances.clear()
+        self.hirs.clear()
+        self.completes.clear()
+        self.digests = 0
+        out = cmod._do_complete()
+        path = scan_session._SESSION_FILE
+        doc = json.loads(path.read_text()) if path.exists() else {}
+        return Obs(out=out, outcome=classify(out), tags=tags(out), doc=doc,
+                   file_exists=path.exists(), g_attempts=st._complete_attempts,
+                   g_passes=st._analysis_passes, g_last=st._last_blocker_count,
+                   advances=list(self.advances), hirs=list(self.hirs),
+                   completes=list(self.completes), digests=self.digests)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    for var in ("SMITH_OPERATOR_GATED_PHASES", "SMITH_OPERATOR_RESUME_ONLY", "SMITH_GRAPH_CROSSRUN"):
+        monkeypatch.delenv(var, raising=False)
+    from core import steering as steering_mod
+    monkeypatch.setattr(steering_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
+    monkeypatch.setattr(cg, "_QA_STATE_FILE", tmp_path / "qa_state.json")
+    monkeypatch.setattr(st, "_complete_attempts", 0)
+    monkeypatch.setattr(st, "_analysis_passes", 0)
+    monkeypatch.setattr(st, "_last_blocker_count", None)
+    monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
+    # The in-process tools set leaks across tests (it is unioned into _effective_tools).
+    saved_tools = set(st._session_tools_called)
+    st._session_tools_called.clear()
+    e = Env(tmp_path, monkeypatch)
+
+    real_adv = readiness.advance
+
+    def spy_adv(**kw):
+        e.advances.append(kw.get("max_steps", 1))
+        return real_adv(**kw)
+    monkeypatch.setattr(readiness, "advance", spy_adv)
+
+    real_hir = scan_session.trigger_intervention
+
+    def spy_hir(code, situation, tried, options):
+        e.hirs.append((code, list(options)))
+        return real_hir(code, situation, tried, options)
+    monkeypatch.setattr(scan_session, "trigger_intervention", spy_hir)
+
+    real_complete = scan_session.complete
+
+    def spy_complete(notes="", stop_reason=None, quality_gate=None):
+        e.completes.append({"notes": notes, "stop_reason": stop_reason,
+                            "quality_gate": quality_gate})
+        return real_complete(notes=notes, stop_reason=stop_reason, quality_gate=quality_gate)
+    monkeypatch.setattr(scan_session, "complete", spy_complete)
+
+    def spy_digest():
+        e.digests += 1
+    monkeypatch.setattr(cmod, "_schedule_digest_writeback_best_effort", spy_digest)
+    e.findings()
+    e.matrix([CLOSED_CELL])
+    yield e
+    scan_session._current = None
+    st._session_tools_called.clear()
+    st._session_tools_called.update(saved_tools)
+
+
+def high(fid="F-1", title="Information disclosure", **kw):
+    f = {"id": fid, "title": title, "severity": "high", "status": "confirmed",
+         "evidence": "proof", "reproduction": ["step"], "poc_files": ["pocs/x.http"],
+         "description": "d", "target": "https://example.com",
+         "escalation_leads": [{"lead": "pursued", "status": "done"}],
+         "adjudication": {"reproducible": False, "rationale": "reviewed",
+                          "original_severity": "high", "revised_severity": "high"}}
+    f.update(kw)
+    return f
+
+
+def cell(cid, itype="xss", status="pending", **kw):
+    c = {"id": cid, "endpoint_id": "e1", "param": "q", "param_type": "query",
+         "injection_type": itype, "status": status, "notes": ""}
+    c.update(kw)
+    return c
+
+
+# ── over ────────────────────────────────────────────────────────────────────────────────
+
+@row("KEEP")
+def test_over_no_session(env):
+    o = env.run()
+    assert o.outcome == "over" and not o.file_exists
+    assert o.advances == [] and o.hirs == [] and o.completes == []
+
+
+@row("KEEP")
+def test_over_terminal_status(env):
+    env.session(status="complete")
+    o = env.run()
+    assert o.outcome == "over"
+    assert o.doc["complete_attempts"] == 0 and o.g_attempts == 0
+    assert o.advances == [] and o.digests == 0
+
+
+@row("KEEP")
+def test_over_cleared_session_not_recreated(env):
+    env.session()
+    scan_session._SESSION_FILE.unlink()
+    o = env.run()
+    assert o.outcome == "over" and not o.file_exists
+
+
+# ── paused / non-running ────────────────────────────────────────────────────────────────
+
+@row("C6")
+def test_paused_standard_full_reruns_the_whole_flow(env):
+    """status=intervention_required is NOT short-circuited today: attempts count, the advance is a
+    no-op, readiness is EMPTY (so the phase blocker says nothing is owed) and the scan blocks."""
+    env.session(status="intervention_required",
+                intervention={"code": "HIR_FORCE_COMPLETE", "options": [], "resolution": None})
+    env.findings(diagrams=())
+    o = env.run()
+    assert o.outcome == "blocked"
+    assert o.tags == ["PHASE A NOT COMPLETE", "NO DIAGRAM"]
+    assert "nothing blocking is owed" in o.out
+    assert o.doc["complete_attempts"] == 1 and o.g_attempts == 1
+    assert o.advances == [2] and o.hirs == []
+
+
+@row("C2b")
+def test_finalize_on_non_running_scan_claims_complete(env):
+    """An unattended scan paused by a pending HIR whose state is saturated: lifecycle.complete is a
+    silent no-op (status != running) but the reply still says SCAN COMPLETE."""
+    env.session(phase="synthesis", status="intervention_required",
+                intervention={"code": "HIR_STALLED_DEPTH", "options": [], "resolution": None})
+    o = env.run()
+    assert o.outcome == "finalize"
+    assert o.completes == [{"notes": o.completes[0]["notes"], "stop_reason": "autonomous_saturated",
+                            "quality_gate": "passed"}]
+    assert o.doc["status"] == "intervention_required"     # the no-op
+    assert o.g_attempts == 0 and o.g_passes == 0
+
+
+# ── deep-pivot wall + surface nudge ─────────────────────────────────────────────────────
+
+SSRF_TEXT = "SSRF reached https://10.110.32.1:443/version and pod 10.150.0.158:5000 OPEN"
+
+
+@row("KEEP")   # H2/H4; attempts flip under C11, the thorough header under C14
+def test_danger_pending_hosts_deep_pivot_wall(env):
+    from core import pivot
+    env.session(depth="danger")
+    pivot.promote_internal_hosts(SSRF_TEXT)
+    st._complete_attempts = 0
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
+    assert o.out.startswith("complete BLOCKED — thorough scan requires 3 analysis passes")  # C14
+    assert o.advances == []
+    assert "skipped_surfaces" not in o.doc
+    assert o.doc["complete_attempts"] == 0 and o.g_attempts == 0                          # C11
+    assert o.doc.get("analysis_passes") in (None, 0) and o.g_passes == 0
+    assert o.hirs == []
+
+
+@row("KEEP")   # stale-count HIR on the wall flips under C3a/C11
+def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
+    from core import pivot
+    env.session(depth="danger")
+    pivot.promote_internal_hosts(SSRF_TEXT)
+    st._complete_attempts = st._MAX_COMPLETE_ATTEMPTS
+    o = env.run()
+    assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
+    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
+    assert o.g_attempts == st._MAX_COMPLETE_ATTEMPTS        # not incremented
+
+
+@row("KEEP")
+def test_nudge_once_then_proceed(env):
+    env.session(profile="medium", surface_coverage={"ai-redteam": {
+        "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}})
+    o1 = env.run()
+    assert o1.outcome == "blocked" and o1.tags == ["COVER UNCOVERED SURFACE"]
+    assert o1.advances == [] and o1.g_attempts == 0
+    assert o1.doc["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
+    assert o1.doc["surface_nudged"]
+    o2 = env.run()
+    assert "COVER UNCOVERED SURFACE" not in o2.out
+    assert o2.advances == [2]
+    assert o2.doc["surface_nudged"] == o1.doc["surface_nudged"]
+
+
+# ── thorough ────────────────────────────────────────────────────────────────────────────
+
+@row("KEEP")   # the brief's '/3' hard-code flips under C14
+def test_thorough_pass_1_and_2_of_3_full(env):
+    env.session(depth="thorough", tools_called=["kali"])
+    o1 = env.run()
+    assert o1.outcome == "thorough_pass" and o1.out.startswith("THOROUGH PASS 1/3")
+    assert o1.doc["analysis_passes"] == 1 and o1.g_passes == 1
+    assert o1.advances == [2] and o1.g_attempts == 0 and o1.doc["complete_attempts"] == 0
+    o2 = env.run()
+    assert o2.out.startswith("THOROUGH PASS 2/3") and o2.doc["analysis_passes"] == 2
+
+
+@row("KEEP")
+def test_thorough_medium_1_of_2(env):
+    """The condensed brief already numbers passes against the profile floor (m), so the '/3'
+    hard-code in the FULL briefs (where m == 3) is not observable on medium/small."""
+    env.session(depth="thorough", profile="medium", tools_called=["kali"])
+    o = env.run()
+    assert o.out.startswith("THOROUGH PASS 1/2")
+    assert "analysis pass 1/2" in o.out and "/3" not in o.out
+
+
+@row("KEEP")
+def test_thorough_reconciles_doc_passes(env):
+    env.session(depth="thorough", tools_called=["kali"], analysis_passes=1)
+    o = env.run()
+    assert o.out.startswith("THOROUGH PASS 2/3") and o.g_passes == 2
+
+
+@row("C2")
+def test_thorough_back_to_back_without_tool_calls_meets_the_floor(env):
+    env.session(depth="thorough", tools_called=["kali"])
+    invocations = len(scan_session.get().get("tool_invocations") or [])
+    outs = [env.run() for _ in range(3)]
+    assert [o.outcome for o in outs] == ["thorough_pass", "thorough_pass", "keep_working"]
+    assert outs[-1].doc["analysis_passes"] == 3
+    assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
+
+
+@row("C1")
+def test_thorough_post_floor_saturated_finalizes_past_quality_gates(env):
+    """An unadjudicated, PoC-less, evidence-less high finding never blocks a thorough run."""
+    env.session(depth="thorough", phase="synthesis", analysis_passes=2)
+    env.findings(findings=[high(adjudication=None, poc_files=[], evidence="",
+                                reproduction=None)], diagrams=())
+    o = env.run()
+    assert o.outcome == "finalize"
+    assert o.completes and o.completes[0]["quality_gate"] == "passed"
+    assert o.doc["status"] == "complete"
+
+
+# ── standard collected walls ────────────────────────────────────────────────────────────
+
+GATE = {"id": "graphql_coverage", "trigger": "graphql endpoint /graphql", "required_skills":
+        ["api-security"], "status": "pending", "satisfied_skills": []}
+
+
+@row("KEEP")
+def test_standard_full_wall_phase_a_in_collection_order(env):
+    env.session(tools_called=["nmap", "httpx"], gates=[dict(GATE)])
+    env.qa([{"code": "BULK_MARKING", "message": "m", "blocking": True, "urgency": "high"}])
+    env.findings(findings=[
+        high("F-1", poc_files=[], evidence="", adjudication=None,
+             escalation_leads=[{"lead": "try X", "status": "pending"}])], diagrams=())
+    o = env.run()
+    assert o.outcome == "blocked"
+    assert o.out.startswith("complete BLOCKED (attempt 1/4)")
+    assert o.tags == ["GATE [", "PHASE A NOT COMPLETE", "QA BLOCKER", "PENDING LEADS",
+                      "NO DIAGRAM", "NO SPIDER", "NO POC FILES", "FINDING QUALITY",
+                      "ADJUDICATION REQUIRED"]
+    assert o.doc["complete_attempts"] == 1 and o.g_attempts == 1
+    assert o.doc["scan_phase"] == "exploit" and o.advances == [2]
+    assert o.digests == 0
+
+
+@row("KEEP")
+def test_standard_full_wall_phase_b_coverage_family(env):
+    env.session(phase="coverage", tools_called=["nmap", "httpx", "spider"])
+    env.findings(findings=[high("F-1", title="SQL injection in q")])
+    env.matrix(cells=[
+        cell("c-open"),
+        cell("c-untooled", "sqli", "tested_clean"),
+        cell("c-na", "ssti", "not_applicable", notes="n/a"),
+        cell("c-skip", "cmdi", "skipped", notes="later"),
+    ], endpoints=[{"id": "e2", "method": "POST", "path": "/login"},
+                  {"id": "e1", "method": "GET", "path": "/s"}])
+    o = env.run()
+    assert o.outcome == "blocked"
+    assert o.tags == ["PHASE B NOT COMPLETE", "FINDINGS NOT MAPPED TO MATRIX", "INTEGRITY",
+                      "INTEGRITY", "INTEGRITY", "INTEGRITY", "INJECTION BREADTH",
+                      "UNDER-REGISTERED ENDPOINTS"]
+
+
+@row("KEEP")   # ordering of EMPTY AI / UNDER-REGISTERED / FINDINGS NOT MAPPED flips under C13
+def test_condensed_one_at_a_time(env):
+    env.session(profile="medium", phase="coverage", tools_called=["nmap", "garak"])
+    env.findings(findings=[high(poc_files=[])], diagrams=())
+    env.matrix(cells=[])
+    o = env.run()
+    assert o.outcome == "blocked"
+    assert o.out.startswith("complete BLOCKED — 3 blockers remain; fixing them ONE AT A TIME")
+    assert o.tags == ["NO POC FILES"]                 # EMPTY AI (default 5) loses the tie
+    assert o.g_last == 3
+
+
+@row("C3a")
+def test_condensed_refund_is_not_persisted(env):
+    env.session(profile="medium", phase="coverage", tools_called=["nmap", "garak"])
+    env.findings(findings=[high(poc_files=[])], diagrams=())
+    env.matrix(cells=[])
+    o1 = env.run()
+    assert o1.g_attempts == 1 and o1.doc["complete_attempts"] == 1 and o1.g_last == 3
+    env.findings(findings=[high(poc_files=[])])        # diagram filed → 2 blockers
+    o2 = env.run()
+    assert o2.g_last == 2
+    assert o2.g_attempts == 1                          # refunded in memory
+    assert o2.doc["complete_attempts"] == 2            # …but the doc keeps the pre-refund value
+
+
+@row("C3b")
+def test_fourth_attempt_escalates_with_colon_stored_options(env):
+    env.session()
+    env.findings(diagrams=())
+    st._complete_attempts = 3
+    o = env.run()
+    assert o.outcome == "escalate" and o.g_attempts == 4
+    assert o.tags == ["NO DIAGRAM"]
+    code, stored = o.hirs[0]
+    assert code == "HIR_FORCE_COMPLETE"
+    assert [s.split(":")[0] for s in stored] == ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE",
+                                                 "ACCEPT_PARTIAL"]
+    assert all(": " in s and " — " not in s for s in stored)
+    shown = hir_json(o.out)["options"]
+    assert all(" — " in s for s in shown)
+    assert o.doc["status"] == "intervention_required"
+    assert o.doc["intervention"]["options"] == stored
+
+
+@row("C3a")
+def test_hir_resolved_by_direct_doc_edit_refires_immediately(env):
+    """runs_routes resolves by editing the doc (no resolve_intervention): the worker's global stays
+    >= 4, so the very next complete() re-fires HIR_FORCE_COMPLETE."""
+    env.session()
+    env.findings(diagrams=())
+    st._complete_attempts = 3
+    env.run()
+    doc = json.loads(scan_session._SESSION_FILE.read_text())
+    iv = dict(doc["intervention"], resolved_at="now",
+              resolution={"choice": "CONTINUE", "message": "go"})
+    doc.setdefault("intervention_history", []).append(iv)
+    doc["intervention"] = None
+    doc["status"] = "running"
+    scan_session._SESSION_FILE.write_text(json.dumps(doc))
+    o = env.run()
+    assert o.outcome == "escalate" and o.g_attempts == 5
+    assert o.doc["complete_attempts"] == 5
+
+
+@row("C7")
+def test_benchmark_fourth_attempt_waits_on_a_human(env):
+    env.session(scan_mode="benchmark")
+    env.findings(diagrams=())
+    st._complete_attempts = 3
+    o = env.run()
+    assert o.outcome == "escalate"
+    assert o.doc["status"] == "intervention_required"
+    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
+
+
+@row("C5")
+def test_stale_qa_and_phantom_composition_block(env):
+    env.session(profile="medium", phase="synthesis")
+    env.qa([{"code": "COMPOSITION_UNATTEMPTED", "message": "chain F-9 -> F-10",
+             "blocking": True, "urgency": "high"}])
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["QA BLOCKER"]
+    assert o.completes == []
+
+
+@row("C8")
+def test_documented_skip_reason_still_blocks(env):
+    env.session(phase="coverage", profile="medium")
+    env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="needs creds",
+                                        skip_reason="needs_credentials")])
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["INTEGRITY"]
+
+
+# ── clean keep-working / idle ───────────────────────────────────────────────────────────
+
+@row("KEEP")   # the unflushed attempts reset flips (persisted) under C3a
+def test_clean_keep_working_in_each_phase(env):
+    env.session(profile="medium", skill_history=[])          # A: hunt not started
+    oa = env.run()
+    assert oa.outcome == "keep_working" and "Phase A" in oa.out
+    assert oa.g_attempts == 0 and oa.doc["complete_attempts"] == 1     # C3a
+    assert oa.digests == 1 and oa.completes == []
+
+    env.edit(scan_phase="coverage", skill_history=list(WORKED))
+    env.matrix(cells=[cell("c-open")])
+    ob = env.run()
+    assert ob.outcome == "keep_working" and "Phase B still owes:" in ob.out
+
+    env.edit(scan_phase="synthesis")
+    env.matrix(cells=[CLOSED_CELL])
+    env.findings(findings=[high(escalation_leads=[])])       # residue: high unpursued in A
+    oc = env.run()
+    assert oc.outcome == "keep_working" and "Phase C" in oc.out
+
+
+@row("C10b")
+def test_idle_keep_working_loop_on_empty_matrix_codebase_only(env):
+    env.session(profile="medium", phase="coverage", tools_called=["semgrep"])
+    env.matrix(cells=[])
+    outs = [env.run() for _ in range(4)]
+    assert [o.outcome for o in outs] == ["keep_working"] * 4
+    assert all(o.hirs == [] for o in outs)
+
+
+# ── finalize / hold ─────────────────────────────────────────────────────────────────────
+
+@row("KEEP")
+def test_saturated_unattended_finalizes(env):
+    env.session()
+    o = env.run()
+    assert o.outcome == "finalize"
+    assert o.doc["scan_phase"] == "synthesis" and o.advances == [2]
+    assert o.completes[0]["stop_reason"] == "autonomous_saturated"
+    assert o.completes[0]["quality_gate"] == "passed"
+    assert o.doc["status"] == "complete"
+    assert o.g_attempts == 0 and o.g_passes == 0
+    assert o.digests == 2               # the clean-complete digest + the finalize digest
+
+
+@row("KEEP")
+def test_attended_hold_signoff_cycle(env, monkeypatch):
+    monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+    env.session()
+    o1 = env.run()
+    assert o1.outcome == "hold" and o1.completes == []
+    assert [h[0] for h in o1.hirs] == ["HIR_COMPLETION_SIGNOFF"]
+    assert [s.split(" — ")[0] for s in o1.hirs[0][1]] == ["COMPLETE", "KEEP_GOING"]
+    assert o1.doc["status"] == "intervention_required"
+    o2 = env.run()                                   # paused: idempotent, no second HIR
+    assert o2.outcome == "hold" and o2.hirs == []
+    scan_session.resolve_intervention("KEEP_GOING — resume")
+    o3 = env.run()
+    assert o3.outcome == "hold" and [h[0] for h in o3.hirs] == ["HIR_COMPLETION_SIGNOFF"]
+    scan_session.resolve_intervention("COMPLETE — finalize the scan")
+    o4 = env.run()
+    assert o4.outcome == "finalize" and o4.doc["status"] == "complete"
+
+
+@row("KEEP")
+def test_benchmark_never_held(env, monkeypatch):
+    monkeypatch.setenv("SMITH_OPERATOR_RESUME_ONLY", "1")
+    env.session(scan_mode="benchmark")
+    o = env.run()
+    assert o.outcome == "finalize" and o.doc["status"] == "complete"
+
+
+# ── gating rules ────────────────────────────────────────────────────────────────────────
+
+@row("KEEP")   # the operator-only discharge label lands under C9
+def test_operator_gated_phase_a_blocks_with_nothing_owed(env):
+    env.session(operator_gated=True)
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["PHASE A NOT COMPLETE"]
+    assert "nothing blocking is owed" in o.out
+    assert o.doc["scan_phase"] == "exploit" and o.doc["phase_advice"] == "coverage"
+
+
+@row("KEEP")
+def test_ctf_exemptions(env):
+    env.session(ctf=True, skill_history=[], tools_called=["nmap", "httpx", "spider"])
+    oa = env.run()                                    # Phase A owes the hunt: no PHASE blocker
+    assert oa.outcome == "keep_working"
+    env.edit(scan_phase="coverage", skill_history=list(WORKED))
+    env.matrix(cells=[])
+    ob = env.run()                                    # empty matrix + web tools: no EMPTY MATRIX
+    assert ob.outcome == "keep_working"
+
+
+@row("KEEP")
+def test_phase_a_skips_coverage_and_integrity(env):
+    env.session(profile="medium", skill_history=[])
+    env.matrix(cells=[cell("c-untooled", "sqli", "tested_clean"),
+                      cell("c-skip", "sqli", "skipped", notes="later")])
+    o = env.run()
+    assert o.outcome == "keep_working"
+    assert "INTEGRITY" not in o.out
+
+
+@row("KEEP")
+def test_a_to_c_in_one_call_before_the_blockers(env):
+    env.session()
+    env.findings(diagrams=())
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["NO DIAGRAM"]
+    assert o.doc["scan_phase"] == "synthesis" and o.advances == [2]
+
+
+# ── steering / notes / dispatcher ───────────────────────────────────────────────────────
+
+@row("C14")
+def test_keep_working_steering_marks_only_the_first(env):
+    from core import steering as steering_mod
+    env.session(profile="medium", skill_history=[])
+    env.steer("first", trigger="QA", code="RESUME_TESTING")
+    env.steer("second", trigger="QA", code="COMPOSE_REQUIRED")
+    o = env.run()
+    assert o.outcome == "keep_working"
+    assert "PENDING HUMAN INSTRUCTIONS" in o.out and "first" in o.out and "second" in o.out
+    pending = [d.message for d in steering_mod.steering_queue.get_pending()]
+    assert pending == ["second"]
+
+
+@row("KEEP")
+def test_blocked_steering_marks_all(env):
+    from core import steering as steering_mod
+    env.session()
+    env.findings(diagrams=())
+    env.steer("reply please")
+    env.steer("other", trigger="QA", code="COMPOSE_REQUIRED")
+    o = env.run()
+    assert o.outcome == "blocked" and "HUMAN MESSAGE" in o.out and "qa_reply" in o.out
+    assert steering_mod.steering_queue.get_pending() == []
+
+
+@row("C15")
+def test_notes_are_ignored(env):
+    import inspect
+    assert list(inspect.signature(cmod._do_complete).parameters) == []
+    env.session()
+    o = env.run()
+    assert o.outcome == "finalize"
+    assert o.completes[0]["notes"].startswith("autonomous completion")
+
+
+@row("C12")
+async def test_dispatcher_autocloses_before_the_terminal_check(env, monkeypatch):
+    calls = []
+
+    async def fake_autoclose():
+        calls.append(scan_session.get()["status"] if scan_session.get() else None)
+    monkeypatch.setattr(st, "_autoclose_crosscutting_best_effort", fake_autoclose)
+    env.session(status="complete")
+    out = await st._dispatch_async_action("complete", {"notes": "operator notes"})
+    assert out.startswith("SCAN IS OVER")
+    assert calls == ["complete"]           # ran on a finished scan

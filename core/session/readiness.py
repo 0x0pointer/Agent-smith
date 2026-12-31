@@ -214,6 +214,24 @@ class Readiness:
         return rest[0] if rest else None
 
 
+def owed_skills_by_gate(r: Readiness, *, include_deferred: bool = False,
+                        advisory_only: bool = False) -> dict[str, list[str]]:
+    """The ``skill_owed`` obligations grouped as ``{gate_id: sorted skills}`` (advisory ones
+    included — a weak profile's GATE blocker still names them). Deferred gates are left out unless
+    ``include_deferred`` (presentation only: deferral never discharges an obligation).
+    ``advisory_only`` keeps just the non-blocking items (the blocking ones are already rendered as
+    residue on a later-phase surface). A grouping of the obligations, never a re-derivation."""
+    out: dict[str, set] = {}
+    for o in r.owed(kind="skill_owed", blocking_only=False):
+        if advisory_only and o.blocking:
+            continue
+        labels = {e.label: e.value for e in o.evidence}
+        if "deferred" in labels and not include_deferred:
+            continue
+        out.setdefault(str(labels.get("gate", "")), set()).add(str(labels.get("skill", "")))
+    return {gid: sorted(skills) for gid, skills in out.items()}
+
+
 # ── inputs ───────────────────────────────────────────────────────────────────────────────
 
 def snapshot() -> Snapshot:

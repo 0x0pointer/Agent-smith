@@ -63,26 +63,12 @@ def _pending_steer_block() -> str:
 #  - PHASE B NOT COMPLETE (2) / COVER UNCOVERED SURFACE (2): both are "drain the
 #    remaining coverage" — the same tier as EMPTY/LOW COVERAGE.
 # Without these entries they defaulted to 5 and tied with NO POC FILES.
-_BLOCKER_PRIORITY = (
-    ("QA BLOCKER", 0),
-    ("GATE [", 1),
-    ("DEEP-PIVOT", 1),
-    ("PHASE A NOT COMPLETE", 1),
-    ("PHASE B NOT COMPLETE", 2),
-    ("COVER UNCOVERED SURFACE", 2),
-    ("EMPTY COVERAGE MATRIX", 2),
-    ("LOW COVERAGE", 2),
-    ("INJECTION BREADTH", 3),
-    ("INTEGRITY", 3),
-    ("ADJUDICATION REQUIRED", 4),
-    ("NO POC FILES", 5),
-    ("FINDING QUALITY", 5),
-    ("PENDING LEADS", 6),
-    ("NO SPIDER", 7),
-    ("NO DIAGRAM", 8),
-    ("ITERATION GATE", 9),
-    ("WHITEBOX ITERATION GATE", 9),
-)
+# Generated from core.session.completion.BLOCKER_SPEC (the ONE tag + priority table) in the
+# legacy order, so the tuple is identical to the pre-refactor literal (pinned by
+# tests/test_completion_types.py). Tags without an entry keep the default 5.
+from core.session.completion import legacy_priority_table as _legacy_priority_table  # noqa: E402
+
+_BLOCKER_PRIORITY = _legacy_priority_table()
 
 
 def _blocker_priority(b: str) -> int:

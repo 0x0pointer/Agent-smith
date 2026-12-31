@@ -1,6 +1,10 @@
 """Coverage-completeness completion gates (floor + findings-mapped)."""
 import mcp_server.session_tools as _st
+from core.session import completion_gates as _rows
 from .integrity_gates import _integrity_blockers
+
+# S2 (completion verdict): the findings-mapped / empty-matrix / under-registered gates are STRING
+# SHIMS over the typed rows in core.session.completion_gates (same wording, same signatures).
 
 
 # DEPTH-PRIMACY (2026-12-21): the coverage-% FLOOR no longer blocks completion, on ANY
@@ -70,21 +74,10 @@ def _rich_exploitation(data: dict | None) -> bool:
     return len(live) >= 8 or hi_crit >= 3
 
 
-# Endpoint-default / cross-cutting cell types — closed by Phase 0 auto-close, NOT
-# by the model mapping its exploitation findings. Excluded when checking that
-# injection findings are reflected in the matrix.
-_CROSSCUTTING_CELL_TYPES = {
-    "cors", "csrf", "security_headers", "cache",
-    "rate_limit", "method_tampering", "jwt", "race", "bfla",
-}
-# Keywords that mark a finding as an injection-class exploit — one that SHOULD be
-# reflected as a vulnerable injection cell in the matrix.
-_INJECTION_FINDING_KEYWORDS = (
-    "sql inject", "sqli", "xss", "cross-site script", "ssti", "template inject",
-    "command inject", "cmdi", "os command", "ssrf", "server-side request",
-    "traversal", "path travers", "lfi", "rfi", "idor", "insecure direct object",
-    "mass assign", "prototype pollut", "xxe", "nosql", "injection",
-)
+# Endpoint-default / cross-cutting cell types and the injection-finding keywords — the SAME
+# objects the typed row uses (core.session.completion_gates).
+_CROSSCUTTING_CELL_TYPES = _rows.CROSSCUTTING_CELL_TYPES
+_INJECTION_FINDING_KEYWORDS = _rows.INJECTION_FINDING_KEYWORDS
 
 
 def _findings_mapped_blocker(cov: dict, data: dict | None) -> str | None:
@@ -97,31 +90,7 @@ def _findings_mapped_blocker(cov: dict, data: dict | None) -> str | None:
     finding) and does NOT re-create the grind stall — it asks only that the
     findings be mapped, not that every cell be tested.
     """
-    findings = [f for f in (data or {}).get("findings", []) if f.get("status") != "false_positive"]
-    inj_findings = [
-        f for f in findings
-        if f.get("severity") in ("high", "critical")
-        and any(k in (f.get("title", "") + " " + f.get("description", "")).lower()
-                for k in _INJECTION_FINDING_KEYWORDS)
-    ]
-    if not inj_findings:
-        return None
-    vuln_inj_cells = [
-        c for c in cov.get("matrix", [])
-        if c.get("status") == "vulnerable"
-        and c.get("injection_type") not in _CROSSCUTTING_CELL_TYPES
-    ]
-    if len(vuln_inj_cells) >= len(inj_findings):
-        return None
-    return (
-        f"FINDINGS NOT MAPPED TO MATRIX: {len(inj_findings)} confirmed injection finding(s) "
-        f"(SQLi/XSS/SSTI/…) but only {len(vuln_inj_cells)} injection cell(s) marked vulnerable. "
-        "The matrix must reflect what you exploited. For each injection finding, close its cell — "
-        "find it with report(action='coverage', data={type:'list', injection_type:'sqli'}), then "
-        "report(action='coverage', data={type:'tested', cell_id:'<id>', status:'vulnerable', "
-        "finding_id:'<finding id>', artifact_id:'<proof>'}). Required even for a findings-rich "
-        "scan — don't complete with your exploits unrecorded in the matrix."
-    )
+    return _rows._first(_rows.findings_unmapped_rows(cov, data))
 
 
 def _completeness_blockers(cov: dict, data: dict | None) -> list[str]:
@@ -166,26 +135,8 @@ def _coverage_blockers(cov: dict, data: dict | None = None, ctf_mode: bool = Fal
     web_work_done = any(t in _st._effective_tools() for t in ("httpx", "spider", "ffuf", "nuclei"))
     ai_work_done = any(t in _st._effective_tools() for t in ("garak", "transform"))
     if total == 0:
-        if not ctf_mode and web_work_done:
-            blockers.append(
-                "EMPTY COVERAGE MATRIX: web tools were run (httpx/spider/ffuf/nuclei) "
-                "but no endpoints were registered. For non-CTF pentests you MUST register "
-                "every discovered endpoint with report(action='coverage', data={'type': 'endpoint', "
-                "'path': '/...', 'method': 'GET', 'params': [...], 'discovered_by': 'spider'}). "
-                "The matrix is the audit trail of what was tested — without it, coverage gaps "
-                "are invisible and re-spider can't deduplicate. See /web-exploit Phase 1 for the "
-                "full registration pattern."
-            )
-        elif not ctf_mode and ai_work_done:
-            blockers.append(
-                "EMPTY AI COVERAGE MATRIX: AI red-team work happened "
-                "(garak and/or the transform() payload tool) but no LLM/MCP endpoint was registered. "
-                "Register the chat/LLM (or MCP) endpoint so each OWASP LLM/MCP category becomes a "
-                "closable cell: report(action='coverage', data={'type':'endpoint', 'path':'/...', "
-                "'method':'POST', 'params':[{'name':'message','type':'llm_prompt'}], "
-                "'discovered_by':'ai-redteam'}). For MCP tools add params with type 'mcp_tool_arg'. "
-                "Then close each category cell with the scan's artifact_id. See /ai-redteam Phase 0."
-            )
+        blockers.extend(b.legacy_text for b in _rows.empty_matrix_rows(
+            ctf=bool(ctf_mode), web_work=web_work_done, ai_work=ai_work_done))
         return blockers
 
     # skipped cells do NOT count toward coverage — they are deferrals, not evidence.
@@ -219,21 +170,4 @@ def _underregistered_endpoints_blocker(cov: dict, coverage_enforced: bool) -> st
     method with no body params is almost always an under-registration (the params were
     dropped at registration), unlike a static GET page which legitimately has none — so
     this stays high-precision. Advisory: follows enforce_coverage, never deadlocks local."""
-    if not coverage_enforced:
-        return None
-    have_param_cells = {c.get("endpoint_id") for c in cov.get("matrix", [])
-                        if c.get("param_type") != "endpoint" and c.get("param") != "_endpoint"}
-    write_methods = {"POST", "PUT", "PATCH"}
-    under = [ep for ep in cov.get("endpoints", [])
-             if ep.get("method", "").upper() in write_methods and ep.get("id") not in have_param_cells]
-    if not under:
-        return None
-    sample = "; ".join(f"{ep.get('method')} {ep.get('path')}" for ep in under[:5])
-    more = f" (+{len(under) - 5} more)" if len(under) > 5 else ""
-    return (
-        f"UNDER-REGISTERED ENDPOINTS: {len(under)} write endpoint(s) (POST/PUT/PATCH) were "
-        f"registered with NO params, so they have zero per-parameter injection cells — only the "
-        f"generic cross-cutting checks. Re-register each with its body/query params so the "
-        f"injection types fan out (report(action='coverage', data={{'type':'endpoint', ...}})): "
-        f"{sample}{more}."
-    )
+    return _rows._first(_rows.underregistered_rows(cov, coverage_enforced))

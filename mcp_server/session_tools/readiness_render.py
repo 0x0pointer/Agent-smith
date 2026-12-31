@@ -21,6 +21,7 @@ from __future__ import annotations
 from core.prompt_fence import fence as _fence
 from core.session import phases as _ph
 from core.session.readiness import FAIL_CLOSED_FAMILIES, Obligation, Readiness
+from core.session.readiness import owed_skills_by_gate as _owed_skills_by_gate
 
 PHASE_A_TAG = "PHASE A NOT COMPLETE"
 PHASE_B_TAG = "PHASE B NOT COMPLETE"
@@ -76,22 +77,9 @@ def obligation_line(o: Obligation) -> str:
     return f"{o.why}{mid} — discharged by: {o.discharged_by}"
 
 
-def owed_skills_by_gate(r: Readiness, *, include_deferred: bool = False,
-                        advisory_only: bool = False) -> dict[str, list[str]]:
-    """The ``skill_owed`` obligations grouped as ``{gate_id: sorted skills}`` (advisory ones
-    included — a weak profile's GATE blocker still names them). Deferred gates are left out unless
-    ``include_deferred`` (presentation only: deferral never discharges an obligation).
-    ``advisory_only`` keeps just the non-blocking items (the blocking ones are already rendered as
-    residue on a later-phase surface). A grouping of the obligations, never a re-derivation."""
-    out: dict[str, set] = {}
-    for o in r.owed(kind="skill_owed", blocking_only=False):
-        if advisory_only and o.blocking:
-            continue
-        labels = {e.label: e.value for e in o.evidence}
-        if "deferred" in labels and not include_deferred:
-            continue
-        out.setdefault(str(labels.get("gate", "")), set()).add(str(labels.get("skill", "")))
-    return {gid: sorted(skills) for gid, skills in out.items()}
+# The grouping is a pure read of the obligations; it lives in core (the completion gate rows use
+# it too) and is re-exported here under its historical name.
+owed_skills_by_gate = _owed_skills_by_gate
 
 
 # ── lists ────────────────────────────────────────────────────────────────────────────────

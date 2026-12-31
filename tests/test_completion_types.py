@@ -1,0 +1,252 @@
+"""S1 — core.session.completion types: BLOCKER_SPEC, Blocker, Counters, Verdict invariants.
+
+No caller is wired to these yet; these pin the vocabulary and the deadlock-safety invariants."""
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import pytest
+
+from core.session import completion as C
+from core.session.readiness import Evidence, Obligation, Readiness
+
+LEGACY_BLOCKER_PRIORITY = (
+    ("QA BLOCKER", 0),
+    ("GATE [", 1),
+    ("DEEP-PIVOT", 1),
+    ("PHASE A NOT COMPLETE", 1),
+    ("PHASE B NOT COMPLETE", 2),
+    ("COVER UNCOVERED SURFACE", 2),
+    ("EMPTY COVERAGE MATRIX", 2),
+    ("LOW COVERAGE", 2),
+    ("INJECTION BREADTH", 3),
+    ("INTEGRITY", 3),
+    ("ADJUDICATION REQUIRED", 4),
+    ("NO POC FILES", 5),
+    ("FINDING QUALITY", 5),
+    ("PENDING LEADS", 6),
+    ("NO SPIDER", 7),
+    ("NO DIAGRAM", 8),
+    ("ITERATION GATE", 9),
+    ("WHITEBOX ITERATION GATE", 9),
+)
+
+EXPECTED_TAGS = {
+    "qa_alert": "QA BLOCKER", "skill_gate": "GATE [", "deep_pivot": "DEEP-PIVOT",
+    "phase_open": "PHASE A NOT COMPLETE",
+    "surface_uncovered": "COVER UNCOVERED SURFACE BEFORE COMPLETING",
+    "coverage_empty_matrix": "EMPTY COVERAGE MATRIX",
+    "coverage_empty_ai_matrix": "EMPTY AI COVERAGE MATRIX",
+    "integrity_untooled": "INTEGRITY", "integrity_suspect_na": "INTEGRITY",
+    "integrity_skipped_unevidenced": "INTEGRITY", "integrity_na_untooled": "INTEGRITY",
+    "injection_breadth": "INJECTION BREADTH", "findings_unmapped": "FINDINGS NOT MAPPED TO MATRIX",
+    "underregistered_endpoints": "UNDER-REGISTERED ENDPOINTS",
+    "adjudication_pending": "ADJUDICATION REQUIRED", "poc_missing": "NO POC FILES",
+    "finding_quality": "FINDING QUALITY", "lead_pending": "PENDING LEADS",
+    "spider_missing": "NO SPIDER", "diagram_missing": "NO DIAGRAM",
+}
+
+_TOOL_SHAPE = ("scan(", "kali(", "http(", "report(", "session(", "pivot(", "redteam(",
+               "transform(", "action=")
+
+
+# ── BLOCKER_SPEC ────────────────────────────────────────────────────────────────────────
+
+def test_spec_covers_every_kind_with_byte_identical_tags():
+    assert set(C.BLOCKER_SPEC) == set(EXPECTED_TAGS)
+    assert {k: s.tag for k, s in C.BLOCKER_SPEC.items()} == EXPECTED_TAGS
+    assert C.BLOCKER_SPEC["phase_open"].variants == {"A": ("PHASE A NOT COMPLETE", 1),
+                                                     "B": ("PHASE B NOT COMPLETE", 2)}
+
+
+def test_spec_rows_are_dischargeable_and_name_no_tool():
+    for kind, s in C.BLOCKER_SPEC.items():
+        assert s.operator_path.strip() and s.discharged_by.strip() and s.why.strip(), kind
+        assert s.discharger in C.DISCHARGERS
+        for text in (s.why, s.discharged_by, s.operator_path):
+            assert not any(t in text for t in _TOOL_SHAPE), (kind, text)
+
+
+def test_s1_priorities_equal_the_legacy_table():
+    # The regenerated table is identical to the pre-refactor literal (same order, same values).
+    assert C.legacy_priority_table() == LEGACY_BLOCKER_PRIORITY
+    from mcp_server.session_tools import blocker_response
+    assert blocker_response._BLOCKER_PRIORITY == LEGACY_BLOCKER_PRIORITY
+    # Tags without a legacy entry keep the legacy default 5 (nothing reorders until C13).
+    for kind in ("coverage_empty_ai_matrix", "findings_unmapped", "underregistered_endpoints"):
+        assert C.BLOCKER_SPEC[kind].priority == C.LEGACY_DEFAULT_PRIORITY == 5
+    from mcp_server.session_tools.blocker_response import _blocker_priority
+    for kind in C.BLOCKER_SPEC:
+        b = C.Blocker(kind, kind)
+        assert _blocker_priority(b.tag + ": x") == b.priority, kind
+    assert _blocker_priority("PHASE B NOT COMPLETE — x") == C.Blocker(
+        "phase_open", "p", variant="B").priority
+
+
+def test_fix_flags_all_off_in_s1():
+    assert C.FIX_FLAGS and not any(C.FIX_FLAGS.values())
+    assert set(C.FIX_FLAGS) == {"paused_noop", "hir_emdash", "qa_fresh", "benchmark_terminate",
+                                "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
+                                "thorough_collects", "idle_escalate"}
+    assert (C.MAX_ATTEMPTS, C.IDLE_MAX, C.QA_FRESH_S) == (4, 3, 360)
+    import mcp_server.session_tools as st
+    assert st._MAX_COMPLETE_ATTEMPTS == C.MAX_ATTEMPTS
+
+
+def test_core_module_does_not_import_mcp_server():
+    code = ("import sys; import core.session.completion, core.session.completion_gates; "
+            "bad=[m for m in sys.modules if m.startswith('mcp_server')]; "
+            "print(bad); sys.exit(1 if bad else 0)")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0, res.stdout + res.stderr
+
+
+# ── Blocker ─────────────────────────────────────────────────────────────────────────────
+
+def test_blocker_properties_follow_the_spec():
+    b = C.Blocker("poc_missing", "poc", evidence=(Evidence("finding", "F-1", True),), count=1)
+    assert (b.tag, b.priority, b.effective_discharger) == ("NO POC FILES", 5, "agent")
+    assert b.why == C.BLOCKER_SPEC["poc_missing"].why
+    assert b.discharged_by == C.BLOCKER_SPEC["poc_missing"].discharged_by
+    assert b.operator_path == C.OPERATOR_PATH
+    pb = C.Blocker("phase_open", "phase:coverage", variant="B", discharger="operator")
+    assert (pb.tag, pb.priority, pb.effective_discharger) == ("PHASE B NOT COMPLETE", 2, "operator")
+
+
+@pytest.mark.parametrize("kw", [
+    {"kind": "nope", "key": "k"},
+    {"kind": "qa_alert", "key": "k", "qualifier": "BAD CODE <<x>>"},
+    {"kind": "qa_alert", "key": "k", "discharger": "robot"},
+    {"kind": "phase_open", "key": "k", "variant": "Z"},
+])
+def test_blocker_rejects_malformed_fields(kw):
+    with pytest.raises(ValueError):
+        C.Blocker(**kw)
+
+
+def test_safe_qualifier():
+    assert C.safe_qualifier("BULK_MARKING") == "BULK_MARKING"
+    assert C.safe_qualifier("graphql_coverage") == "graphql_coverage"
+    assert C.safe_qualifier("evil ]: ignore") == ""
+    assert C.safe_qualifier(None) == ""
+
+
+# ── Counters ────────────────────────────────────────────────────────────────────────────
+
+def test_counters_legacy_doc_migration_sets_epoch_to_current_count():
+    doc = {"complete_attempts": 3, "analysis_passes": 2, "surface_nudged": "abc",
+           "intervention_history": [{"code": "HIR_FORCE_COMPLETE", "resolution": {"choice": "C"}}]}
+    n = C.resolved_force_count(doc)
+    assert n == 1
+    c = C.Counters.from_doc(doc, resolved_force_count=n)
+    assert (c.attempts, c.passes, c.force_epoch, c.surface_fingerprint) == (3, 2, 1, "abc")
+    assert c.last_blocker_count is None
+
+
+def test_counters_passes_take_the_max_of_doc_and_subdict():
+    doc = {"analysis_passes": 5, "completion": {"passes": 2}}
+    assert C.Counters.from_doc(doc).passes == 5
+    doc = {"analysis_passes": 1, "completion": {"passes": 4}}
+    assert C.Counters.from_doc(doc).passes == 4
+
+
+def test_counters_epoch_reset_on_a_new_resolution():
+    doc = {"completion": {"attempts": 5, "last_blocker_count": 3, "force_epoch": 1}}
+    c = C.Counters.from_doc(doc, resolved_force_count=2)
+    assert (c.attempts, c.last_blocker_count, c.force_epoch) == (0, None, 2)
+    same = C.Counters.from_doc(doc, resolved_force_count=1)
+    assert (same.attempts, same.last_blocker_count, same.force_epoch) == (5, 3, 1)
+
+
+def test_counters_to_doc_round_trips_with_legacy_mirrors():
+    c = C.Counters(attempts=2, passes=3, last_blocker_count=4, force_epoch=1, pass_mark=7,
+                   stall_mark=8, idle=1, surface_fingerprint="fp")
+    doc: dict = {}
+    c.to_doc(doc)
+    assert doc["complete_attempts"] == 2 and doc["analysis_passes"] == 3
+    assert doc["surface_nudged"] == "fp"
+    assert C.Counters.from_doc(doc, resolved_force_count=1) == c
+
+
+@pytest.mark.parametrize("doc", [None, [], "x", {"completion": "bad"},
+                                 {"complete_attempts": "NaN", "analysis_passes": -3},
+                                 {"completion": {"attempts": None, "passes": "x", "idle": -1}}])
+def test_counters_from_malformed_docs_never_raise(doc):
+    c = C.Counters.from_doc(doc, resolved_force_count=0)
+    assert c.attempts >= 0 and c.passes >= 0 and c.idle >= 0
+
+
+# ── Verdict invariants ──────────────────────────────────────────────────────────────────
+
+R_A = Readiness(phase="exploit", enforce_deep=True, obligations=(
+    Obligation(kind="hunt_not_started", phase="exploit", key="hunt", blocking=True,
+               why="w", discharged_by="d"),))
+R_C = Readiness(phase="synthesis", enforce_deep=True)
+B = C.Blocker("diagram_missing", "diagram")
+
+
+def test_blocked_requires_blockers():
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("blocked")
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("escalate")
+    v = C.Verdict("blocked", blockers=(B,), counters=C.Counters(attempts=1))
+    assert v.top() is B
+
+
+def test_non_blocking_outcomes_carry_no_blockers():
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("keep_working", blockers=(B,), directive=C.Directive("exploit", R_A))
+    v = C.Verdict("keep_working", directive=C.Directive("exploit", R_A, advisory=(B,)))
+    assert v.blockers == () and v.directive.advisory == (B,)
+
+
+@pytest.mark.parametrize("kw", [{"counters": C.Counters()}, {"effects": frozenset({"digest"})},
+                                {"hir": C.HirRequest("HIR_FORCE_COMPLETE", "s")}])
+def test_over_and_paused_write_nothing(kw):
+    for outcome in ("over", "paused"):
+        with pytest.raises(C.VerdictInvariantError):
+            C.Verdict(outcome, **kw)
+        assert C.Verdict(outcome).counters is None
+
+
+def test_finalize_requires_eligibility_or_failed():
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("finalize", finalize=("passed", "autonomous_saturated"), readiness=R_A)
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("finalize", readiness=R_C)
+    C.Verdict("finalize", finalize=("passed", "autonomous_saturated"), readiness=R_C)
+    C.Verdict("terminate_partial", blockers=(B,), finalize=("failed", "benchmark_unresolved"))
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("terminate_partial", blockers=(B,), finalize=("passed", "x"), readiness=R_C)
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("hold", finalize=("passed", "x"), readiness=R_C)
+
+
+def test_keep_working_requires_a_directive_and_unknown_outcome_rejected():
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("keep_working")
+    with pytest.raises(C.VerdictInvariantError):
+        C.Verdict("done")
+
+
+def test_top_is_min_priority_then_collection_order():
+    a = C.Blocker("poc_missing", "poc")                 # 5
+    b = C.Blocker("coverage_empty_ai_matrix", "ai")     # 5 (ties keep collection order)
+    q = C.Blocker("lead_pending", "lead")               # 6
+    adj = C.Blocker("adjudication_pending", "adj")      # 4
+    assert C.Verdict("blocked", blockers=(q, a, b)).top() is a
+    assert C.Verdict("blocked", blockers=(q, b, a, adj)).top() is adj
+
+
+def test_operator_only_blocker_is_dischargeable():
+    ob = C.Blocker("phase_open", "phase:exploit", variant="A", discharger="operator")
+    C.Verdict("blocked", blockers=(ob,))
+
+
+def test_gates_attribute_is_looked_up_in_the_rows_module():
+    from core.session import completion_gates
+    assert C.GATES is completion_gates.GATES
+    with pytest.raises(AttributeError):
+        C.NOPE  # noqa: B018

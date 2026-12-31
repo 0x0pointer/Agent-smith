@@ -6,6 +6,13 @@ from core import paths as _paths
 from core import session as scan_session
 
 import mcp_server.session_tools as _st
+from core.session import completion_gates as _rows
+from core.session.completion import QaAlert as _QaAlert
+
+# S2 (completion verdict): every leaf below is a STRING SHIM over the typed rows in
+# core.session.completion_gates — ``[b.legacy_text for b in row(...)]`` — so the facade names,
+# their signatures and every test patch point stay identical while the typed Blockers become the
+# real interface.
 
 # Runtime QA state (SMITH_WORKDIR-aware via core.paths) — a control-plane worker must read
 # ITS run's qa_state.json, not the repo-root one of the local scan. The filename still comes
@@ -17,21 +24,45 @@ def _qa_state_path() -> str:
     return os.path.join(os.path.dirname(str(_QA_STATE_FILE)), _st._QA_STATE_FILENAME)
 
 
+def _read_qa_alerts(qa_path: str) -> tuple:
+    """The open blocking, high-urgency QA alerts in ``qa_path`` as typed ``QaAlert``s (read-only,
+    fail-soft: a missing / unreadable file is no alerts). ``fresh`` reflects the file's
+    ``updated_at`` (mtime fallback) against ``completion.QA_FRESH_S`` — consulted only under the
+    C5 ``qa_fresh`` flag."""
+    try:
+        if not os.path.exists(qa_path):
+            return ()
+        with open(qa_path) as _fh:
+            qa = json.loads(_fh.read())
+        fresh = _qa_fresh(qa, qa_path)
+        out = []
+        for a in qa.get("alerts", []):
+            if isinstance(a, dict) and a.get("blocking") and a.get("urgency") == "high":
+                refs = a.get("refs") if isinstance(a.get("refs"), (list, tuple)) else ()
+                out.append(_QaAlert(code=f"{a.get('code', '?')}", message=f"{a.get('message', '')}",
+                                    refs=tuple(str(r) for r in refs), fresh=fresh))
+        return tuple(out)
+    except Exception:
+        return ()
+
+
+def _qa_fresh(qa: dict, qa_path: str) -> bool:
+    import time
+    from datetime import datetime
+    from core.session.completion import QA_FRESH_S
+    try:
+        ts = datetime.fromisoformat(str(qa.get("updated_at"))).timestamp()
+    except Exception:
+        try:
+            ts = os.path.getmtime(qa_path)
+        except Exception:
+            return False
+    return (time.time() - ts) <= QA_FRESH_S
+
+
 def _qa_blockers() -> list[str]:
     """Return completion blockers from open high-urgency, blocking QA alerts."""
-    qa_path = _qa_state_path()
-    try:
-        if os.path.exists(qa_path):
-            with open(qa_path) as _fh:
-                qa = json.loads(_fh.read())
-            return [
-                f"QA BLOCKER [{a.get('code', '?')}]: {a.get('message', '')}"
-                for a in qa.get("alerts", [])
-                if isinstance(a, dict) and a.get("blocking") and a.get("urgency") == "high"
-            ]
-    except Exception:
-        pass
-    return []
+    return [b.legacy_text for b in _rows.qa_rows(_read_qa_alerts(_qa_state_path()))]
 
 
 def _gate_blockers(r=None) -> list[str]:
@@ -39,83 +70,24 @@ def _gate_blockers(r=None) -> list[str]:
     readiness ``skill_owed`` obligations (F4 — the SAME per-skill bar Phase A's exit uses,
     ``gates.skill_worked_in``), grouped per non-deferred gate in session order. ``r`` is the
     ``Readiness`` complete() assessed after its reconcile + advance (assessed live when omitted)."""
-    from core.prompt_fence import fence as _fence
-    from mcp_server.session_tools import readiness_render as _render
     if r is None:
         from core.session import readiness as _readiness
         r = _readiness.assess()
-    owed = _render.owed_skills_by_gate(r)
-    if not owed:
-        return []
     sess = scan_session.get() or {}
-    blockers: list[str] = []
-    for gate in sess.get("gates", []) or []:
-        if not isinstance(gate, dict):
-            continue
-        missing = owed.get(str(gate.get("id", "") or ""))
-        if not missing:
-            continue
-        blockers.append(
-            # The trigger is built from target-derived text (URLs, hosts, scanner output): fence
-            # it. The gate id is code-owned, so the leading 'GATE [<id>]' tag is unchanged.
-            f"GATE [{gate['id']}]: {_fence(gate.get('trigger', ''))} — "
-            f"required skill(s) not yet invoked: {', '.join(missing)}. "
-            f"Chain into these skills and do their work (a tool firing under the skill clears it). "
-            f"If a required skill genuinely CANNOT run on this target — the trigger was a false "
-            f"positive or the precondition is absent (e.g. post_exploit_rce with no code-execution, "
-            f"so reverse-shell has nothing to launch) — record the dead-end instead of re-chaining "
-            f"it forever: session(action='dismiss_gate', options={{gate_id:'{gate['id']}', "
-            f"rationale:'<why {', '.join(missing)} is not applicable here>'}})."
-        )
-    return blockers
+    return [b.legacy_text for b in _rows.skill_gate_rows(sess.get("gates", []), r)]
 
 
 def _escalation_lead_blockers(data: dict) -> list[str]:
-    """Return completion blockers for pending escalation leads."""
-    # Normalise through phases._lead_dicts so a free-text STRING lead (the form models
-    # actually emit) is judged by the same rule the phase gate uses — otherwise a
-    # string "will try X next" lead is invisible here while phases sees it pending.
-    # A dismissed false positive owes no follow-up (same filter as high_findings below).
-    from core.session.phases import lead_dicts
-    pending_leads: list[str] = []
-    for f in data.get("findings", []):
-        if f.get("status", "confirmed") == "false_positive":
-            continue
-        for lead in lead_dicts(f):
-            if lead.get("status") == "pending":
-                # AR-B9: finding titles + leads are target-derived — fence them
-                # so a reflected/crafted string can't inject into this directive.
-                from core.prompt_fence import fence as _fence
-                pending_leads.append(f"{_fence(f.get('title', ''))}: {_fence(lead.get('lead', ''))}")
-    if not pending_leads:
-        return []
-    sample = "; ".join(pending_leads[:5])
-    more = f" (and {len(pending_leads) - 5} more)" if len(pending_leads) > 5 else ""
-    return [
-        f"PENDING LEADS: {len(pending_leads)} escalation lead(s) not followed up{more}. "
-        f"Investigate or dismiss each before completing: {sample}"
-    ]
+    """Return completion blockers for pending escalation leads. Leads are normalised through
+    phases.lead_dicts (a free-text STRING lead is judged like the phase gate judges it); a
+    dismissed false positive owes no follow-up; titles + leads are fenced (AR-B9)."""
+    return [b.legacy_text for b in _rows.lead_rows(data)]
 
 
 def _finding_quality_blockers(high_findings: list[dict]) -> str | None:
     """Return a blocker string if any high/critical finding lacks evidence or reproduction."""
-    quality_issues: list[str] = []
-    for f in high_findings:
-        missing: list[str] = []
-        if not str(f.get("evidence", "")).strip():
-            missing.append("evidence")
-        if not f.get("reproduction"):
-            missing.append("reproduction")
-        if missing:
-            quality_issues.append(f"[{f['severity'].upper()}] {f['title']}: missing {', '.join(missing)}")
-    if not quality_issues:
-        return None
-    sample = "\n    ".join(quality_issues[:5])
-    more   = f"\n    (+{len(quality_issues) - 5} more)" if len(quality_issues) > 5 else ""
-    return (
-        f"FINDING QUALITY: {len(quality_issues)} high/critical finding(s) missing required fields. "
-        f"Add evidence and reproduction steps before completing:\n    {sample}{more}"
-    )
+    return _rows._first(_rows.quality_rows(high_findings))
+
 
 def _phase_completion_blocker(r=None) -> str | None:
     """Return a completion blocker while the scan is not yet in SYNTHESIS (Phase C), None once in
@@ -131,11 +103,10 @@ def _phase_completion_blocker(r=None) -> str | None:
     if r is None:
         from core.session import readiness as _readiness
         r = _readiness.assess()
-    # All wording lives in the renderer: the leading 'PHASE A/B NOT COMPLETE' tags stay
-    # byte-identical (blocker_response._blocker_priority keys on them), the body names what the
-    # phase still owes (fenced evidence, no method), and Phase C returns None.
-    from mcp_server.session_tools import readiness_render as _render
-    return _render.phase_blocker(r)
+    # All wording lives in the renderer (reached by the row for its legacy_text): the leading
+    # 'PHASE A/B NOT COMPLETE' tags stay byte-identical, the body names what the phase still owes
+    # (fenced evidence, no method), and Phase C returns None.
+    return _rows._first(_rows.phase_open_rows(r))
 
 
 def _deep_pivot_host_blocker() -> str | None:
@@ -159,7 +130,7 @@ def _deep_pivot_host_blocker() -> str | None:
         # Same text the WS-B1 in-flight steer fires at promotion time, so the early
         # driver and the completion wall never drift. (Not reachable → the one-probe
         # dead-end escape hatch leads, so a no-tunnel foothold can't stall here.)
-        return _pivot.deep_pivot_guidance(pend, reachable=_pivot.pivot_reachable(cur))
+        return _rows._first(_rows.deep_pivot_rows(pend, _pivot.pivot_reachable(cur)))
     except Exception:
         return None
 
@@ -198,40 +169,19 @@ def _collect_completion_blockers(data: dict, effective: set, r=None) -> list[str
 
     # ── Existing checks ──────────────────────────────────────────────────────
 
-    if not data.get("diagrams"):
-        blockers.append(
-            "NO DIAGRAM: call report(action='diagram') with a Mermaid diagram of the "
-            "application architecture before completing."
-        )
-
-    if "httpx" in effective and "spider" not in effective:
-        blockers.append(
-            "NO SPIDER: httpx confirmed web targets but spider was never called. "
-            "Run scan(tool='spider', target=url) to crawl the application before completing."
-        )
+    blockers.extend(b.legacy_text for b in _rows.diagram_rows(data))
+    blockers.extend(b.legacy_text for b in _rows.spider_rows(effective))
 
     # Spider failures are NOT a completion blocker. Phase 7 work-based gates
     # already require ffuf to have run on a web target (tool-class coverage)
     # and finding-saturation to be reached, both of which together cover
     # under-discovery without forcing the model to retry a spider that may
     # be permanently broken on the target (cloudflare interstitials, etc.).
-    # The failure is still recorded in the spider_failures registry + the
-    # Phase 4 tool_failures registry so it's visible to QA + dashboards.
 
     # A dismissed false positive owes no PoC / evidence — exclude it the same way
     # core/session/phases.py does, so a dismissed FP can't wedge completion.
-    high_findings = [f for f in data.get("findings", [])
-                     if f.get("severity") in ("high", "critical")
-                     and f.get("status", "confirmed") != "false_positive"]
-    missing_poc = [f for f in high_findings if not f.get("poc_files")]
-    if missing_poc:
-        titles = ", ".join(f["title"] for f in missing_poc[:5])
-        if len(missing_poc) > 5:
-            titles += f" (+{len(missing_poc) - 5} more)"
-        blockers.append(
-            f"NO POC FILES: {len(missing_poc)} high/critical finding(s) have no linked PoC. "
-            f"Call http(action='save_poc', options={{finding_id: '<id>'}}) for each: {titles}"
-        )
+    high_findings = _rows.high_findings(data)
+    blockers.extend(b.legacy_text for b in _rows.poc_rows(high_findings))
 
     # ── Finding quality blockers ──────────────────────────────────────────────
     quality_blocker = _st._finding_quality_blockers(high_findings)
@@ -243,8 +193,8 @@ def _collect_completion_blockers(data: dict, effective: set, r=None) -> list[str
     # reproducibility + recalibrated-severity verdict before completion. Runs
     # here (at completion) on purpose — never mid-scan, so discovery is not
     # interrupted and findings are judged with full chained context.
-    from core.adjunction import adjudication_blockers
-    blockers.extend(adjudication_blockers(data, digest=_st._condensed_directives()))
+    blockers.extend(b.legacy_text for b in _rows.adjudication_rows(
+        data, digest=_st._condensed_directives()))
 
     from core.coverage import get_matrix
     blockers.extend(_st._coverage_blockers(get_matrix(), data=data, ctf_mode=_st._has_ctf_flag(data)))
