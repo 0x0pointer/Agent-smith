@@ -25,9 +25,9 @@ def _qa_state_path() -> str:
 
 def _read_qa_alerts(qa_path: str) -> tuple:
     """The open blocking, high-urgency QA alerts in ``qa_path`` as typed ``QaAlert``s (read-only,
-    fail-soft: a missing / unreadable file is no alerts). ``fresh`` reflects the file's
-    ``updated_at`` (mtime fallback) against ``completion.QA_FRESH_S`` — consulted only under the
-    C5 ``qa_fresh`` flag."""
+    fail-soft: a missing / unreadable file is no alerts). ``fresh`` reflects the state's
+    ``updated_at`` (then ``ts``, then the file mtime) against ``completion.QA_FRESH_S`` (3 × the
+    120s QA daemon / qa_companion cadence) — consulted under the C5 ``qa_fresh`` flag."""
     try:
         if not os.path.exists(qa_path):
             return ()
@@ -49,9 +49,14 @@ def _qa_fresh(qa: dict, qa_path: str) -> bool:
     import time
     from datetime import datetime
     from core.session.completion import QA_FRESH_S
-    try:
-        ts = datetime.fromisoformat(str(qa.get("updated_at"))).timestamp()
-    except Exception:
+    ts = None
+    for key in ("updated_at", "ts"):    # the daemon writes 'ts' (+ 'updated_at' since C5)
+        try:
+            ts = datetime.fromisoformat(str(qa.get(key))).timestamp()
+            break
+        except Exception:
+            continue
+    if ts is None:
         try:
             ts = os.path.getmtime(qa_path)
         except Exception:

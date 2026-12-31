@@ -53,10 +53,12 @@ QA_FRESH_S = 360      # a QA alert blocks only when qa_state was written this re
 # tests/test_completion_characterization.py (each landed fix has a flag-off test proving it).
 FIX_FLAGS: dict[str, bool] = {
     "paused_noop": True,           # C6  intervention_required -> 'paused', zero writes
-    "hir_emdash": False,           # C3b one 'CHOICE — text' option format, stored == displayed
-    "qa_fresh": False,             # C5  QA alerts block only when fresh and non-phantom
-    "benchmark_terminate": False,  # C7  benchmark at the ladder top -> terminate_partial
-    "skip_reason_ok": False,       # C8  a canonical skip_reason evidences a skipped cell
+    "hir_emdash": True,            # C3b one 'CHOICE — text' option format, stored == displayed;
+                                   #     the dashboard routes strip a trailing ':' off a choice
+    "signoff_passed": True,        # C3c a sign-off COMPLETE ends passed / operator_signoff
+    "qa_fresh": True,              # C5  QA alerts block only when fresh and non-phantom
+    "benchmark_terminate": True,   # C7  benchmark at the ladder top -> terminate_partial
+    "skip_reason_ok": True,        # C8  a canonical skip_reason evidences a skipped cell
     "deep_pivot_counts": False,    # C11 the deep-pivot wall counts an attempt
     "pass_requires_work": False,   # C2  a thorough pass is credited only after tool work
     "thorough_collects": False,    # C1  thorough at/after the floor sees the quality gates
@@ -150,7 +152,8 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
     "integrity_skipped_unevidenced": _spec(
         "INTEGRITY", 3,
         "Cells are recorded skipped without block evidence.",
-        "each skipped cell records the blocking response (403/429/WAF/rate limit)", "agent"),
+        "each skipped cell records the blocking response (403/429/WAF/rate limit) or a "
+        "canonical skip reason", "agent"),
     "integrity_na_untooled": _spec(
         "INTEGRITY", 3,
         "Bypass-required not-applicable cells cite no probe evidence.",
@@ -546,7 +549,8 @@ def _check_invariants(v: Verdict) -> None:
 #       at/after the floor: finalize-eligible -> hold | finalize, else keep_working (the thorough
 #       path never collects quality gates and never counts an attempt — B1/C1)
 #   D1  standard: attempts' = attempts + 1; collected blockers -> refund (condensed) -> escalate
-#       at max_attempts (marks force_pending), else blocked
+#       at max_attempts (marks force_pending; a benchmark run terminate_partial instead — C7),
+#       else blocked
 #   D2  standard, clean: finalize-eligible -> hold (attended, not signed off) | finalize
 #   D4  otherwise keep_working (attempts reset)
 # C3a: every counter transition is PERSISTED in the session doc (``sess['completion']`` + the
@@ -564,6 +568,53 @@ FORCE_COMPLETE_OPTIONS_STORED: tuple[str, ...] = (
     "REDUCE_SCOPE: Specify which checks to drop (e.g. 'skip all rate_limit cells')",
     "ACCEPT_PARTIAL: Force-complete with current coverage; unresolved items flagged in the report",
 )
+_OPTION_COLON_RE = re.compile(r"^([A-Z][A-Z0-9_]*):\s*(.*)$", re.S)
+
+
+def emdash_options(options) -> tuple[str, ...]:
+    """C3b: ``'CHOICE: text'`` options in the ONE stored == displayed format ``'CHOICE — text'``
+    (an option already in that format, or without a code-shaped choice, is kept as is). The
+    dashboard derives the choice as the first word before the em-dash, so a colon-format option
+    produced the choice ``'ACCEPT_PARTIAL:'`` — which no terminal-choice check matched."""
+    out = []
+    for opt in options or ():
+        m = _OPTION_COLON_RE.match(str(opt))
+        out.append(f"{m.group(1)} — {m.group(2)}" if m else str(opt))
+    return tuple(out)
+
+
+def hir_options(options) -> tuple[str, ...]:
+    """The options an HIR producer stores: em-dash format under C3b ('hir_emdash'), else as given
+    (the legacy colon format)."""
+    return emdash_options(options) if FIX_FLAGS.get("hir_emdash") else tuple(options or ())
+
+
+def hir_choice(choice) -> str:
+    """The normalised operator choice the dashboard routes compare against their terminal set:
+    upper-case, spaces as '_', and (C3b, 'hir_emdash') a trailing ':' stripped so a colon-format
+    option's choice (``'ACCEPT_PARTIAL:'``) is still recognised."""
+    s = str(choice or "").strip()
+    if FIX_FLAGS.get("hir_emdash"):
+        s = s.rstrip(":").strip()
+    return s.upper().replace(" ", "_")
+
+
+def operator_signoff(code, choice) -> bool:
+    """C3c ('signoff_passed'): the operator answered the completion sign-off HIR with COMPLETE —
+    the run ends as a PASSED, operator-signed-off completion, not a failed force-complete."""
+    return bool(FIX_FLAGS.get("signoff_passed")) and code == "HIR_COMPLETION_SIGNOFF" and \
+        hir_choice(choice) == "COMPLETE"
+
+
+FORCE_COMPLETE_OPTIONS: tuple[str, ...] = emdash_options(FORCE_COMPLETE_OPTIONS_STORED)
+FINALIZE_SIGNOFF = ("passed", "operator_signoff")
+# C7: a benchmark run at the top of the ladder ends instead of waiting on an operator who is not
+# there; lifecycle.complete maps quality_gate 'failed' to incomplete_with_unresolved_blockers.
+TERMINATE_PARTIAL = ("failed", "benchmark_unresolved_blockers")
+# C8: the canonical documented skip reasons (CLAUDE.md coverage 'skipped' reason=) — a skipped
+# cell carrying one is an explicit, evidenced gap, not an unevidenced skip.
+SKIP_REASONS: frozenset = frozenset({"agent_policy_block", "operator_declined", "out_of_scope",
+                                     "needs_tooling", "needs_credentials", "rate_limited"})
 SIGNOFF_SITUATION = (
     "All three phases are saturated (deep exploitation → systematic coverage → synthesis). The "
     "scan is READY TO COMPLETE and is holding for your sign-off — this operator-attended run "
@@ -585,7 +636,8 @@ def _terminal_statuses() -> tuple[str, ...]:
 
 
 def force_complete_hir(n_blockers: int, attempts: int) -> HirRequest:
-    """The HIR_FORCE_COMPLETE request (stored options in the legacy colon format until C3b)."""
+    """The HIR_FORCE_COMPLETE request. C3b ('hir_emdash'): the stored options are the em-dash ones
+    the agent is shown (stored == displayed); flag off, the legacy colon format."""
     situation = (
         f"{n_blockers} real quality-gate blocker(s) require actual work, "
         f"not retries. Smith called complete() {attempts} times instead of "
@@ -593,7 +645,9 @@ def force_complete_hir(n_blockers: int, attempts: int) -> HirRequest:
         "should keep doing blocker work (re-test cells, chain required "
         "skills, file missing artifacts) until you tell it otherwise.")
     tried = tuple(f"complete() attempt {i + 1}/{attempts}" for i in range(min(attempts, 5)))
-    return HirRequest("HIR_FORCE_COMPLETE", situation, tried, FORCE_COMPLETE_OPTIONS_STORED)
+    options = FORCE_COMPLETE_OPTIONS if FIX_FLAGS.get("hir_emdash") else \
+        FORCE_COMPLETE_OPTIONS_STORED
+    return HirRequest("HIR_FORCE_COMPLETE", situation, tried, options)
 
 
 def signoff_hir() -> HirRequest:
@@ -662,9 +716,15 @@ def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy
             effects: frozenset, degraded: tuple = (), readiness: Readiness | None = None
             ) -> Verdict:
     """A blocking verdict: escalate once ``counters.attempts`` reached ``policy.max_attempts``
-    (the counters remember the raised HIR for the epoch fallback), else blocked. ``readiness`` is
+    (the counters remember the raised HIR for the epoch fallback) — on a benchmark run
+    terminate_partial instead (C7, 'benchmark_terminate'), else blocked. ``readiness`` is
     carried so the renderer can state what an open phase still owes (C4)."""
     if counters.attempts >= policy.max_attempts:
+        if policy.benchmark and FIX_FLAGS.get("benchmark_terminate"):
+            # C7: nobody answers a benchmark run's HIR — end it, honestly 'failed'.
+            return Verdict("terminate_partial", blockers=blockers, finalize=TERMINATE_PARTIAL,
+                           counters=counters, effects=effects, degraded=degraded,
+                           policy=policy, readiness=readiness)
         return Verdict("escalate", blockers=blockers, hir=force_complete_hir(len(blockers),
                                                                             counters.attempts),
                        counters=counters.replace(force_pending=True), effects=effects,

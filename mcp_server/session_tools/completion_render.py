@@ -10,8 +10,8 @@ byte-identical leading tag, the unmet rule (``why``), the discharging STATE (``d
 plus the blocker's evidence with every untrusted value fenced (``core.prompt_fence.fence``) and,
 when an operator can (or must) discharge it, the operator path. It never names a tool, an action
 or a parameter. An open phase's obligations come from the verdict's readiness through
-``readiness_render`` (the one readiness wording). The HIR_FORCE_COMPLETE payload shows the em-dash
-options while the stored ones stay in the colon format until C3b.
+``readiness_render`` (the one readiness wording). The HIR_FORCE_COMPLETE payload shows the stored
+em-dash options (C3b — stored == displayed; flag off, the legacy colon/em-dash pair).
 
 Reads (no writes): the deepen briefs (``_st._deepen_brief*`` — patchable on the facade), the
 uncovered-surface advisory line and the readiness renderer. Steering is passed in as
@@ -63,6 +63,15 @@ PAUSED_TEXT = ("SCAN PAUSED — an operator decision is pending ({code}). Do not
                "again; END your turn and wait.")
 TERMINATED_TEXT = ("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run, no operator to answer: "
                    "{tags}. Write one brief final summary of the findings, then END your turn.")
+TERMINATED_NOOP_TEXT = (
+    "SCAN END NOT RECORDED — this benchmark run reached the attempt limit with unresolved "
+    "blockers ({tags}), but the scan is not running, so the end could not be recorded. Operator "
+    "action is needed. Do not call complete again; write ONE brief summary of the findings, then "
+    "END your turn.")
+TERMINATE_NOTES = ("benchmark run ended with unresolved completion blockers after the attempt "
+                   "limit (no operator to answer a force-complete intervention): {tags}")
+# The legacy (flag-off) displayed options; under C3b ('hir_emdash') the payload shows the stored
+# HirRequest options instead (stored == displayed).
 FORCE_COMPLETE_OPTIONS_SHOWN = (
     "CONTINUE — human gives specific blocker-fix instructions (recommended)",
     "SKIP_CELLS — specify cells/endpoint types to skip",
@@ -186,8 +195,9 @@ def hir_log_line(texts: list[str], attempts: int) -> str:
             f"{'; '.join(b[:80] for b in texts)}")
 
 
-def escalate_payload(texts: list[str], attempts: int) -> str:
-    """The HIR_FORCE_COMPLETE JSON shown to the agent."""
+def escalate_payload(texts: list[str], attempts: int, options=None) -> str:
+    """The HIR_FORCE_COMPLETE JSON shown to the agent. ``options`` — the stored HirRequest options
+    (C3b: stored == displayed); None => the legacy displayed set."""
     payload = {
         "status": "HUMAN_INTERVENTION_REQUIRED",
         "code": "HIR_FORCE_COMPLETE",
@@ -197,7 +207,7 @@ def escalate_payload(texts: list[str], attempts: int) -> str:
             "If a pending HUMAN MESSAGE is present, REPLY first via qa_reply."
         ),
         "blockers": list(texts[:5]),
-        "options": list(FORCE_COMPLETE_OPTIONS_SHOWN),
+        "options": list(options if options else FORCE_COMPLETE_OPTIONS_SHOWN),
         "how_to_respond": "Use the dashboard 'Send to Smith' panel, or call session(action='resume', options={choice: '...', message: '...'})",
         "scan_paused": True,
     }
@@ -364,11 +374,45 @@ def log_line(v: C.Verdict) -> str | None:
     counters = v.counters or C.Counters()
     if v.outcome == "escalate":
         return hir_log_line(texts, counters.attempts)
+    if v.outcome == "terminate_partial":
+        return (f"benchmark run terminated after {counters.attempts} blocked complete() attempts "
+                f"(no operator to answer). Blockers: {'; '.join(b[:80] for b in texts)}")
     if v.outcome == "blocked":
         _msg, shown, _t = _blocked_parts(v, v.policy or C.Policy())
         return blocked_log_line(texts, attempts=counters.attempts, passes=counters.passes,
                                 shown=shown)
     return None
+
+
+QA_STALE_LINE = ("Advisory (not blocking): QA alert(s) {codes} come from a QA state that was not "
+                 "refreshed in the last {secs}s, so they no longer hold completion.")
+QA_PHANTOM_LINE = ("Advisory (not blocking): QA alert(s) {codes} name no bridge that is still open "
+                   "in the current readiness, so they no longer hold completion.")
+
+
+def advisory_text(v: C.Verdict) -> str:
+    """The C5 advisory lines for QA alerts downgraded to degraded notes ('qa_stale:<code>' /
+    'qa_phantom:<code>'), or ''. Codes are validated qualifiers (code-owned), never message text."""
+    stale, phantom = [], []
+    for d in v.degraded or ():
+        prefix, _sep, code = str(d).partition(":")
+        code = code if C._QUALIFIER_RE.match(code or "") else "?"
+        if prefix == "qa_stale":
+            stale.append(code)
+        elif prefix == "qa_phantom":
+            phantom.append(code)
+    lines = []
+    if stale:
+        lines.append(QA_STALE_LINE.format(codes=", ".join(dict.fromkeys(stale)),
+                                          secs=C.QA_FRESH_S))
+    if phantom:
+        lines.append(QA_PHANTOM_LINE.format(codes=", ".join(dict.fromkeys(phantom))))
+    return ("\n\n" + "\n".join(lines)) if lines else ""
+
+
+def terminate_tags(v: C.Verdict) -> str:
+    """The distinct leading tags of a terminate_partial verdict (code-owned, no untrusted text)."""
+    return ", ".join(dict.fromkeys(display_tag(b) for b in v.blockers))
 
 
 def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> str:
@@ -383,12 +427,16 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return PAUSED_TEXT.format(code=code)
     if v.outcome == "escalate":
         texts = blocker_texts(v, policy)
-        return escalate_payload(texts, (v.counters or C.Counters()).attempts) + \
+        options = v.hir.options if (v.hir is not None and C.FIX_FLAGS.get("hir_emdash")) else None
+        return escalate_payload(texts, (v.counters or C.Counters()).attempts, options) + \
             steer_block(steering)
     if v.outcome == "blocked":
-        return _blocked_parts(v, policy)[0] + steer_block(steering)
+        return _blocked_parts(v, policy)[0] + advisory_text(v) + steer_block(steering)
     if v.outcome == "terminate_partial":
-        return TERMINATED_TEXT.format(tags=", ".join(dict.fromkeys(b.tag for b in v.blockers)))
+        # C2b applies here too: never claim an end lifecycle.complete did not record.
+        recorded = not ({"finalize_noop", "finalized:failed"} & set(v.applied))
+        return (TERMINATED_TEXT if recorded else TERMINATED_NOOP_TEXT).format(
+            tags=terminate_tags(v))
     if v.outcome == "hold":
         return HELD_TEXT
     if v.outcome == "finalize":
@@ -400,7 +448,7 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox) + \
             "\n\n" + OPERATOR_ESCAPE_LINE
     text = keep_working_text(d.readiness, d.phase, d.pending_cells) + "\n\n" + \
-        OPERATOR_ESCAPE_LINE
+        OPERATOR_ESCAPE_LINE + advisory_text(v)
     if "steer" in v.effects:
         text += keep_working_steer(steering)
     return text

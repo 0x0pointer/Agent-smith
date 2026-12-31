@@ -22,6 +22,11 @@ S8 flipped the neutral-fix rows, each saying so: C6 (paused no-op; flag-off row 
 thorough header, keep-working marks every directive), C9 (operator-only label), C13 (condensed
 priority) and C10a (operator escape wording).
 
+S10 flipped the looser-fix rows, each with a flag-off row restoring S0: C3b (one em-dash option
+format, stored == displayed), C7 (benchmark terminate_partial), C5 (stale / phantom QA alerts are
+advisory) and C8 (a canonical skip_reason is evidence). C3c (sign-off label) is a dashboard-route
+behaviour, pinned in the route tests.
+
 S9 flipped the blocker BODIES (C4, facts not tools): every blocker line is the spec wording plus
 fenced evidence; the leading tags — what these rows pin — are unchanged. The one C4 row below pins
 the body change on the Phase-A full wall (S0 bodies prescribed tool calls, e.g.
@@ -171,7 +176,12 @@ class Env:
             {"meta": {"total_cells": len(cells)}, "endpoints": list(endpoints),
              "matrix": cells}))
 
-    def qa(self, alerts, updated_at="2020-01-01T00:00:00+00:00"):
+    def qa(self, alerts, updated_at=None):
+        """A QA state written NOW by default (C5: only a fresh state blocks); pass an old
+        ``updated_at`` for a stale one."""
+        if updated_at is None:
+            from datetime import datetime, timezone
+            updated_at = datetime.now(timezone.utc).isoformat()
         (self.tmp / st._QA_STATE_FILENAME).write_text(json.dumps(
             {"alerts": alerts, "updated_at": updated_at}))
 
@@ -536,8 +546,33 @@ def test_condensed_refund_is_persisted(env):
     assert o2.doc["complete_attempts"] == 1            # …and the doc holds the refunded value
 
 
-@row("C3b")
-def test_fourth_attempt_escalates_with_colon_stored_options(env):
+@row("C3b")   # FLIPPED at S10 (C3b): S0 stored colon options and showed em-dash ones
+def test_fourth_attempt_escalates_with_one_emdash_option_format(env):
+    """The stored options ARE the shown ones, 'CHOICE — text', so the dashboard's first-word
+    choice is a bare 'ACCEPT_PARTIAL' (S0 stored 'ACCEPT_PARTIAL: …', whose derived choice
+    'ACCEPT_PARTIAL:' matched no terminal check — the operator-reported 'ACCEPT_PARTIAL not
+    overriding')."""
+    env.session()
+    env.findings(diagrams=())
+    env.counters(attempts=3)
+    o = env.run()
+    assert o.outcome == "escalate" and o.c_attempts == 4
+    assert o.tags == ["NO DIAGRAM"]
+    code, stored = o.hirs[0]
+    assert code == "HIR_FORCE_COMPLETE"
+    assert hir_json(o.out)["options"] == stored                      # stored == displayed
+    # a Python port of dashboard/js/common.js's choice derivation
+    assert [opt.split("—")[0].strip().split(" ")[0].rstrip(":") for opt in stored] == \
+        ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE", "ACCEPT_PARTIAL"]
+    assert [opt.split("—")[0].strip().split(" ")[0] for opt in stored] == \
+        ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE", "ACCEPT_PARTIAL"]   # no ':' even unported
+    assert o.doc["status"] == "intervention_required"
+    assert o.doc["intervention"]["options"] == stored
+
+
+@row("C3b")   # flag off restores the S0 row
+def test_fourth_attempt_escalates_with_colon_stored_options_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "hir_emdash", False)
     env.session()
     env.findings(diagrams=())
     env.counters(attempts=3)
@@ -577,8 +612,41 @@ def test_hir_resolved_by_direct_doc_edit_grants_a_fresh_budget(env):
     assert o.doc["status"] == "running"
 
 
-@row("C7")
-def test_benchmark_fourth_attempt_waits_on_a_human(env):
+@row("C7")   # FLIPPED at S10 (C7): S0 raised an HIR nobody answers on a benchmark run
+def test_benchmark_fourth_attempt_terminates_partial(env):
+    """A benchmark run at the attempt limit ENDS — quality_gate 'failed', status
+    incomplete_with_unresolved_blockers — instead of pausing for an operator who is not there."""
+    env.session(scan_mode="benchmark")
+    env.findings(diagrams=())
+    env.counters(attempts=3)
+    o = env.run()
+    assert o.out.startswith("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run")
+    assert "NO DIAGRAM" in o.out
+    assert o.hirs == []
+    assert o.completes == [{"notes": o.completes[0]["notes"],
+                            "stop_reason": "benchmark_unresolved_blockers",
+                            "quality_gate": "failed"}]
+    assert "NO DIAGRAM" in o.completes[0]["notes"]
+    assert o.doc["status"] == "incomplete_with_unresolved_blockers"
+    assert o.doc["quality_gate"] == "failed"
+    assert o.digests == 1                               # the finalize digest
+    assert env.run().outcome == "over"                  # and the scan is over
+
+
+@row("C7")   # C7 + C15: the caller's notes reach the terminate_partial lifecycle.complete
+def test_benchmark_terminate_partial_honours_notes(env):
+    env.session(scan_mode="benchmark")
+    env.findings(diagrams=())
+    env.counters(attempts=3)
+    cmod._do_complete("benchmark budget exhausted")
+    doc = json.loads(scan_session._SESSION_FILE.read_text())
+    assert doc["status"] == "incomplete_with_unresolved_blockers"
+    assert doc.get("notes") == "benchmark budget exhausted"
+
+
+@row("C7")   # flag off restores the S0 row
+def test_benchmark_fourth_attempt_waits_on_a_human_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "benchmark_terminate", False)
     env.session(scan_mode="benchmark")
     env.findings(diagrams=())
     env.counters(attempts=3)
@@ -588,18 +656,90 @@ def test_benchmark_fourth_attempt_waits_on_a_human(env):
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
 
 
-@row("C5")
-def test_stale_qa_and_phantom_composition_block(env):
+STALE = "2020-01-01T00:00:00+00:00"
+COMPOSITION = {"code": "COMPOSITION_UNATTEMPTED", "message": "chain F-9 -> F-10",
+               "blocking": True, "urgency": "high"}
+
+
+@row("C5")   # FLIPPED at S10 (C5): S0 blocked on a stale QA file forever
+def test_stale_qa_no_longer_blocks(env):
+    """A QA state not refreshed within QA_FRESH_S (no daemon running) is advisory only: the run
+    finalizes, and the reply names the stale alert as not blocking."""
     env.session(profile="medium", phase="synthesis")
-    env.qa([{"code": "COMPOSITION_UNATTEMPTED", "message": "chain F-9 -> F-10",
-             "blocking": True, "urgency": "high"}])
+    env.qa([dict(COMPOSITION)], updated_at=STALE)
+    o = env.run()
+    assert o.outcome == "finalize" and o.doc["status"] == "complete"
+
+
+@row("C5")
+def test_fresh_phantom_composition_no_longer_blocks(env):
+    """A FRESH COMPOSITION_UNATTEMPTED alert whose refs name no open readiness bridge (the graph
+    bridge is a phantom ``phases.bridge_items`` filters out) cannot be discharged by the agent:
+    it is advisory, not a blocker."""
+    env.session(profile="medium", phase="synthesis")
+    env.qa([dict(COMPOSITION, refs=["bridge:primitive_unblock:F-9>F-10", "F-10"])])
+    o = env.run()
+    assert o.outcome == "finalize"
+
+
+@row("C5")
+def test_fresh_composition_on_an_open_bridge_still_blocks(env, monkeypatch):
+    """The cross-check keeps a REAL alert: a fresh COMPOSITION alert whose ref is an open
+    readiness bridge blocks (with the code-owned qualifier), and a fresh non-composition alert
+    blocks as before."""
+    env.session(profile="full", phase="synthesis")
+    monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [
+        {"kind": "primitive_unblock", "provider_id": "F-9", "blocked_id": "F-10",
+         "primitive": "file_read"}])
+    env.qa([dict(COMPOSITION, refs=["bridge:primitive_unblock:F-9>F-10"])])
+    o = env.run()
+    assert o.outcome == "blocked" and "QA BLOCKER" in o.tags
+    assert "QA BLOCKER [COMPOSITION_UNATTEMPTED]" in o.out
+
+
+@row("C5")
+def test_stale_alert_is_shown_as_advisory_on_a_blocked_reply(env):
+    env.session(profile="full", phase="synthesis")
+    env.findings(diagrams=())
+    env.qa([{"code": "BULK_MARKING", "message": "m", "blocking": True, "urgency": "high"}],
+           updated_at=STALE)
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["NO DIAGRAM"]
+    assert "Advisory (not blocking): QA alert(s) BULK_MARKING" in o.out
+
+
+@row("C5")   # flag off restores the S0 row
+def test_stale_qa_and_phantom_composition_block_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "qa_fresh", False)
+    env.session(profile="medium", phase="synthesis")
+    env.qa([dict(COMPOSITION)], updated_at=STALE)
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["QA BLOCKER"]
     assert o.completes == []
+    assert "Advisory" not in o.out
+
+
+@row("C8")   # FLIPPED at S10 (C8): S0 blocked a skip documented with a canonical skip_reason
+def test_documented_skip_reason_is_evidence(env):
+    env.session(phase="coverage", profile="medium")
+    env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="needs creds",
+                                        skip_reason="needs_credentials")])
+    o = env.run()
+    assert "INTEGRITY" not in o.tags and o.outcome != "blocked"
 
 
 @row("C8")
-def test_documented_skip_reason_still_blocks(env):
+def test_skip_without_a_canonical_reason_still_blocks(env):
+    env.session(phase="coverage", profile="medium")
+    env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="did not bother",
+                                        skip_reason="bored")])
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["INTEGRITY"]
+
+
+@row("C8")   # flag off restores the S0 row
+def test_documented_skip_reason_still_blocks_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "skip_reason_ok", False)
     env.session(phase="coverage", profile="medium")
     env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="needs creds",
                                         skip_reason="needs_credentials")])

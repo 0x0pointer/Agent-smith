@@ -1,4 +1,5 @@
 import json
+import pytest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -933,6 +934,60 @@ def test_run_intervention_respond_terminal_ends_the_run(monkeypatch, tmp_path):
     assert r.status_code == 200 and r.json()["completed"] is True
     end.assert_called_once()
     assert end.call_args.args[1:3] == ("stopped", "operator_abort")
+
+
+def test_run_intervention_respond_colon_accept_partial_is_terminal(monkeypatch, tmp_path):
+    """C3b: 'ACCEPT_PARTIAL:' (a colon-format option's derived choice) ends the run."""
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir-c3b", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator._end_run", return_value={"status": "complete"}) as end:
+        r = client.post("/api/runs/run-hir-c3b/intervention/respond",
+                        json={"choice": "ACCEPT_PARTIAL:"}, headers=_headers(token))
+    assert r.json()["completed"] is True
+    assert end.call_args.args[1:3] == ("complete", "operator_accept_partial")
+
+
+def test_run_intervention_respond_colon_accept_partial_flag_off_resumes(monkeypatch, tmp_path):
+    from core.session import completion as C
+    monkeypatch.setitem(C.FIX_FLAGS, "hir_emdash", False)
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir-c3b-off", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator._end_run") as end, \
+            patch("control_plane.orchestrator.resume_run", return_value={"resumed": False}):
+        r = client.post("/api/runs/run-hir-c3b-off/intervention/respond",
+                        json={"choice": "ACCEPT_PARTIAL:"}, headers=_headers(token))
+    assert r.json()["resumed"] is True and not end.called
+
+
+_SIGNOFF_DOC = {"id": "sess-so", "status": "intervention_required",
+                "intervention": {"code": "HIR_COMPLETION_SIGNOFF", "situation": "ready",
+                                 "options": ["COMPLETE — finalize", "KEEP_GOING — resume"]}}
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_run_intervention_respond_signoff_complete_label(monkeypatch, tmp_path, on):
+    """C3c: COMPLETE on the sign-off HIR ends the run passed / operator_signoff (flag off: the
+    S0 failed-force-complete label)."""
+    from core.session import completion as C
+    monkeypatch.setitem(C.FIX_FLAGS, "signoff_passed", on)
+    run_id = f"run-so-{int(on)}"
+    workdir = _setup_run_with_session(monkeypatch, tmp_path, run_id, json.loads(
+        json.dumps(_SIGNOFF_DOC)))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator._end_run", return_value={"status": "complete"}) as end:
+        r = client.post(f"/api/runs/{run_id}/intervention/respond",
+                        json={"choice": "COMPLETE"}, headers=_headers(token))
+    assert r.json()["completed"] is True
+    doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    if on:
+        assert end.call_args.args[1:3] == ("complete", "operator_signoff")
+        assert doc.get("quality_gate") == "passed"
+    else:
+        assert end.call_args.args[1:3] == ("complete", "operator_accept_partial")
+        assert "quality_gate" not in doc
 
 
 def test_run_intervention_respond_requires_choice_or_message(monkeypatch, tmp_path):

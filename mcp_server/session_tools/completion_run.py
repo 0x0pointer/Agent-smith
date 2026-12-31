@@ -23,9 +23,10 @@ status is re-read, and a no-op restores the pre-finalize counters and is recorde
 
 C3a: the session doc is the ONLY counter store. ``gather_pre`` reads ``Counters.from_doc`` (the
 epoch reset makes a HIR_FORCE_COMPLETE resolution by ANY process visible here); there are no
-process globals to reconcile. Still legacy (later fixes): the stored HIR_FORCE_COMPLETE options
-stay in the colon format (C3b). The caller's ``notes`` reach lifecycle.complete on every finalize
-path (C15).
+process globals to reconcile. The stored HIR_FORCE_COMPLETE options are the em-dash ones the agent
+is shown (C3b). A benchmark run at the attempt limit ends (terminate_partial, quality_gate
+'failed' — C7) instead of waiting on an operator. The caller's ``notes`` reach lifecycle.complete
+on every finalize path, terminate_partial included (C15).
 """
 from __future__ import annotations
 
@@ -231,15 +232,16 @@ def schedule_digest() -> None:
     _cmod._schedule_digest_writeback_best_effort()
 
 
-def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None) -> bool:
+def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None,
+                 default_notes: str | None = None) -> bool:
     """lifecycle.complete, then RE-READ the status (C2b): returns True when the scan is now
     terminal (and schedules the finalize digest), False when lifecycle.complete was a silent no-op
     (the scan was not running). ``notes`` — session(complete, notes=…) — are recorded when given
-    (C15); otherwise the default autonomous-completion text."""
+    (C15); otherwise ``default_notes`` (the autonomous-completion text when None)."""
     from .completion_render import FINALIZE_NOTES
     ss = _sess()
     text = notes.strip() if isinstance(notes, str) else ""
-    ss.complete(notes=text or FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
+    ss.complete(notes=text or default_notes or FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
     status = (ss.get() or {}).get("status")
     if status not in C._terminal_statuses():
         return False
@@ -324,8 +326,12 @@ def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
     if "digest" in v.effects:
         step("digest", schedule_digest)
     if v.finalize is not None:
+        default_notes = None
+        if v.outcome == "terminate_partial":     # C7
+            from .completion_render import TERMINATE_NOTES, terminate_tags
+            default_notes = _safe(lambda: TERMINATE_NOTES.format(tags=terminate_tags(v)), None)
         try:
-            done = finalize_now(v.finalize[0], v.finalize[1], notes)
+            done = finalize_now(v.finalize[0], v.finalize[1], notes, default_notes)
         except Exception:
             done = None
         if done:

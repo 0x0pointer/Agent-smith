@@ -244,7 +244,9 @@ def test_apply_escalate_raises_the_force_hir_with_stored_options(live, monkeypat
     v = C.Verdict("escalate", blockers=(b,), counters=C.Counters(attempts=4),
                   hir=C.force_complete_hir(1, 4), effects=frozenset({"steer"}))
     out = run_mod.apply(v)
-    assert seen == [("HIR_FORCE_COMPLETE", list(C.FORCE_COMPLETE_OPTIONS_STORED))]
+    # C3b: the stored options are the em-dash ones the agent is shown (stored == displayed)
+    assert seen == [("HIR_FORCE_COMPLETE", list(C.FORCE_COMPLETE_OPTIONS))]
+    assert all(" — " in o and ":" not in o.split(" — ")[0] for o in seen[0][1])
     assert "hir:HIR_FORCE_COMPLETE" in out.applied
 
 

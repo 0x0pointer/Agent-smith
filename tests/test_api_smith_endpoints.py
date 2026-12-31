@@ -147,6 +147,65 @@ class TestApiInterventionRespond:
         assert "REAUTH" in kwargs["message"]
 
 
+    # ── C3b / C3c: terminal choices ───────────────────────────────────────────
+
+    @staticmethod
+    def _spy_complete(monkeypatch):
+        calls = []
+        monkeypatch.setattr(scan_session, "complete",
+                            lambda notes="", stop_reason=None, quality_gate=None:
+                            calls.append({"stop_reason": stop_reason,
+                                          "quality_gate": quality_gate}))
+        return calls
+
+    def test_colon_accept_partial_is_terminal(self, sandbox_session, monkeypatch):
+        """C3b: a colon-format option's derived choice 'ACCEPT_PARTIAL:' ends the scan (S0: it
+        matched no terminal check, so the scan resumed into the same blockers)."""
+        calls = self._spy_complete(monkeypatch)
+        _write_session(sandbox_session, status="intervention_required",
+                       intervention={"code": "HIR_FORCE_COMPLETE", "situation": ""})
+        r = client.post("/api/intervention/respond", json={"choice": "ACCEPT_PARTIAL:"})
+        assert r.json().get("completed") is True
+        assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
+
+    def test_colon_accept_partial_flag_off_resumes(self, sandbox_session, monkeypatch):
+        """C3b flag off restores S0: 'ACCEPT_PARTIAL:' is not recognised — the scan resumes."""
+        from core.session import completion as C
+        monkeypatch.setitem(C.FIX_FLAGS, "hir_emdash", False)
+        calls = self._spy_complete(monkeypatch)
+        _write_session(sandbox_session, status="intervention_required",
+                       intervention={"code": "HIR_FORCE_COMPLETE", "situation": ""})
+        with patch("core.steering.steering_queue"):
+            r = client.post("/api/intervention/respond", json={"choice": "ACCEPT_PARTIAL:"})
+        assert r.json().get("resumed") is True and calls == []
+
+    def test_signoff_complete_is_a_passed_completion(self, sandbox_session, monkeypatch):
+        """C3c: COMPLETE on the completion sign-off HIR ends passed / operator_signoff."""
+        calls = self._spy_complete(monkeypatch)
+        _write_session(sandbox_session, status="intervention_required",
+                       intervention={"code": "HIR_COMPLETION_SIGNOFF", "situation": ""})
+        r = client.post("/api/intervention/respond", json={"choice": "COMPLETE"})
+        assert r.json().get("completed") is True
+        assert calls == [{"stop_reason": "operator_signoff", "quality_gate": "passed"}]
+
+    def test_complete_on_another_hir_stays_a_failed_force_complete(self, sandbox_session,
+                                                                   monkeypatch):
+        calls = self._spy_complete(monkeypatch)
+        _write_session(sandbox_session, status="intervention_required",
+                       intervention={"code": "HIR_NO_PROGRESS", "situation": ""})
+        client.post("/api/intervention/respond", json={"choice": "COMPLETE:"})
+        assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
+
+    def test_signoff_complete_flag_off_is_the_s0_label(self, sandbox_session, monkeypatch):
+        from core.session import completion as C
+        monkeypatch.setitem(C.FIX_FLAGS, "signoff_passed", False)
+        calls = self._spy_complete(monkeypatch)
+        _write_session(sandbox_session, status="intervention_required",
+                       intervention={"code": "HIR_COMPLETION_SIGNOFF", "situation": ""})
+        client.post("/api/intervention/respond", json={"choice": "COMPLETE"})
+        assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
+
+
 # ---------------------------------------------------------------------------
 # POST /api/steer
 # ---------------------------------------------------------------------------

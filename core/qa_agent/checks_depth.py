@@ -180,8 +180,17 @@ def _check_composition_obligation(findings_data: dict) -> dict | None:
             ),
             priority="high", skill=None, trigger="COMPOSITION_UNATTEMPTED",
         )
+    # C5: the bridges this alert is about, as readiness bridge_open keys + the blocked finding
+    # ids — completion blocks on it only while one of them is still an open (non-phantom) bridge.
+    try:
+        from core.session.readiness import bridge_key
+        refs = [bridge_key(b) for b in unattempted]
+    except Exception:
+        refs = []
+    refs += [str(b.get("blocked_id", "")) for b in unattempted if b.get("blocked_id")]
     return {
         "code": "COMPOSITION_UNATTEMPTED", "urgency": "high", "blocking": True,
+        "refs": list(dict.fromkeys(refs))[:50],
         "message": (
             f"{len(unattempted)} provable cross-finding bridge(s) unattempted — e.g. finding "
             f"'{top.get('provider_id')}' provides {top.get('primitive')} for '{top.get('blocked_id')}'. "

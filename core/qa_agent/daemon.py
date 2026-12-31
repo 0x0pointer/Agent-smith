@@ -163,6 +163,29 @@ def _session_is_running() -> bool:
         return False
 
 
+def _write_empty_state(existing: dict) -> None:
+    """C5: a cycle that finds no alerts RECORDS that (alerts=[] + a fresh updated_at) instead of
+    leaving the previous cycle's alerts on disk — a cleared blocking alert used to persist forever
+    and hold completion. History is kept. Off with completion.FIX_FLAGS['qa_fresh'] (the legacy
+    no-write). Fail-soft."""
+    try:
+        from core.session.completion import FIX_FLAGS
+        if not FIX_FLAGS.get("qa_fresh"):
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        hist = existing.get("history", []) if isinstance(existing, dict) else []
+        state = {"ts": now, "updated_at": now, "alerts": [],
+                 "history": _sanitize_history(hist)[-20:]}
+        _store.save(_qa._QA_STATE_FILE, state, indent=None)
+        try:
+            from core import db as _db
+            _db.persist_snapshot("qa", state)
+        except Exception:
+            pass
+    except Exception as exc:
+        _log.debug("QA Daemon: empty-state write failed: %s", exc)
+
+
 def _read_qa_state() -> dict:
     try:
         return json.loads(_qa._QA_STATE_FILE.read_text()) if _qa._QA_STATE_FILE.exists() else {}
@@ -312,6 +335,7 @@ class QADaemon:
 
         unique_alerts = _deduplicate(determ_alerts, previous_alerts)
         if not unique_alerts and not determ_alerts:
+            _write_empty_state(existing)
             return
 
         final_alerts = _merge_alerts(unique_alerts, determ_alerts)
@@ -336,10 +360,12 @@ class QADaemon:
             "smith_actions": smith_actions,
         })
 
+        now = datetime.now(timezone.utc).isoformat()
         qa_state = {
-            "ts":      datetime.now(timezone.utc).isoformat(),
-            "alerts":  final_alerts,
-            "history": history[-20:],
+            "ts":         now,
+            "updated_at": now,
+            "alerts":     final_alerts,
+            "history":    history[-20:],
         }
         _store.save(_qa._QA_STATE_FILE, qa_state, indent=None)
         try:

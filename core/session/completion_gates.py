@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
 from core.session import phases as _ph
-from core.session.completion import (Blocker, Collected, CompletionInputs, QaAlert, SurfaceGap,
-                                     safe_qualifier)
+from core.session.completion import (FIX_FLAGS, SKIP_REASONS, Blocker, Collected,
+                                     CompletionInputs, QaAlert, SurfaceGap, safe_qualifier)
 from core.session.readiness import Evidence, Readiness, _is_high, owed_skills_by_gate
 
 # Endpoint-default / cross-cutting cell types — closed by Phase 0 auto-close, NOT by the model
@@ -67,6 +67,56 @@ def qa_rows(alerts: Iterable[QaAlert]) -> list[Blocker]:
         out.append(Blocker("qa_alert", f"qa:{a.code}", evidence=ev,
                            qualifier=safe_qualifier(a.code)))
     return out
+
+
+COMPOSITION_CODE = "COMPOSITION_UNATTEMPTED"
+QA_STALE = "qa_stale"        # degraded note prefix: '<prefix>:<code>' (the code is validated)
+QA_PHANTOM = "qa_phantom"
+
+
+def _open_bridge_refs(r: Readiness | None) -> tuple[set, set]:
+    """The readiness bridge_open obligation keys and their BLOCKED finding ids. Readiness (whose
+    bridges are phantom-filtered by ``phases.bridge_items``) is the authority on what is open."""
+    keys: set = set()
+    ids: set = set()
+    if r is None:
+        return keys, ids
+    for o in r.owed(kind="bridge_open", blocking_only=False):
+        keys.add(o.key)
+        ids.update(str(e.value) for e in o.evidence if e.label == "blocked")
+    return keys, ids
+
+
+def _composition_open(a: QaAlert, r: Readiness | None) -> bool:
+    """A COMPOSITION_UNATTEMPTED alert is dischargeable only while one of its refs (a bridge key,
+    or a finding id) is still an open readiness bridge; an alert without refs (written before
+    C5) blocks while ANY bridge is open."""
+    keys, ids = _open_bridge_refs(r)
+    if not keys:
+        return False
+    if not a.refs:
+        return True
+    return any(ref in keys or ref in ids for ref in a.refs)
+
+
+def qa_gate(alerts: Iterable[QaAlert], r: Readiness | None) -> list[Blocker] | Collected:
+    """The qa_alert GATES row. C5 ('qa_fresh'): an alert blocks only when the QA state is FRESH
+    (written within ``QA_FRESH_S``) and — for COMPOSITION_UNATTEMPTED — not phantom (a ref is an
+    open readiness bridge). A stale or phantom alert is reported as a degraded advisory note, so it
+    stays visible but can no longer hold completion forever."""
+    alerts = tuple(alerts or ())
+    if not FIX_FLAGS.get("qa_fresh"):
+        return qa_rows(alerts)
+    keep, notes = [], []
+    for a in alerts:
+        code = safe_qualifier(a.code) or "?"
+        if not a.fresh:
+            notes.append(f"{QA_STALE}:{code}")
+        elif a.code == COMPOSITION_CODE and not _composition_open(a, r):
+            notes.append(f"{QA_PHANTOM}:{code}")
+        else:
+            keep.append(a)
+    return Collected(qa_rows(keep), notes)
 
 
 def skill_gate_rows(gates: Sequence | None, r: Readiness) -> list[Blocker]:
@@ -292,10 +342,19 @@ def integrity_suspect_na_rows(cells: Sequence[dict], bypass_types: Mapping) -> l
                     evidence=tuple(Evidence("cell", s, True) for s in suspect[:_EVIDENCE_CAP]))]
 
 
+def _documented_skip(c: dict) -> bool:
+    """C8 ('skip_reason_ok'): a canonical ``skip_reason`` evidences a skipped cell (an explicit,
+    recorded gap — e.g. the agent's own policy block, or credentials it does not hold)."""
+    if not FIX_FLAGS.get("skip_reason_ok"):
+        return False
+    return str(c.get("skip_reason") or "").strip().lower() in SKIP_REASONS
+
+
 def integrity_skipped_rows(cells: Sequence[dict]) -> list[Blocker]:
     skipped = [c for c in cells
                if c["status"] == "skipped"
-               and not any(kw in c.get("notes", "").lower() for kw in _WAF_KEYWORDS)]
+               and not any(kw in c.get("notes", "").lower() for kw in _WAF_KEYWORDS)
+               and not _documented_skip(c)]
     if not skipped:
         return []
     return [Blocker("integrity_skipped_unevidenced", "integrity:skipped", count=len(skipped),
@@ -405,7 +464,8 @@ GATES: tuple[Gate, ...] = (
          lambda inp: skill_gate_rows((inp.session or {}).get("gates"), inp.readiness)),
     Gate("phase_open", lambda inp: inp.policy.enforce_coverage and not inp.policy.ctf,
          phase_open_gate),
-    Gate("qa_alert", _always, lambda inp: qa_rows(inp.qa_alerts)),
+    Gate("qa_alert", _always,
+         lambda inp: qa_gate(inp.qa_alerts, inp.final_readiness or inp.readiness)),
     Gate("lead_pending", _always, lambda inp: lead_rows(inp.findings)),
     Gate("diagram_missing", _always, lambda inp: diagram_rows(inp.findings)),
     Gate("spider_missing", _always, lambda inp: spider_rows(inp.effective_tools)),

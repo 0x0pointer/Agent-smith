@@ -234,6 +234,7 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
 
     # Resolve the intervention in the run's own doc (mirrors core.session.resolve_intervention).
     iv = doc.get("intervention")
+    pending_code = str(iv.get("code") or "") if isinstance(iv, dict) else ""
     history = doc.setdefault("intervention_history", [])
     history[:] = [h for h in history if h is not None]
     if isinstance(iv, dict):
@@ -242,23 +243,26 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         history.append(iv)
     doc["intervention"] = None
 
-    choice_u = choice.upper().replace(" ", "_")
+    # C3b: hir_choice also strips a trailing ':' (a colon-format option's choice).
+    from core.session.completion import FINALIZE_SIGNOFF, hir_choice, operator_signoff
+    choice_u = hir_choice(choice)
     terminal_choice = choice_u in _TERMINAL_CHOICES
     already_terminal = doc.get("status") in _RUN_TERMINAL_STATUSES
+    signoff = terminal_choice and operator_signoff(pending_code, choice)
     if not terminal_choice and not already_terminal:
         doc["status"] = "running"
+    if signoff and not already_terminal:
+        doc["quality_gate"] = FINALIZE_SIGNOFF[0]      # C3c: a passed, operator-signed-off end
     _write_run_session(run_id, doc, path)
 
     human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
     if terminal_choice and not already_terminal:
         aborted = choice_u == "ABORT"
+        reason = ("operator_abort" if aborted else
+                  FINALIZE_SIGNOFF[1] if signoff else "operator_accept_partial")
         try:
-            orchestrator._end_run(
-                run_id,
-                "stopped" if aborted else "complete",
-                "operator_abort" if aborted else "operator_accept_partial",
-            )
+            orchestrator._end_run(run_id, "stopped" if aborted else "complete", reason)
         except Exception as exc:
             return _service_unavailable("intervention_terminal", exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc)))
         return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})

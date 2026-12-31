@@ -246,7 +246,9 @@
         const optEl = document.getElementById('hir-options');
         optEl.innerHTML = '';
         (iv.options || []).forEach(opt => {
-          const choice = opt.split('—')[0].trim().split(' ')[0];
+          // The choice is the first word before the em-dash; a legacy colon-format option
+          // ('ACCEPT_PARTIAL: …') would yield 'ACCEPT_PARTIAL:', which no terminal check matched.
+          const choice = opt.split('—')[0].trim().split(' ')[0].replace(/:+$/, '');
           const btn = document.createElement('button');
           btn.className = 'hir-opt-btn';
           btn.textContent = opt.length > 60 ? opt.slice(0, 60) + '…' : opt;

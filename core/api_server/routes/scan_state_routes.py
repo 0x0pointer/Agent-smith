@@ -167,6 +167,7 @@ async def api_intervention_respond(request: Request) -> JSONResponse:
         from core.steering import steering_queue, RESUME_REQUIRED
         # Force-reload before mutating — see api_intervention docstring for why.
         scan_session.load_from_disk(force=True)
+        pending_code = str((scan_session.get_intervention() or {}).get("code") or "")
         scan_session.resolve_intervention(choice, message)
         human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
@@ -174,7 +175,16 @@ async def api_intervention_respond(request: Request) -> JSONResponse:
         # the choice and returns the scan to 'running' — so without this, ACCEPT_PARTIAL
         # / ABORT just bounce the agent back into the same blockers and re-fire the HIR
         # (the write-only-resolution loop). Terminal choices must actually end the scan.
-        choice_u = choice.upper().replace(" ", "_")
+        # C3b: hir_choice also strips a trailing ':' (a colon-format option's choice).
+        from core.session.completion import FINALIZE_SIGNOFF, hir_choice, operator_signoff
+        choice_u = hir_choice(choice)
+        if operator_signoff(pending_code, choice):
+            # C3c: the operator SIGNED OFF a saturated, held run — a passed completion, not a
+            # failed force-complete.
+            scan_session.complete(
+                notes=message or "operator sign-off — completed after all phases saturated",
+                stop_reason=FINALIZE_SIGNOFF[1], quality_gate=FINALIZE_SIGNOFF[0])
+            return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
         if choice_u in ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT"):
             aborted = choice_u == "ABORT"
             scan_session.complete(

@@ -93,13 +93,16 @@ def test_priorities_table_after_c13():
 
 
 # The fixes landed so far (their flags default ON; every other flag stays OFF until it lands).
-LANDED_FLAGS = {"paused_noop"}       # C6 (S8); C2b/C12/C15/C14/C9/C13/C10a are unflagged
+# C6 (S8); C3b/C3c/C5/C7/C8 (S10). C2b/C12/C15/C14/C9/C13/C10a/C4 are unflagged.
+LANDED_FLAGS = {"paused_noop", "hir_emdash", "signoff_passed", "qa_fresh", "benchmark_terminate",
+                "skip_reason_ok"}
 
 
 def test_fix_flags_on_only_for_landed_fixes():
     assert C.FIX_FLAGS
     assert {k for k, on in C.FIX_FLAGS.items() if on} == LANDED_FLAGS
-    assert set(C.FIX_FLAGS) == {"paused_noop", "hir_emdash", "qa_fresh", "benchmark_terminate",
+    assert set(C.FIX_FLAGS) == {"paused_noop", "hir_emdash", "signoff_passed", "qa_fresh",
+                                "benchmark_terminate",
                                 "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
                                 "thorough_collects", "idle_escalate"}
     assert (C.MAX_ATTEMPTS, C.IDLE_MAX, C.QA_FRESH_S) == (4, 3, 360)

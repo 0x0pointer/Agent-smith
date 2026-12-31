@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, Literal, Sequence
+from typing import Callable, Literal, Mapping, Sequence
 
 from core.session import phases as _ph
 
@@ -384,20 +384,29 @@ def _high_obligations(fd: dict) -> list[Obligation]:
     return out
 
 
+def bridge_key(b: Mapping) -> str:
+    """The stable bridge_open obligation key of a graph bridge item (also the ref a QA
+    COMPOSITION_UNATTEMPTED alert carries, so completion can cross-check it — C5)."""
+    if b.get("kind") == "primitive_unblock":
+        return (f"bridge:primitive_unblock:{str(b.get('provider_id', ''))}>"
+                f"{str(b.get('blocked_id', ''))}")
+    fids = [str(x) for x in (b.get("finding_ids") or []) if x]
+    return f"bridge:lateral_pivot:{'>'.join(fids)}"
+
+
 def _bridge_obligations(fd: dict, bridges) -> list[Obligation]:
     out: list[Obligation] = []
     seen: set = set()
     for b in _ph.bridge_items(fd, bridges):
         kind = b.get("kind")
+        key = bridge_key(b)
         if kind == "primitive_unblock":
             pid, bid = str(b.get("provider_id", "")), str(b.get("blocked_id", ""))
-            key = f"bridge:primitive_unblock:{pid}>{bid}"
             ev = [Evidence("provider", pid, True), Evidence("blocked", bid, True)]
             if b.get("primitive"):
                 ev.append(Evidence("primitive", str(b.get("primitive")), True))
         else:   # lateral_pivot
             fids = [str(x) for x in (b.get("finding_ids") or []) if x]
-            key = f"bridge:lateral_pivot:{'>'.join(fids)}"
             ev = [Evidence("finding", x, True) for x in fids]
             if b.get("reached_host"):
                 ev.append(Evidence("host", str(b.get("reached_host")), True))

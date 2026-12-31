@@ -215,8 +215,12 @@ def _escalate_no_progress_hir() -> None:
         ]
     try:
         from core import session as scan_session
+        from core.session.completion import hir_options
+        # C3b: stored == displayed em-dash options — the dashboard derives the choice from the
+        # text before the em-dash, so a colon option's ACCEPT_PARTIAL / COMPLETE never ended it.
         scan_session.trigger_intervention(
-            code="HIR_NO_PROGRESS", situation=situation, tried=tried, options=options,
+            code="HIR_NO_PROGRESS", situation=situation, tried=tried,
+            options=list(hir_options(options)),
         )
     except Exception:
         _log.exception("no-progress HIR escalation failed")
