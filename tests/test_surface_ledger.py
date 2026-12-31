@@ -256,7 +256,8 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
             "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}},
         complete_attempts=0, analysis_passes=0,
     ))
-    monkeypatch.setattr(st, "_collect_completion_blockers", lambda data, effective, r=None: [])
+    from core.session import completion as C
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected())
     st._complete_attempts = 0
     st._analysis_passes = 0
     st._last_blocker_count = None

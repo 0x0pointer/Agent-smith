@@ -396,6 +396,10 @@ class PreInputs:
     surface: SurfaceGap | None = None
     tool_invocations: int = 0
     resolved_force_count: int = 0
+    # TRANSITIONAL (S3-S7): the doc's ``analysis_passes`` while the in-memory globals still carry
+    # ``counters`` — the thorough floor reconciles up to it (Fix 6a). Folded into
+    # ``Counters.from_doc`` at C3a/S7.
+    legacy_doc_passes: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -409,6 +413,13 @@ class CompletionInputs(PreInputs):
     signed_off_complete: bool = False
     intervention_pending: bool = False
     session: Mapping = field(default_factory=dict)   # the doc the skill/phase rows read
+    whitebox: bool = False                           # the thorough brief's white-box variant
+    # TRANSITIONAL: the finalize-eligibility Readiness. Equal to ``readiness`` on a running scan;
+    # on a non-running one ``readiness`` is the EMPTY live view (what the blockers and the
+    # keep-working text see today) while finalize is judged on the full snapshot (the legacy
+    # ``_fully_saturated``). None => ``readiness``. Dropped once a paused scan never reaches
+    # decide (C6).
+    final_readiness: Readiness | None = None
     degraded: tuple[str, ...] = ()
 
 
@@ -446,6 +457,13 @@ class Verdict:
     readiness: Readiness | None = None
     degraded: tuple[str, ...] = ()
     applied: tuple[str, ...] = ()
+    # TRANSITIONAL (S3-S7): the exact legacy session-doc counter keys this verdict writes
+    # (``complete_attempts`` / ``analysis_passes``) while ``counters`` is what the in-memory
+    # globals become — the legacy flow persists the attempt BEFORE the refund / clean reset, so
+    # the two differ until C3a puts the counters in the doc only. None => no doc counter write.
+    legacy_doc: Mapping | None = None
+    policy: Policy | None = None                # what the renderer needs (condensed, floor, …)
+    steering: tuple = ()                        # filled by apply: (id, trigger, priority, message)
 
     def __post_init__(self):
         _check_invariants(self)
@@ -475,7 +493,8 @@ def _check_invariants(v: Verdict) -> None:
         raise VerdictInvariantError(f"{v.outcome} verdict carries blockers (use the directive)")
     # I2 — over / paused write nothing.
     if v.outcome in ("over", "paused"):
-        if v.counters is not None or v.effects or v.hir is not None or v.finalize is not None:
+        if (v.counters is not None or v.effects or v.hir is not None or v.finalize is not None
+                or v.legacy_doc is not None):
             raise VerdictInvariantError(f"{v.outcome} verdict must carry no writes")
     # I5 — finalize only when eligible, or on a 'failed' terminate path.
     if v.outcome == "finalize" and v.finalize is None:
@@ -490,6 +509,265 @@ def _check_invariants(v: Verdict) -> None:
             raise VerdictInvariantError("finalize without a finalize-eligible readiness")
     if v.outcome == "keep_working" and v.directive is None:
         raise VerdictInvariantError("keep_working verdict without a directive")
+
+
+# ── the decision (S3): precheck → nudge → decide, pure and total ───────────────────────────
+#
+# With every FIX_FLAGS entry off this reproduces the pre-refactor session(action='complete') flow
+# (pinned by tests/test_completion_characterization.py):
+#   P0  no session / terminal status                         -> over (no writes)
+#   P2  deep-pivot hosts pending                             -> blocked[deep_pivot] (uncounted; the
+#       ladder reads the CURRENT attempts, so a stale count can escalate)
+#   N0  a new uncovered-surface fingerprint                  -> blocked[surface_uncovered] once per
+#       fingerprint (uncounted; same ladder read)
+#   D0  thorough: passes' = max(passes, doc passes) + 1; below the floor -> keep_working(pass)
+#       at/after the floor: finalize-eligible -> hold | finalize, else keep_working (the thorough
+#       path never collects quality gates and never counts an attempt — B1/C1)
+#   D1  standard: attempts' = attempts + 1; collected blockers -> refund (condensed) -> escalate
+#       at max_attempts, else blocked
+#   D2  standard, clean: finalize-eligible -> hold (attended, not signed off) | finalize
+#   D4  otherwise keep_working (attempts reset)
+# The verdict keeps the blockers in COLLECTION order (the full wall renders in that order);
+# ``Verdict.top()`` picks the condensed one by (priority, collection index).
+
+_TERMINAL_FALLBACK = ("complete", "incomplete_with_unresolved_blockers", "limit_reached")
+
+FORCE_COMPLETE_OPTIONS_STORED: tuple[str, ...] = (
+    "CONTINUE: Give Smith specific instructions to resolve the remaining blockers and it will "
+    "retry (recommended)",
+    "SKIP_CELLS: Tell Smith which specific cells or endpoint types to mark as skipped",
+    "REDUCE_SCOPE: Specify which checks to drop (e.g. 'skip all rate_limit cells')",
+    "ACCEPT_PARTIAL: Force-complete with current coverage; unresolved items flagged in the report",
+)
+SIGNOFF_SITUATION = (
+    "All three phases are saturated (deep exploitation → systematic coverage → synthesis). The "
+    "scan is READY TO COMPLETE and is holding for your sign-off — this operator-attended run "
+    "never self-marks complete. Review the findings and the coverage matrix, then finalize from "
+    "the dashboard (Complete Scan), or resume it to keep hunting / widen coverage.")
+SIGNOFF_OPTIONS: tuple[str, ...] = (
+    "COMPLETE — finalize the scan (dashboard Complete Scan button)",
+    "KEEP_GOING — resume and keep hunting / widen coverage",
+)
+FINALIZE_PASSED = ("passed", "autonomous_saturated")
+
+
+def _terminal_statuses() -> tuple[str, ...]:
+    try:   # the ONE terminal set (core.session.persistence); lazy so this module stays leaf-light
+        from core.session.persistence import _TERMINAL_STATUSES
+        return tuple(_TERMINAL_STATUSES)
+    except Exception:
+        return _TERMINAL_FALLBACK
+
+
+def force_complete_hir(n_blockers: int, attempts: int) -> HirRequest:
+    """The HIR_FORCE_COMPLETE request (stored options in the legacy colon format until C3b)."""
+    situation = (
+        f"{n_blockers} real quality-gate blocker(s) require actual work, "
+        f"not retries. Smith called complete() {attempts} times instead of "
+        "addressing them. The options below are HUMAN OVERRIDES — Smith "
+        "should keep doing blocker work (re-test cells, chain required "
+        "skills, file missing artifacts) until you tell it otherwise.")
+    tried = tuple(f"complete() attempt {i + 1}/{attempts}" for i in range(min(attempts, 5)))
+    return HirRequest("HIR_FORCE_COMPLETE", situation, tried, FORCE_COMPLETE_OPTIONS_STORED)
+
+
+def signoff_hir() -> HirRequest:
+    """The one-time completion sign-off request. ``facts`` are rendered from the readiness by the
+    shell (``completion_render.signoff_facts``) when it is raised."""
+    return HirRequest("HIR_COMPLETION_SIGNOFF", SIGNOFF_SITUATION, (), SIGNOFF_OPTIONS)
+
+
+def signed_off_complete(doc: Mapping | None) -> bool:
+    """True when the MOST RECENT completion-sign-off HIR was resolved with a COMPLETE choice (a
+    later KEEP_GOING re-opens the hold). Pure over the doc's intervention history."""
+    hist = (doc or {}).get("intervention_history") if isinstance(doc, Mapping) else None
+    for iv in reversed(hist or []):
+        if not isinstance(iv, dict) or iv.get("code") != "HIR_COMPLETION_SIGNOFF":
+            continue
+        choice = str((iv.get("resolution") or {}).get("choice") or "").strip().upper()
+        return choice.startswith("COMPLETE")
+    return False
+
+
+class Collected(tuple):
+    """``collect()``'s result: the blockers (a tuple) plus the families that raised."""
+    degraded: tuple[str, ...] = ()
+
+    def __new__(cls, blockers=(), degraded=()):
+        obj = super().__new__(cls, blockers)
+        obj.degraded = tuple(degraded)
+        return obj
+
+
+_WARNED_GATES: set = set()
+
+
+def _warn_gate_once(family: str, exc: Exception) -> None:
+    if family in _WARNED_GATES:
+        return
+    _WARNED_GATES.add(family)
+    import logging
+    logging.getLogger(__name__).warning("completion gate %s failed (no blocker): %s", family, exc)
+
+
+def collect(inp: CompletionInputs) -> Collected:
+    """Walk ``completion_gates.GATES`` (looked up at call time) in the legacy collection order.
+    Each row is fail-soft: a raising row yields no blocker and names its family in
+    ``.degraded`` (warned once)."""
+    from core.session import completion_gates as _cg
+    out: list[Blocker] = []
+    degraded: list[str] = []
+    for gate in _cg.GATES:
+        try:
+            if not gate.applies(inp):
+                continue
+            out.extend(b for b in (gate.fn(inp) or []) if isinstance(b, Blocker))
+        except Exception as exc:
+            degraded.append(gate.family)
+            _warn_gate_once(gate.family, exc)
+    return Collected(out, degraded)
+
+
+def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy,
+            legacy_doc: Mapping | None, effects: frozenset, degraded: tuple = ()) -> Verdict:
+    """A blocking verdict: escalate once ``counters.attempts`` reached ``policy.max_attempts``,
+    else blocked."""
+    if counters.attempts >= policy.max_attempts:
+        return Verdict("escalate", blockers=blockers, hir=force_complete_hir(len(blockers),
+                                                                            counters.attempts),
+                       counters=counters, legacy_doc=legacy_doc, effects=effects,
+                       degraded=degraded, policy=policy)
+    return Verdict("blocked", blockers=blockers, counters=counters, legacy_doc=legacy_doc,
+                   effects=effects, degraded=degraded, policy=policy)
+
+
+def precheck(pre: PreInputs) -> Verdict | None:
+    """over / the deep-pivot wall / None (continue). Pure; never raises (an internal error means
+    'no wall', like the legacy fail-soft deep-pivot check)."""
+    try:
+        if pre.status is None or pre.status in _terminal_statuses():
+            return Verdict("over", policy=pre.policy)
+    except Exception:
+        return None
+    try:
+        if pre.policy.deep_pivot and pre.deep_pivot_pending:
+            from core.session.completion_gates import deep_pivot_rows
+            rows = tuple(deep_pivot_rows([e.value for e in pre.deep_pivot_pending],
+                                         pre.deep_pivot_reachable))
+            if rows:
+                return _ladder(rows, counters=pre.counters, policy=pre.policy, legacy_doc=None,
+                               effects=frozenset({"steer"}))
+    except Exception:
+        return None
+    return None
+
+
+def nudge(pre: PreInputs) -> Verdict | None:
+    """The bounded cover-before-complete nudge: blocked[surface_uncovered] once per distinct
+    uncovered-surface fingerprint, else None. Uncounted. Pure; never raises."""
+    try:
+        from core.session.completion_gates import surface_rows
+        rows = tuple(surface_rows(pre.surface, pre.counters.surface_fingerprint))
+        if not rows:
+            return None
+        counters = pre.counters.replace(surface_fingerprint=pre.surface.fingerprint)
+        return _ladder(rows, counters=counters, policy=pre.policy, legacy_doc=None,
+                       effects=frozenset({"steer", "mark_nudged"}))
+    except Exception:
+        return None
+
+
+def _pending_cells(matrix: Mapping | None) -> int:
+    cells = (matrix or {}).get("matrix", []) if isinstance(matrix, Mapping) else []
+    return sum(1 for c in cells or [] if isinstance(c, dict) and c.get("status") == "pending")
+
+
+def _directive(inp: CompletionInputs, thorough_pass: tuple[int, int] | None = None) -> Directive:
+    return Directive(phase=inp.readiness.phase, readiness=inp.readiness,
+                     pending_cells=_pending_cells(inp.matrix), thorough_pass=thorough_pass,
+                     whitebox=bool(inp.whitebox))
+
+
+def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, legacy_doc: Mapping,
+            effects: frozenset, degraded: tuple) -> Verdict:
+    """Finalize-eligible: hold for an attending operator who has not signed off (one sign-off HIR,
+    none while an intervention is already pending), else finalize ('passed')."""
+    pol = inp.policy
+    if pol.operator_attended and not inp.signed_off_complete:
+        return Verdict("hold", hir=None if inp.intervention_pending else signoff_hir(),
+                       counters=held, legacy_doc=legacy_doc, effects=effects,
+                       readiness=inp.readiness, degraded=degraded, policy=pol)
+    return Verdict("finalize", finalize=FINALIZE_PASSED, counters=done, legacy_doc=legacy_doc,
+                   effects=effects, readiness=inp.final_readiness or inp.readiness,
+                   degraded=degraded, policy=pol)
+
+
+def _decide(inp: CompletionInputs) -> Verdict:
+    pol, c = inp.policy, inp.counters
+    final_r = inp.final_readiness or inp.readiness
+    degraded = tuple(inp.degraded)
+    if pol.thorough:
+        # D0 — every thorough complete() credits a pass (reconciled up to the doc, Fix 6a).
+        passes = max(c.passes, _nonneg(inp.legacy_doc_passes)) + 1
+        held = c.replace(passes=passes)
+        doc = {"analysis_passes": passes}
+        if passes < pol.min_passes:
+            return Verdict("keep_working", directive=_directive(inp, (passes, pol.min_passes)),
+                           counters=held, legacy_doc=doc, readiness=inp.readiness,
+                           degraded=degraded, policy=pol)
+        if final_r.finalize_eligible:
+            return _finish(inp, held=held, done=held.replace(attempts=0, passes=0),
+                           legacy_doc=doc, effects=frozenset(), degraded=degraded)
+        return Verdict("keep_working", directive=_directive(inp), counters=held, legacy_doc=doc,
+                       readiness=inp.readiness, degraded=degraded, policy=pol)
+    # D1 — the standard path counts the attempt (persisted before the refund / reset).
+    attempts = c.attempts + 1
+    doc = {"complete_attempts": attempts, "analysis_passes": c.passes}
+    blockers = collect(inp)
+    degraded = degraded + tuple(getattr(blockers, "degraded", ()) or ())
+    blockers = tuple(b for b in blockers if isinstance(b, Blocker))
+    if blockers:
+        last = c.last_blocker_count
+        if pol.condensed:   # progress-aware refund: one-at-a-time fixing is not stalling
+            if last is not None and len(blockers) < last:
+                attempts = 1
+            last = len(blockers)
+        effects = {"steer"}
+        if any(b.kind == "adjudication_pending" for b in blockers):
+            effects.add("log_adjudication")
+        return _ladder(blockers, counters=c.replace(attempts=attempts, last_blocker_count=last),
+                       policy=pol, legacy_doc=doc, effects=frozenset(effects), degraded=degraded)
+    clean = c.replace(attempts=attempts, last_blocker_count=None)
+    if final_r.finalize_eligible:
+        return _finish(inp, held=clean, done=clean.replace(attempts=0, passes=0), legacy_doc=doc,
+                       effects=frozenset({"digest"}), degraded=degraded)
+    return Verdict("keep_working", directive=_directive(inp), counters=clean.replace(attempts=0),
+                   legacy_doc=doc, effects=frozenset({"digest", "steer"}),
+                   readiness=inp.readiness, degraded=degraded, policy=pol)
+
+
+def decide(inp: CompletionInputs) -> Verdict:
+    """The completion decision over the post-settle inputs. Pure and TOTAL: an internal error
+    (including a verdict that would violate an invariant) yields keep_working with
+    degraded=('decide',) and no writes — never blocked, never finalize (I3)."""
+    try:
+        return _decide(inp)
+    except Exception:
+        return _fallback(inp)
+
+
+def _fallback(inp) -> Verdict:
+    try:
+        r = inp.readiness if isinstance(inp.readiness, Readiness) else None
+    except Exception:
+        r = None
+    if r is None:
+        from core.session import phases as _ph
+        r = Readiness(phase=_ph.EXPLOIT, enforce_deep=True)
+    pol = getattr(inp, "policy", None)
+    return Verdict("keep_working", directive=Directive(phase=r.phase, readiness=r),
+                   readiness=r, degraded=("decide",),
+                   policy=pol if isinstance(pol, Policy) else None)
 
 
 # Import-time assertion: every kind has a non-empty operator path, tag and discharge state.

@@ -1,6 +1,4 @@
 """Blocked-completion response builder + pending-steering surfacing."""
-import json
-
 from core import logger as log
 from core import session as scan_session
 
@@ -17,34 +15,18 @@ def _pending_steer_block() -> str:
     steering_queue.json with status='pending' and are never seen.
     This helper surfaces them inline so the blocked path delivers them
     too. mark_injected is called so the envelope's nag mode picks up
-    from here on the next non-session tool call.
+    from here on the next non-session tool call. The wording lives in
+    completion_render.steer_block.
     """
     try:
         from core.steering import steering_queue
-        active = steering_queue.get_active()
-        if not active:
+        from .completion_render import blocked_steer_order, steer_block, steering_tuples
+        steering = blocked_steer_order(steering_tuples(steering_queue.get_active()))
+        if not steering:
             return ""
-        # Prioritise HUMAN_STEER messages — those are the human waiting
-        # for a reply. Other directives (QA-emitted) come below.
-        human = [d for d in active if d.trigger == "HUMAN_STEER"]
-        other = [d for d in active if d.trigger != "HUMAN_STEER"]
-        lines = []
-        for d in human:
-            lines.append(f"  ⚠ HUMAN MESSAGE [{d.priority.upper()}]: {d.message}")
-            steering_queue.mark_injected(d.id)
-        for d in other:
-            lines.append(f"  ⚠ STEERING [{d.priority.upper()}]: {d.message}")
-            steering_queue.mark_injected(d.id)
-        nag = (
-            "REPLY TO THE HUMAN NOW so they see your response on the dashboard: "
-            "call session(action='qa_reply', options={message: '<your reply>'}). "
-            "Without this call your reply never reaches the human."
-        ) if human else (
-            "Acknowledge with session(action='qa_reply', options={message: '<your reply>'}) "
-            "after acting on these directives."
-        )
-        return "\n\nPENDING DIRECTIVES (act on these BEFORE retrying complete()):\n" + \
-               "\n".join(lines) + "\n" + nag
+        for sid, *_rest in steering:
+            steering_queue.mark_injected(sid)
+        return steer_block(steering)
     except Exception:
         # Steering failures must never break tool dispatch.
         return ""
@@ -84,83 +66,20 @@ def _blocker_priority(b: str) -> int:
 
 
 def _build_blocker_response(blockers: list) -> str:
-    """Build the blocked-completion response string or HIR JSON."""
+    """Build the blocked-completion response string or HIR JSON — RENDER ONLY (no HIR trigger:
+    the escalation is completion_run.apply's). Surfaces (and marks) pending steering."""
+    from .completion_render import blocked_log_line, blocked_text, escalate_payload
     steer_block = _pending_steer_block()
-    if _st._complete_attempts >= _st._MAX_COMPLETE_ATTEMPTS:
-        attempts = _st._complete_attempts
-        log.note(f"HIR triggered after {attempts} blocked complete() attempts. Blockers: {'; '.join(b[:80] for b in blockers)}")
-        # Reframed situation text: blockers-first, options-are-for-human.
-        # Earlier copy emphasised SKIP_CELLS / ACCEPT_PARTIAL which Smith
-        # interpreted as "easy out" options for itself rather than human
-        # override switches, leading to the 29-attempt cascade where
-        # Smith picked the cheap "retry complete" path instead of doing
-        # the actual blocker-fix work.
-        scan_session.trigger_intervention(
-            code="HIR_FORCE_COMPLETE",
-            situation=(
-                f"{len(blockers)} real quality-gate blocker(s) require actual work, "
-                f"not retries. Smith called complete() {attempts} times instead of "
-                "addressing them. The options below are HUMAN OVERRIDES — Smith "
-                "should keep doing blocker work (re-test cells, chain required "
-                "skills, file missing artifacts) until you tell it otherwise."
-            ),
-            tried=[f"complete() attempt {i+1}/{attempts}" for i in range(min(attempts, 5))],
-            options=[
-                "CONTINUE: Give Smith specific instructions to resolve the remaining blockers and it will retry (recommended)",
-                "SKIP_CELLS: Tell Smith which specific cells or endpoint types to mark as skipped",
-                "REDUCE_SCOPE: Specify which checks to drop (e.g. 'skip all rate_limit cells')",
-                "ACCEPT_PARTIAL: Force-complete with current coverage; unresolved items flagged in the report",
-            ],
-        )
-        payload = {
-            "status": "HUMAN_INTERVENTION_REQUIRED",
-            "code": "HIR_FORCE_COMPLETE",
-            "situation": (
-                f"complete() BLOCKED by {len(blockers)} real quality gates after "
-                f"{attempts} attempts. DO NOT retry — address the blockers first. "
-                "If a pending HUMAN MESSAGE is present, REPLY first via qa_reply."
-            ),
-            "blockers": blockers[:5],
-            "options": [
-                "CONTINUE — human gives specific blocker-fix instructions (recommended)",
-                "SKIP_CELLS — specify cells/endpoint types to skip",
-                "REDUCE_SCOPE — drop specific checks",
-                "ACCEPT_PARTIAL — force-complete with documented gaps",
-            ],
-            "how_to_respond": "Use the dashboard 'Send to Smith' panel, or call session(action='resume', options={choice: '...', message: '...'})",
-            "scan_paused": True,
-        }
-        result = json.dumps(payload, indent=2)
-        if steer_block:
-            result = result + steer_block
-        return result
+    texts = [str(b) for b in blockers]
+    attempts = _st._complete_attempts
+    if attempts >= _st._MAX_COMPLETE_ATTEMPTS:
+        return escalate_payload(texts, attempts) + steer_block
     depth = (scan_session.get() or {}).get("depth", "")
-    total = len(blockers)
-    if _st._condensed_directives() and total > 1:
-        # Serialize: surface only the highest-priority blocker so it fits a small
-        # context window. The progress-aware counter in _do_complete refunds the
-        # attempt budget as the count drops, so one-per-call fixing won't trip HIR.
-        shown = [min(blockers, key=_blocker_priority)]
-        header = (
-            f"complete BLOCKED — {total} blockers remain; fixing them ONE AT A TIME so each "
-            f"fits your context. Fix THIS one, then call session(action='complete') again for "
-            f"the next:\n\n"
-        )
-    elif scan_session.is_thorough_like(depth) and _st._analysis_passes < _st._min_iterations():
-        shown = blockers
-        _mi = _st._min_iterations()
-        header = (
-            f"complete BLOCKED — thorough scan requires {_mi} analysis passes "
-            f"(quality-clean passes: {_st._analysis_passes}/{_mi}):\n\n"
-        )
-    else:
-        shown = blockers
-        header = f"complete BLOCKED (attempt {_st._complete_attempts}/{_st._MAX_COMPLETE_ATTEMPTS}) — fix the following first:\n\n"
-    msg = header + "\n\n".join(f"  [{i+1}] {b}" for i, b in enumerate(shown))
-    if steer_block:
-        msg = msg + steer_block
-    log.note(
-        f"complete blocked (attempt {_st._complete_attempts}, analysis_passes={_st._analysis_passes}, "
-        f"blockers={total}, shown={len(shown)}): {'; '.join(b[:80] for b in blockers)}"
-    )
-    return msg
+    thorough = scan_session.is_thorough_like(depth)
+    msg, shown = blocked_text(
+        texts, [_blocker_priority(t) for t in texts], attempts=attempts,
+        max_attempts=_st._MAX_COMPLETE_ATTEMPTS, passes=_st._analysis_passes,
+        min_passes=_st._min_iterations() if thorough else 0,
+        condensed=_st._condensed_directives(), thorough=thorough)
+    log.note(blocked_log_line(texts, attempts=attempts, passes=_st._analysis_passes, shown=shown))
+    return msg + steer_block

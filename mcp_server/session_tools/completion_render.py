@@ -1,0 +1,309 @@
+"""Completion render — the text session(action='complete') returns for a ``Verdict``.
+
+The decision is made by ``core.session.completion`` (pure) and its effects are applied by
+``completion_run``; this module only turns a Verdict into words. Each piece of wording has ONE
+home here (the legacy builders — ``_build_blocker_response``, ``_thorough_keep_working_response``,
+``_completion_held_for_operator``, ``_autonomous_finalize`` — are thin wrappers over it).
+
+S4-S8 PARITY: the output is byte-identical to the pre-refactor flow — a blocker line is its
+``legacy_text``, the HIR_FORCE_COMPLETE payload shows today's em-dash options while the stored ones
+stay in the colon format (C3b), and the 'thorough scan requires N passes' header survives (C14).
+
+Reads (no writes): the deepen briefs (``_st._deepen_brief*`` — patchable on the facade), the
+uncovered-surface advisory line and the readiness renderer. Steering is passed in as
+``(id, trigger, priority, message)`` tuples already read (and marked) by the caller.
+"""
+from __future__ import annotations
+
+import json
+
+from core.session import completion as C
+
+SCAN_OVER_TEXT = (
+    "SCAN IS OVER — the operator finalized or cleared this scan from the "
+    "dashboard. Do NOT call session(action='complete') again and do NOT "
+    "start a new scan. Write one brief final summary of the findings for "
+    "the user, then END your turn."
+)
+HELD_TEXT = (
+    "COMPLETION HELD — all three phases are saturated, but this operator-attended run does "
+    "NOT self-complete: the final sign-off is the operator's, via the dashboard. The scan is "
+    "now PAUSED awaiting that decision. Write ONE brief final summary of the findings for the "
+    "operator, then END your turn. Do NOT call session(action='complete') again and do NOT "
+    "start a new scan — the operator finalizes it (Complete Scan), or resumes you to keep "
+    "hunting, from the dashboard."
+)
+FINALIZED_TEXT = (
+    "SCAN COMPLETE — all three phases saturated (deep exploitation → systematic coverage → "
+    "synthesis). Findings, chains and the coverage matrix are persisted. Write ONE brief final "
+    "summary of the findings for the user, then END your turn. Do NOT start a new scan."
+)
+FINALIZE_NOTES = (
+    "autonomous completion — all phases saturated (deep exploitation, systematic "
+    "coverage, synthesis); every applicable skill ran and every provable chain was pursued"
+)
+PAUSED_TEXT = ("SCAN PAUSED — an operator decision is pending ({code}). Do not call complete "
+               "again; END your turn and wait.")
+TERMINATED_TEXT = ("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run, no operator to answer: "
+                   "{tags}. Write one brief final summary of the findings, then END your turn.")
+FORCE_COMPLETE_OPTIONS_SHOWN = (
+    "CONTINUE — human gives specific blocker-fix instructions (recommended)",
+    "SKIP_CELLS — specify cells/endpoint types to skip",
+    "REDUCE_SCOPE — drop specific checks",
+    "ACCEPT_PARTIAL — force-complete with documented gaps",
+)
+
+
+# ── blockers ────────────────────────────────────────────────────────────────────────────
+
+def blocker_text(b: C.Blocker) -> str:
+    """One blocker line. S4-S8: the byte-identical legacy string when the row set one."""
+    if b.legacy_text is not None:
+        return b.legacy_text
+    qual = f" [{b.qualifier}]" if b.qualifier else ""
+    return f"{b.tag}{qual}: {b.why} Owed until: {b.discharged_by}."
+
+
+def blocked_text(texts: list[str], priorities: list[int], *, attempts: int, max_attempts: int,
+                 passes: int, min_passes: int, condensed: bool, thorough: bool
+                 ) -> tuple[str, int]:
+    """The blocked-completion message (header + numbered lines) and how many lines it shows.
+    Condensed profiles with more than one blocker show only the first lowest-priority one."""
+    total = len(texts)
+    if condensed and total > 1:
+        idx = min(range(total), key=lambda i: priorities[i])
+        shown = [texts[idx]]
+        header = (
+            f"complete BLOCKED — {total} blockers remain; fixing them ONE AT A TIME so each "
+            f"fits your context. Fix THIS one, then call session(action='complete') again for "
+            f"the next:\n\n"
+        )
+    elif thorough and passes < min_passes:
+        shown = list(texts)
+        header = (
+            f"complete BLOCKED — thorough scan requires {min_passes} analysis passes "
+            f"(quality-clean passes: {passes}/{min_passes}):\n\n"
+        )
+    else:
+        shown = list(texts)
+        header = (f"complete BLOCKED (attempt {attempts}/{max_attempts}) — fix the following "
+                  f"first:\n\n")
+    return header + "\n\n".join(f"  [{i + 1}] {b}" for i, b in enumerate(shown)), len(shown)
+
+
+def blocked_log_line(texts: list[str], *, attempts: int, passes: int, shown: int) -> str:
+    return (f"complete blocked (attempt {attempts}, analysis_passes={passes}, "
+            f"blockers={len(texts)}, shown={shown}): {'; '.join(b[:80] for b in texts)}")
+
+
+def hir_log_line(texts: list[str], attempts: int) -> str:
+    return (f"HIR triggered after {attempts} blocked complete() attempts. Blockers: "
+            f"{'; '.join(b[:80] for b in texts)}")
+
+
+def escalate_payload(texts: list[str], attempts: int) -> str:
+    """The HIR_FORCE_COMPLETE JSON shown to the agent."""
+    payload = {
+        "status": "HUMAN_INTERVENTION_REQUIRED",
+        "code": "HIR_FORCE_COMPLETE",
+        "situation": (
+            f"complete() BLOCKED by {len(texts)} real quality gates after "
+            f"{attempts} attempts. DO NOT retry — address the blockers first. "
+            "If a pending HUMAN MESSAGE is present, REPLY first via qa_reply."
+        ),
+        "blockers": list(texts[:5]),
+        "options": list(FORCE_COMPLETE_OPTIONS_SHOWN),
+        "how_to_respond": "Use the dashboard 'Send to Smith' panel, or call session(action='resume', options={choice: '...', message: '...'})",
+        "scan_paused": True,
+    }
+    return json.dumps(payload, indent=2)
+
+
+# ── steering ────────────────────────────────────────────────────────────────────────────
+
+def steering_tuples(active) -> tuple:
+    """Directive objects → ``(id, trigger, priority, message)`` (fail-soft per item)."""
+    out = []
+    for d in active or []:
+        try:
+            out.append((d.id, d.trigger, str(d.priority), str(d.message)))
+        except Exception:
+            continue
+    return tuple(out)
+
+
+def blocked_steer_order(steering) -> tuple:
+    """HUMAN_STEER first (the human is waiting for a reply), then the other directives."""
+    st = tuple(steering or ())
+    return tuple(s for s in st if s[1] == "HUMAN_STEER") + tuple(
+        s for s in st if s[1] != "HUMAN_STEER")
+
+
+def steer_block(steering) -> str:
+    """The 'PENDING DIRECTIVES' block appended to a blocked / escalate response, or ''."""
+    st = blocked_steer_order(steering)
+    if not st:
+        return ""
+    human = [s for s in st if s[1] == "HUMAN_STEER"]
+    lines = []
+    for _id, trigger, priority, message in st:
+        label = "HUMAN MESSAGE" if trigger == "HUMAN_STEER" else "STEERING"
+        lines.append(f"  ⚠ {label} [{priority.upper()}]: {message}")
+    nag = (
+        "REPLY TO THE HUMAN NOW so they see your response on the dashboard: "
+        "call session(action='qa_reply', options={message: '<your reply>'}). "
+        "Without this call your reply never reaches the human."
+    ) if human else (
+        "Acknowledge with session(action='qa_reply', options={message: '<your reply>'}) "
+        "after acting on these directives."
+    )
+    return "\n\nPENDING DIRECTIVES (act on these BEFORE retrying complete()):\n" + \
+           "\n".join(lines) + "\n" + nag
+
+
+def keep_working_steer(steering) -> str:
+    """The 'PENDING HUMAN INSTRUCTIONS' block appended to a standard keep-working, or ''."""
+    st = tuple(steering or ())
+    if not st:
+        return ""
+    lines = "\n".join(f"  ⚠ STEERING [{p.upper()}]: {m}" for _i, _t, p, m in st)
+    return "\n\nPENDING HUMAN INSTRUCTIONS — act on these now:\n" + lines
+
+
+# ── keep working / thorough pass / sign-off ─────────────────────────────────────────────
+
+def thorough_pass_text(i: int, m: int, whitebox: bool) -> str:
+    import mcp_server.session_tools as _st
+    brief = _st._deepen_brief_whitebox(i) if whitebox else _st._deepen_brief(i)
+    return (
+        f"THOROUGH PASS {i}/{m} — the scan is NOT done "
+        f"({m - i} more mandatory pass(es) after this). "
+        "Execute EVERY step below (re-run tools + skills at escalating aggression, "
+        "burn down pending coverage, chain confirmed findings), THEN call "
+        "session(action='complete') again to advance to the next pass:\n\n" + brief
+    )
+
+
+def keep_working_text(r, phase: str, pending_cells: int) -> str:
+    """The 'SCAN NOT YET COMPLETE' directive for ``phase``: what the phase still owes (rendered
+    from the readiness obligations — fenced evidence, no method) plus, in B and C, the residue an
+    earlier phase left behind (F7); prescriptive hints are a separate OPTIONAL block."""
+    from core.session import phases as _phases
+    from .recovery_build import (_SUGGESTED_HEADING, _exploit_hunt_call, _owed_block,
+                                 _residue_block, _synthesis_call)
+    header = (
+        "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
+        "Phases AUTO-ADVANCE A→B→C on genuine saturation of the current phase (the operator can also "
+        "advance early from the dashboard, or with a typed 'advance to phase B' / 'complete' steer). "
+        "Do NOT call session(complete) to force a phase advance, and do NOT stop or hand off; keep "
+        "doing the current phase's work — it advances on its own once this phase is genuinely drained. "
+        f"Current phase: {_phases.phase_label(phase)}."
+    )
+    # The ADVISORY uncovered per-instance surface (non-blocking). Fail-soft.
+    try:
+        from core.session import surface_ledger as _ledger
+        _adv = _ledger.advisory_line()
+        if _adv:
+            header += "\n" + _adv
+    except Exception:
+        pass
+    if phase == _phases.EXPLOIT:
+        return header + "\n\n" + _exploit_hunt_call(r)
+    if phase == _phases.SYNTHESIS:
+        return header + "\n\n" + _synthesis_call(r)
+    # COVERAGE (Phase B) — what the matrix still owes, plus any Phase-A residue (F7).
+    lines = [header]
+    lines.extend(_owed_block(r, _phases.COVERAGE, "Phase B still owes:"))
+    lines.extend(_residue_block(r))
+    # F4: only the ADVISORY owed skills (weak profiles) — the blocking ones are residue above.
+    missing: list[str] = []
+    if r is not None:
+        try:
+            from . import readiness_render as _render
+            missing = sorted({s for skills in _render.owed_skills_by_gate(
+                r, advisory_only=True).values() for s in skills})
+        except Exception:
+            missing = []
+    if missing:
+        lines.append(
+            f"  • Skills not yet run: {', '.join(missing)} — chain each APPLICABLE one and do its "
+            "work. If one cannot run here (false-positive trigger / absent precondition, e.g. "
+            "reverse-shell with no RCE), dismiss its gate with a documented dead-end instead of "
+            "re-chaining it: session(action='dismiss_gate', options={gate_id, rationale}).")
+    lines.append(_SUGGESTED_HEADING)
+    if pending_cells:
+        lines.append(
+            f"  • {pending_cells} coverage cells still pending — burn them down: "
+            "report(action='coverage', data={type:'sweep', max_cells:60}) repeatedly, then "
+            "report(action='coverage', data={type:'auto_crosscutting'}), then next_batch/bulk_tested.")
+    lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
+                 "to maximum impact and re-test at escalating aggression.")
+    lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
+                 "(the operator can also advance early from the dashboard). Once all three phases are "
+                 "saturated an operator-attended run HOLDS for the operator's dashboard sign-off (it "
+                 "never self-marks complete); a fully-autonomous run self-completes.")
+    return "\n".join(lines)
+
+
+def signoff_facts(r) -> list[str]:
+    """Factual one-liners for the sign-off HIR, from the readiness. Fail-soft."""
+    try:
+        from .readiness_render import signoff_summary
+        return signoff_summary(r)
+    except Exception:
+        return []
+
+
+# ── the verdict ─────────────────────────────────────────────────────────────────────────
+
+def _blocked_parts(v: C.Verdict, policy: C.Policy) -> tuple[str, int, list[str]]:
+    texts = [blocker_text(b) for b in v.blockers]
+    counters = v.counters or C.Counters()
+    msg, shown = blocked_text(texts, [b.priority for b in v.blockers],
+                              attempts=counters.attempts, max_attempts=policy.max_attempts,
+                              passes=counters.passes, min_passes=policy.min_passes,
+                              condensed=policy.condensed, thorough=policy.thorough)
+    return msg, shown, texts
+
+
+def log_line(v: C.Verdict) -> str | None:
+    """The activity note for a blocking verdict (None otherwise)."""
+    texts = [blocker_text(b) for b in v.blockers]
+    counters = v.counters or C.Counters()
+    if v.outcome == "escalate":
+        return hir_log_line(texts, counters.attempts)
+    if v.outcome == "blocked":
+        _msg, shown, _t = _blocked_parts(v, v.policy or C.Policy())
+        return blocked_log_line(texts, attempts=counters.attempts, passes=counters.passes,
+                                shown=shown)
+    return None
+
+
+def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> str:
+    """The session(action='complete') reply for ``v``. ``policy`` / ``steering`` default to the
+    ones the verdict carries (``steering`` is what apply read and marked)."""
+    policy = policy or v.policy or C.Policy()
+    steering = v.steering if steering is None else steering
+    if v.outcome == "over":
+        return SCAN_OVER_TEXT
+    if v.outcome == "paused":
+        return PAUSED_TEXT.format(code="intervention")
+    if v.outcome == "escalate":
+        texts = [blocker_text(b) for b in v.blockers]
+        return escalate_payload(texts, (v.counters or C.Counters()).attempts) + \
+            steer_block(steering)
+    if v.outcome == "blocked":
+        return _blocked_parts(v, policy)[0] + steer_block(steering)
+    if v.outcome == "terminate_partial":
+        return TERMINATED_TEXT.format(tags=", ".join(dict.fromkeys(b.tag for b in v.blockers)))
+    if v.outcome == "hold":
+        return HELD_TEXT
+    if v.outcome == "finalize":
+        return FINALIZED_TEXT
+    d = v.directive
+    if d.thorough_pass is not None:
+        return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox)
+    text = keep_working_text(d.readiness, d.phase, d.pending_cells)
+    if "steer" in v.effects:
+        text += keep_working_steer(steering)
+    return text

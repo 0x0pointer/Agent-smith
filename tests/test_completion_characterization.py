@@ -673,12 +673,14 @@ def test_blocked_steering_marks_all(env):
 
 @row("C15")
 def test_notes_are_ignored(env):
+    """S5 threads ``notes`` from the dispatcher into _do_complete / run(); the lifecycle notes stay
+    the default text until C15."""
     import inspect
-    assert list(inspect.signature(cmod._do_complete).parameters) == []
+    assert list(inspect.signature(cmod._do_complete).parameters) == ["notes"]
     env.session()
-    o = env.run()
-    assert o.outcome == "finalize"
-    assert o.completes[0]["notes"].startswith("autonomous completion")
+    out = cmod._do_complete("operator notes")
+    assert classify(out) == "finalize"
+    assert env.completes[0]["notes"].startswith("autonomous completion")
 
 
 @row("C12")

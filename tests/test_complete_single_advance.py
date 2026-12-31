@@ -2,8 +2,6 @@
 before the blockers, and threads one Readiness through blockers / finalize."""
 from __future__ import annotations
 
-from unittest.mock import patch
-
 import pytest
 
 import core.session as scan_session
@@ -11,6 +9,14 @@ import core.session.phases as ph
 from core.session import readiness
 import mcp_server.session_tools as st
 import mcp_server.session_tools.complete as cmod
+from core.session import completion as C
+from mcp_server.session_tools import completion_run as run_mod
+
+
+def _collect_returns(monkeypatch, *texts):
+    """S5: the decision walks ``completion.collect`` — patch it with typed blockers."""
+    bs = tuple(C.Blocker("diagram_missing", f"b{i}", legacy_text=t) for i, t in enumerate(texts))
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
 
 CLOSED = {"matrix": [{"status": "tested_clean", "injection_type": "sqli"}], "endpoints": []}
 
@@ -61,11 +67,11 @@ def test_one_complete_moves_A_to_C_before_the_blockers(saturated, monkeypatch):
     notes = _phase_notes(monkeypatch)
     seen = {}
 
-    def blockers(data, effective, r=None):
+    def blockers(inp):
         seen["phase"] = scan_session.get()["scan_phase"]
-        seen["r_phase"] = r.phase if r is not None else None
-        return ["NO DIAGRAM: x"]
-    monkeypatch.setattr(st, "_collect_completion_blockers", blockers)
+        seen["r_phase"] = inp.readiness.phase
+        return C.Collected((C.Blocker("diagram_missing", "d", legacy_text="NO DIAGRAM: x"),))
+    monkeypatch.setattr(C, "collect", blockers)
     out = cmod._do_complete()
     assert "NO DIAGRAM" in out
     assert seen == {"phase": ph.SYNTHESIS, "r_phase": ph.SYNTHESIS}
@@ -80,8 +86,8 @@ def test_saturated_scan_finalizes_in_one_complete(saturated, monkeypatch):
     monkeypatch.setattr(scan_session, "complete",
                         lambda notes="", stop_reason=None, quality_gate=None: seen.update(
                             stop_reason=stop_reason, quality_gate=quality_gate) or {})
-    with patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
-        out = cmod._do_complete()
+    _collect_returns(monkeypatch)
+    out = cmod._do_complete()
     assert "SCAN COMPLETE" in out
     assert seen == {"stop_reason": "autonomous_saturated", "quality_gate": "passed"}
 
@@ -90,8 +96,8 @@ def test_exactly_one_advance_on_the_standard_path(saturated, monkeypatch):
     calls = _spy_advance(monkeypatch)
     saturated["tools_called"] = ["kali"]          # Phase A not saturated → keep-working branch
     scan_session._flush()                         # complete() reloads the doc from disk
-    with patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
-        out = cmod._do_complete()
+    _collect_returns(monkeypatch)
+    out = cmod._do_complete()
     assert "NOT YET COMPLETE" in out.upper()
     assert calls == [2]
     assert scan_session.get()["scan_phase"] == ph.EXPLOIT
@@ -99,8 +105,8 @@ def test_exactly_one_advance_on_the_standard_path(saturated, monkeypatch):
 
 def test_exactly_one_advance_on_the_blocked_path(saturated, monkeypatch):
     calls = _spy_advance(monkeypatch)
-    with patch("mcp_server.session_tools._collect_completion_blockers", return_value=["X"]):
-        cmod._do_complete()
+    _collect_returns(monkeypatch, "X")
+    assert "BLOCKED" in cmod._do_complete()
     assert calls == [2]
 
 
@@ -123,15 +129,21 @@ def test_keep_working_response_never_advances(saturated, monkeypatch):
     assert "NOT YET COMPLETE" in out.upper()
 
 
-def test_fully_saturated_wraps_finalize_eligible(saturated):
+def test_finalize_is_the_gathered_readiness_finalize_eligible(saturated, monkeypatch):
+    """S5: the legacy _fully_saturated is gone — finalize is the ONE gathered Readiness's
+    finalize_eligible (no second assess / graph build)."""
     from core import findings
-    cur = dict(scan_session.get(), scan_phase=ph.SYNTHESIS)
-    assert cmod._fully_saturated(cur, findings._load()) is True
-    cur_a = dict(cur, scan_phase=ph.EXPLOIT)
-    assert cmod._fully_saturated(cur_a, findings._load()) is False
+    saturated["scan_phase"] = ph.SYNTHESIS
+    inp = run_mod.gather(run_mod.gather_pre())
+    assert inp.final_readiness.finalize_eligible is True
+    assert inp.readiness is inp.final_readiness                 # running: one assessment
+    saturated["scan_phase"] = ph.EXPLOIT
+    assert run_mod.gather(run_mod.gather_pre()).final_readiness.finalize_eligible is False
+    saturated["scan_phase"] = ph.SYNTHESIS
     high = {"findings": [{"id": "i1", "title": "IDOR", "severity": "high",
                           "status": "confirmed"}], "chains": []}
-    assert cmod._fully_saturated(cur, high) is False     # residue in A blocks finalize
+    monkeypatch.setattr(findings, "_load", lambda: high)
+    assert run_mod.gather(run_mod.gather_pre()).final_readiness.finalize_eligible is False
 
 
 def test_phase_blocker_uses_threaded_readiness(saturated):

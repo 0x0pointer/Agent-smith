@@ -1110,6 +1110,23 @@ class TestDoIntervene:
 # _do_complete — validation paths with mocked dependencies
 # ---------------------------------------------------------------------------
 
+def _collect_returns(monkeypatch, *texts):
+    """S5: the completion decision walks ``core.session.completion.collect`` — tests inject typed
+    blockers there (their ``legacy_text`` is what the reply shows)."""
+    from core.session import completion as C
+    bs = tuple(C.Blocker("diagram_missing", f"b{i}", legacy_text=t) for i, t in enumerate(texts))
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
+
+
+def _saturate(monkeypatch):
+    """S5: the legacy saturation hook is gone — a finalize-eligible readiness is what finalizes."""
+    from core.session import phases as ph
+    from core.session import readiness
+    monkeypatch.setattr(readiness, "assess",
+                        lambda snap=None: readiness.Readiness(phase=ph.SYNTHESIS,
+                                                              enforce_deep=True))
+
+
 class TestDoComplete:
 
     def _setup_session(self, tmp_path, monkeypatch, depth="standard"):
@@ -1125,9 +1142,8 @@ class TestDoComplete:
 
     def test_blocked_with_diagram_blocker(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM: call report(action='diagram')"]):
+        _collect_returns(monkeypatch, "NO DIAGRAM: call report(action='diagram')")
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
             result = _do_complete()
         assert "BLOCKED" in result and "NO DIAGRAM" in result
 
@@ -1135,16 +1151,15 @@ class TestDoComplete:
         import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch)
         initial = st._complete_attempts
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["BLOCKER"]):
+        _collect_returns(monkeypatch, "BLOCKER")
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
             _do_complete()
         assert st._complete_attempts == initial + 1
 
     def test_no_blockers_not_saturated_keeps_working(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch, depth="standard")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+        _collect_returns(monkeypatch)
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
             result = _do_complete()
         # Passing the blocker gates is necessary but NOT sufficient: a fresh session is still in
         # Phase A and the A→B→C pipeline is not saturated, so the scan must NOT finish early — it
@@ -1161,9 +1176,9 @@ class TestDoComplete:
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
                 notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or {})
-        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+        _saturate(monkeypatch)
+        _collect_returns(monkeypatch)
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
             result = _do_complete()
         # Gates pass AND the whole pipeline is saturated → self-complete, no operator click needed.
         assert "SCAN COMPLETE" in result
@@ -1178,8 +1193,8 @@ class TestDoComplete:
         seen = []
         monkeypatch.setattr("mcp_server.session_tools.complete._schedule_digest_writeback_best_effort",
                             lambda: seen.append("scheduled"))
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+        _collect_returns(monkeypatch)
+        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
             _do_complete()
         assert seen == ["scheduled"]
 
@@ -1198,10 +1213,13 @@ class TestDoComplete:
         data = json.loads(sf.read_text())
         data["status"] = "incomplete_with_unresolved_blockers"
         sf.write_text(json.dumps(data))
-        # _collect_completion_blockers must NOT even be consulted.
-        with patch("mcp_server.session_tools._collect_completion_blockers",
-                   side_effect=AssertionError("gate must not run on a terminal scan")):
-            result = _do_complete()
+        # The completion gates (and the decision) must NOT even be consulted.
+        from core.session import completion as C
+        monkeypatch.setattr(C, "collect", lambda inp: pytest.fail(
+            "gate must not run on a terminal scan"))
+        monkeypatch.setattr(C, "decide", lambda inp: pytest.fail(
+            "the decision must not run on a terminal scan"))
+        result = _do_complete()
         assert "SCAN IS OVER" in result
         assert st._complete_attempts == 0  # no attempt was counted
 
@@ -1269,18 +1287,20 @@ class TestDoComplete:
         assert st._analysis_passes == 2
 
     def test_thorough_keep_working_finalizes_when_saturated(self, tmp_path, monkeypatch):
-        # Once the whole pipeline is saturated, the thorough keep-working path finalizes the scan
-        # autonomously (no operator click), with quality_gate='passed'.
+        # Once the pass floor is met and the whole pipeline is saturated, a thorough complete()
+        # finalizes the scan autonomously (no operator click), with quality_gate='passed'.
         import core.session as scan_session
-        import mcp_server.session_tools.complete as cmod
+        import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch, depth="thorough")
+        monkeypatch.setattr(st, "_min_iterations", lambda: 3)
+        monkeypatch.setattr(st, "_analysis_passes", 2)
         seen = {}
         monkeypatch.setattr(
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
                 quality_gate=quality_gate, stop_reason=stop_reason) or {})
-        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
-        out = cmod._thorough_keep_working_response(scan_session.get())
+        _saturate(monkeypatch)
+        out = _do_complete()
         assert "SCAN COMPLETE" in out
         assert seen.get("quality_gate") == "passed" and seen.get("stop_reason") == "autonomous_saturated"
 
@@ -1291,9 +1311,8 @@ class TestDoComplete:
         profiles."""
         import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch)
+        _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
         with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM", "NO SPIDER", "NO POC"]), \
              patch.object(st, "_condensed_directives", return_value=False):
             result = _do_complete()
         # all three shown
@@ -1306,9 +1325,8 @@ class TestDoComplete:
         the message in a small context window."""
         import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch)
+        _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
         with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM", "NO SPIDER", "NO POC"]), \
              patch.object(st, "_condensed_directives", return_value=True):
             result = _do_complete()
         assert "ONE AT A TIME" in result

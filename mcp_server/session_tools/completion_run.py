@@ -1,0 +1,333 @@
+"""Completion run — the ONE effect sequencer of session(action='complete').
+
+``core.session.completion`` decides (pure); this module reads the live state into its inputs,
+performs the pre-decision writes the decision depends on, and applies the Verdict. The order is
+fixed and documented once:
+
+  1. ``load_from_disk(force=True)``; ``pre = gather_pre()``                         (read only)
+  2. ``completion.precheck(pre)`` — over: return, NO writes (a cleared session is never
+     recreated); the deep-pivot wall: apply it (no surface record, no advance — H2/H4)
+  3. ``surface_ledger.record_skipped_surfaces('budget/time')``                     (write, H4)
+  4. ``completion.nudge(pre)`` — the bounded cover-before-complete nudge: apply it
+  5. graph cross-run persist (opt-in, file only), then ``settle()``: restore_gates →
+     reconcile_worked_gates → ``readiness.advance(max_steps=2)`` — exactly once (H3)
+  6. ``inp = gather(pre)`` (ONE assess, one matrix read, one effective-tools read);
+     ``completion.decide(inp)``; ``apply(verdict, notes)``
+
+``apply`` is a function of the Verdict alone, each step fail-soft, in fixed order: counters
+(S5-S7: the in-memory globals ← ``counters``, the session doc ← ``legacy_doc``, one flush, before
+any HIR / lifecycle call — H5) → mark_nudged → activity notes → HIR → clean-complete digest →
+finalize (+ its digest) → steering (read once, marked, handed to the renderer).
+
+S5 parity notes: the session doc keeps the pre-refund attempt count and the in-memory reset is
+not flushed (the legacy behaviour, flipped by C3a); the stored HIR_FORCE_COMPLETE options stay in
+the colon format (C3b); lifecycle notes stay the default text (C15).
+"""
+from __future__ import annotations
+
+import dataclasses
+
+from core import logger as log
+from core.session import completion as C
+
+
+def _sess():
+    from core import session as scan_session
+    return scan_session
+
+
+def _st():
+    import mcp_server.session_tools as st
+    return st
+
+
+def _safe(fn, default):
+    try:
+        return fn()
+    except Exception:
+        return default
+
+
+# ── reads ───────────────────────────────────────────────────────────────────────────────
+
+def _policy(cur: dict) -> C.Policy:
+    """Every profile / env read the decision depends on, resolved once (fail-soft per read)."""
+    st, ss = _st(), _sess()
+
+    def _enforce() -> bool:
+        from mcp_server.scan_engine.budget import get_profile
+        return bool(get_profile().get("enforce_coverage", True))
+
+    def _attended() -> bool:
+        from .hir import _operator_resume_only
+        return bool(_operator_resume_only(cur))
+
+    def _gated() -> bool:
+        from core.session import gates
+        return bool(gates._phases_operator_gated(cur))
+
+    thorough = _safe(lambda: bool(ss.is_thorough_like(str(cur.get("depth", "")).lower())), False)
+    return C.Policy(
+        enforce_coverage=_safe(_enforce, True),
+        condensed=_safe(lambda: bool(st._condensed_directives()), False),
+        thorough=thorough,
+        min_passes=_safe(lambda: int(st._min_iterations()), 3) if thorough else 3,
+        deep_pivot=_safe(lambda: bool(ss.deep_pivot_enabled(cur)), False),
+        benchmark=cur.get("scan_mode") == "benchmark",
+        operator_attended=_safe(_attended, False),
+        operator_gated=_safe(_gated, False),
+        max_attempts=_safe(lambda: int(st._MAX_COMPLETE_ATTEMPTS), C.MAX_ATTEMPTS),
+    )
+
+
+def _counters(cur: dict) -> C.Counters:
+    """S5-S7 adapter: the counters live in the package globals (the session doc mirrors them)."""
+    st = _st()
+    last = st._last_blocker_count
+    return C.Counters(attempts=C._nonneg(st._complete_attempts),
+                      passes=C._nonneg(st._analysis_passes),
+                      last_blocker_count=None if last is None else C._nonneg(last),
+                      surface_fingerprint=str(cur.get("surface_nudged") or "") or None)
+
+
+def _deep_pivot(cur: dict, policy: C.Policy) -> tuple[tuple, bool]:
+    if not policy.deep_pivot:
+        return (), False
+    try:
+        from core import pivot as _pivot
+        from core.session import surface_ledger as _ledger
+        from core.session.readiness import Evidence
+        pend = tuple(Evidence("host", str(h), True) for h in _ledger.host_scan_pending())
+        return pend, bool(pend and _pivot.pivot_reachable(cur))
+    except Exception:
+        return (), False
+
+
+def _surface() -> C.SurfaceGap | None:
+    try:
+        from core.session import surface_ledger as _ledger
+        from core.session.readiness import Evidence
+        fp = _ledger.pending_fingerprint()
+        if not fp:
+            return None
+        items = []
+        for item in _ledger.pending_overview(limit_per_skill=8):
+            items.append(Evidence("skill", str(item.get("skill", "")), False))
+            items.extend(Evidence("instance", str(k), True) for k in item.get("pending", []))
+        return C.SurfaceGap(fp, tuple(items), legacy_text=_ledger.cover_directive() or None)
+    except Exception:
+        return None
+
+
+def gather_pre() -> C.PreInputs:
+    """READ ONLY — the inputs of precheck / nudge (after ``load_from_disk(force=True)``)."""
+    cur = _safe(lambda: _sess().get(), None) or {}
+    if not cur:
+        return C.PreInputs(status=None, policy=C.Policy(), counters=C.Counters())
+    policy = _policy(cur)
+    pending, reachable = _deep_pivot(cur, policy)
+    return C.PreInputs(
+        status=str(cur.get("status") or ""), policy=policy, counters=_counters(cur),
+        deep_pivot_pending=pending, deep_pivot_reachable=reachable, surface=_surface(),
+        tool_invocations=len(cur.get("tool_invocations") or []),
+        resolved_force_count=C.resolved_force_count(cur),
+        legacy_doc_passes=C._nonneg(cur.get("analysis_passes")))
+
+
+def gather(pre: C.PreInputs) -> C.CompletionInputs:
+    """READ ONLY — the post-settle inputs of decide: ONE readiness assessment (plus the empty live
+    view on a non-running scan), one matrix read, one effective-tools read."""
+    from core.session import phases as _phases
+    from core.session import readiness as _readiness
+    from . import completion_gates as _cg
+    st, ss = _st(), _sess()
+    degraded: list[str] = []
+    cur = _safe(lambda: ss.get(), None) or {}
+
+    def _read(name, fn, default):
+        try:
+            return fn()
+        except Exception:
+            degraded.append(name)
+            return default
+    from core import findings as _findings
+    data = _read("findings", lambda: _findings._load() or {}, {})
+
+    def _matrix():
+        from core.coverage import get_matrix
+        return get_matrix() or {}
+    matrix = _read("matrix", _matrix, {})
+    effective = _read("effective_tools", lambda: frozenset(st._effective_tools()), frozenset())
+    ctf = _read("ctf", lambda: bool(st._has_ctf_flag(data)), False)
+    snap = _readiness.Snapshot(sess=cur, findings_data=data, matrix=matrix,
+                               enforce_deep=_phases.enforce_deep_safe())
+    final_r = _readiness.assess(snap)
+    live_r = final_r if cur.get("status") == "running" else _readiness.assess()
+    policy = dataclasses.replace(pre.policy, ctf=ctf)
+    return C.CompletionInputs(
+        status=pre.status, policy=policy, counters=pre.counters,
+        deep_pivot_pending=pre.deep_pivot_pending, deep_pivot_reachable=pre.deep_pivot_reachable,
+        surface=pre.surface, tool_invocations=pre.tool_invocations,
+        resolved_force_count=pre.resolved_force_count, legacy_doc_passes=pre.legacy_doc_passes,
+        readiness=live_r, final_readiness=final_r, findings=data, matrix=matrix,
+        effective_tools=effective,
+        qa_alerts=_read("qa", lambda: _cg._read_qa_alerts(_cg._qa_state_path()), ()),
+        signed_off_complete=C.signed_off_complete(cur),
+        intervention_pending=_read("intervention", lambda: bool(ss.intervention_pending(cur)),
+                                   False),
+        session=cur,
+        whitebox=_read("whitebox", lambda: bool(st._is_whitebox_scan()), False)
+        if policy.thorough else False,
+        degraded=tuple(degraded))
+
+
+# ── writes ──────────────────────────────────────────────────────────────────────────────
+
+def settle() -> None:
+    """The pre-decision derived-state writes: un-defer the gates, satisfy each gate whose skill
+    did attributable work, then the ONE phase advance (up to A→B→C) of this complete() call."""
+    from core.session import readiness as _readiness
+    ss = _sess()
+    ss.restore_gates()
+    ss.reconcile_worked_gates()
+    _readiness.advance(max_steps=2)
+
+
+def raise_hir(hir: C.HirRequest, readiness=None) -> None:
+    """Trigger ``hir`` (sign-off facts rendered from ``readiness`` when the request carries none)."""
+    from .completion_render import signoff_facts
+    facts = list(hir.facts)
+    if hir.code == "HIR_COMPLETION_SIGNOFF" and not facts:
+        if readiness is None:
+            from core.session import readiness as _readiness
+            readiness = _readiness.assess()
+        facts = signoff_facts(readiness)
+    _sess().trigger_intervention(hir.code, hir.situation, facts, list(hir.options))
+    if hir.code == "HIR_COMPLETION_SIGNOFF":
+        _safe(lambda: log.note("COMPLETION HELD for operator sign-off (all three phases "
+                               "saturated)"), None)
+
+
+def schedule_digest() -> None:
+    """Through the complete module attribute (tests patch it there)."""
+    from . import complete as _cmod
+    _cmod._schedule_digest_writeback_best_effort()
+
+
+def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None) -> None:
+    """lifecycle.complete + the finalize digest. ``notes`` is ignored until C15 (default text)."""
+    from .completion_render import FINALIZE_NOTES
+    _sess().complete(notes=FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
+    schedule_digest()
+
+
+def _write_counters(v: C.Verdict) -> None:
+    st = _st()
+    if v.counters is not None:
+        st._complete_attempts = v.counters.attempts
+        st._analysis_passes = v.counters.passes
+        st._last_blocker_count = v.counters.last_blocker_count
+    if v.legacy_doc:
+        ss = _sess()
+        cur = ss.get()
+        if cur:
+            cur.update(dict(v.legacy_doc))
+            ss._flush()
+
+
+def _log(v: C.Verdict) -> None:
+    from .completion_render import log_line
+    if "log_adjudication" in v.effects:
+        from core import findings as _findings
+        from core.adjunction import pending_findings
+        from core.adjunction.log import log_directive
+        pending = pending_findings(_findings._load())
+        if pending:
+            log_directive(pending)
+    line = log_line(v)
+    if line:
+        log.note(line)
+
+
+def _steer(v: C.Verdict) -> tuple:
+    """Read the active steering once, mark what the reply will surface, return it for the render.
+    Blocked / escalate surface and mark every directive (HUMAN_STEER first); a standard
+    keep-working lists them all but marks only the first (the legacy behaviour — C14)."""
+    from core.steering import steering_queue
+    from .completion_render import blocked_steer_order, steering_tuples
+    steering = steering_tuples(steering_queue.get_active())
+    if not steering:
+        return ()
+    if v.outcome in ("blocked", "escalate"):
+        steering = blocked_steer_order(steering)
+        for sid, *_rest in steering:
+            steering_queue.mark_injected(sid)
+    elif v.outcome == "keep_working":
+        steering_queue.mark_injected(steering[0][0])
+    return steering
+
+
+def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
+    """Perform the Verdict's effects (each fail-soft, fixed order) and return it with ``applied``
+    and ``steering`` filled in. over / paused write nothing."""
+    if v.outcome in ("over", "paused"):
+        return v
+    applied: list[str] = []
+
+    def step(name, fn):
+        try:
+            fn()
+            applied.append(name)
+        except Exception:
+            applied.append(f"{name}:failed")
+
+    if v.counters is not None or v.legacy_doc:
+        step("counters", lambda: _write_counters(v))
+    if "mark_nudged" in v.effects:
+        from core.session import surface_ledger as _ledger
+        step("mark_nudged", _ledger.mark_nudged)
+    step("log", lambda: _log(v))
+    if v.hir is not None:
+        step(f"hir:{v.hir.code}", lambda: raise_hir(v.hir, v.readiness))
+    if "digest" in v.effects:
+        step("digest", schedule_digest)
+    if v.finalize is not None:
+        step("finalized", lambda: finalize_now(v.finalize[0], v.finalize[1], notes))
+    steering: tuple = ()
+    if "steer" in v.effects:
+        try:
+            steering = _steer(v)
+        except Exception:
+            steering = ()
+    return dataclasses.replace(v, applied=tuple(applied), steering=steering)
+
+
+def _persist_graph() -> None:
+    """Fix 5 (opt-in, SMITH_GRAPH_CROSSRUN=1): persist this target's recon asset map. File only."""
+    try:
+        from core.graph import build_graph, persist
+        if persist.crossrun_enabled():
+            persist.save_snapshot(build_graph(), (_sess().get() or {}).get("target", ""))
+    except Exception:
+        pass
+
+
+def run(notes: str | None = None) -> C.Verdict:
+    """session(action='complete'): the fixed sequence documented in the module docstring."""
+    ss = _sess()
+    ss.load_from_disk(force=True)
+    pre = gather_pre()
+    v = C.precheck(pre)
+    if v is not None:
+        return v if v.outcome in ("over", "paused") else apply(v, notes)
+    try:
+        from core.session import surface_ledger as _ledger
+        _ledger.record_skipped_surfaces("budget/time")
+    except Exception:
+        pass
+    v = C.nudge(pre)
+    if v is not None:
+        return apply(v, notes)
+    _persist_graph()
+    settle()
+    return apply(C.decide(gather(pre)), notes)

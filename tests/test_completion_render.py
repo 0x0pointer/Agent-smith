@@ -1,0 +1,126 @@
+"""S4 — mcp_server.session_tools.completion_render: the text for a Verdict (byte-parity era).
+
+End-to-end byte parity is pinned by tests/test_completion_characterization.py; these pin the
+renderer over hand-built Verdicts, and that the legacy _build_blocker_response is now render-only.
+"""
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from core.session import completion as C
+from core.session import phases as ph
+from core.session.readiness import Readiness
+from mcp_server.session_tools import completion_render as CR
+
+SYN = Readiness(phase=ph.SYNTHESIS, enforce_deep=True)
+
+
+def B(kind, text):
+    return C.Blocker(kind, kind, legacy_text=text)
+
+
+WALL = (B("diagram_missing", "NO DIAGRAM: d"), B("qa_alert", "QA BLOCKER [X]: q"),
+        B("poc_missing", "NO POC FILES: p"))
+
+
+def blocked(policy=C.Policy(), counters=C.Counters(attempts=2), blockers=WALL, outcome="blocked",
+            steering=()):
+    hir = C.force_complete_hir(len(blockers), counters.attempts) if outcome == "escalate" else None
+    return C.Verdict(outcome, blockers=blockers, counters=counters, policy=policy, hir=hir,
+                     steering=steering)
+
+
+def test_full_wall_in_collection_order():
+    out = CR.render_text(blocked())
+    assert out.startswith("complete BLOCKED (attempt 2/4) — fix the following first:\n\n")
+    assert out.endswith("  [1] NO DIAGRAM: d\n\n  [2] QA BLOCKER [X]: q\n\n  [3] NO POC FILES: p")
+
+
+def test_condensed_shows_the_top_blocker_only():
+    out = CR.render_text(blocked(policy=C.Policy(condensed=True)))
+    assert out.startswith("complete BLOCKED — 3 blockers remain; fixing them ONE AT A TIME")
+    assert "QA BLOCKER [X]: q" in out and "NO DIAGRAM" not in out and "NO POC" not in out
+
+
+def test_thorough_header_below_the_floor():
+    out = CR.render_text(blocked(policy=C.Policy(thorough=True, min_passes=3),
+                                 counters=C.Counters(passes=1), blockers=WALL[:1]))
+    assert out.startswith("complete BLOCKED — thorough scan requires 3 analysis passes "
+                          "(quality-clean passes: 1/3):")
+
+
+def test_escalate_payload_shape_and_steer_block():
+    steer = (("s1", "QA", "high", "other"), ("s2", "HUMAN_STEER", "high", "reply please"))
+    out = CR.render_text(blocked(outcome="escalate", counters=C.Counters(attempts=4),
+                                 steering=steer))
+    payload = json.loads(out.split("\n\nPENDING DIRECTIVES")[0])
+    assert payload["code"] == "HIR_FORCE_COMPLETE" and payload["scan_paused"] is True
+    assert payload["blockers"] == [b.legacy_text for b in WALL]
+    assert [o.split(" — ")[0] for o in payload["options"]] == ["CONTINUE", "SKIP_CELLS",
+                                                               "REDUCE_SCOPE", "ACCEPT_PARTIAL"]
+    tail = out.split("PENDING DIRECTIVES", 1)[1]
+    assert tail.index("HUMAN MESSAGE [HIGH]: reply please") < tail.index("STEERING [HIGH]: other")
+    assert "REPLY TO THE HUMAN NOW" in tail
+
+
+@pytest.mark.parametrize("outcome,text", [("hold", CR.HELD_TEXT), ("over", CR.SCAN_OVER_TEXT)])
+def test_fixed_texts(outcome, text):
+    v = C.Verdict(outcome, counters=C.Counters() if outcome == "hold" else None)
+    assert CR.render_text(v) == text
+
+
+def test_finalize_text():
+    v = C.Verdict("finalize", finalize=C.FINALIZE_PASSED, readiness=SYN, counters=C.Counters())
+    assert CR.render_text(v) == CR.FINALIZED_TEXT
+
+
+def test_keep_working_lists_all_steering_only_when_asked():
+    d = C.Directive(phase=ph.SYNTHESIS, readiness=SYN)
+    steer = (("a", "QA", "high", "first"), ("b", "QA", "low", "second"))
+    v = C.Verdict("keep_working", directive=d, effects=frozenset({"steer"}), steering=steer)
+    out = CR.render_text(v)
+    assert out.startswith("SCAN NOT YET COMPLETE")
+    assert out.endswith("PENDING HUMAN INSTRUCTIONS — act on these now:\n"
+                        "  ⚠ STEERING [HIGH]: first\n  ⚠ STEERING [LOW]: second")
+    quiet = C.Verdict("keep_working", directive=d, steering=steer)     # thorough keep-working
+    assert "PENDING HUMAN INSTRUCTIONS" not in CR.render_text(quiet)
+
+
+def test_thorough_pass_uses_the_facade_briefs(monkeypatch):
+    import mcp_server.session_tools as st
+    monkeypatch.setattr(st, "_deepen_brief", lambda n: f"BRIEF-{n}")
+    monkeypatch.setattr(st, "_deepen_brief_whitebox", lambda n: f"WB-{n}")
+    d = C.Directive(phase=ph.EXPLOIT, readiness=SYN, thorough_pass=(1, 3))
+    out = CR.render_text(C.Verdict("keep_working", directive=d))
+    assert out.startswith("THOROUGH PASS 1/3 — the scan is NOT done (2 more mandatory pass(es)")
+    assert out.endswith("BRIEF-1")
+    d2 = C.Directive(phase=ph.EXPLOIT, readiness=SYN, thorough_pass=(2, 2), whitebox=True)
+    assert CR.render_text(C.Verdict("keep_working", directive=d2)).endswith("WB-2")
+
+
+def test_blocker_text_falls_back_to_the_spec_without_legacy_text():
+    b = C.Blocker("diagram_missing", "diagram")
+    assert CR.blocker_text(b).startswith("NO DIAGRAM: ")
+
+
+def test_log_lines():
+    assert CR.log_line(blocked()).startswith("complete blocked (attempt 2, analysis_passes=0, "
+                                             "blockers=3, shown=3)")
+    assert CR.log_line(blocked(outcome="escalate", counters=C.Counters(attempts=4))).startswith(
+        "HIR triggered after 4 blocked complete() attempts.")
+    assert CR.log_line(C.Verdict("finalize", finalize=C.FINALIZE_PASSED, readiness=SYN)) is None
+
+
+def test_build_blocker_response_is_render_only(tmp_path, monkeypatch):
+    import core.session as scan_session
+    import mcp_server.session_tools as st
+    monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+    monkeypatch.setattr(st, "_complete_attempts", st._MAX_COMPLETE_ATTEMPTS)
+    scan_session.start("https://example.com")
+    monkeypatch.setattr(scan_session, "trigger_intervention",
+                        lambda *a, **k: pytest.fail("the renderer must not raise the HIR"))
+    out = st._build_blocker_response(["NO DIAGRAM: x"])
+    assert "HUMAN_INTERVENTION_REQUIRED" in out
+    scan_session._current = None

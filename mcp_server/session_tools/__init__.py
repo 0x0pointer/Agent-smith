@@ -100,8 +100,6 @@ from .blocker_response import (
     _build_blocker_response,
 )
 from .complete import (
-    _persist_completion_counters,
-    _thorough_gate,
     _autoclose_crosscutting_best_effort,
     _do_complete,
 )
@@ -299,7 +297,7 @@ async def _dispatch_async_action(action: str, opts: dict) -> str | None:
         # Async so we can propagate app-wide cross-cutting verdicts to their cells
         # (best-effort) before the completion gate evaluates coverage.
         await _autoclose_crosscutting_best_effort()
-        return _do_complete()
+        return _do_complete(opts.get("notes"))
     if action == "set_skill":
         return await _do_set_skill_async(opts)
     if action == "start":
