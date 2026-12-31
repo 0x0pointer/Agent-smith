@@ -1510,7 +1510,7 @@ def test_create_run_seeds_a_complete_session_doc(monkeypatch, tmp_path):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "danger"})
     doc = orchestrator._db.get_repository().load_snapshot(created["run_id"], "session")
     for key in ("skill_history", "tools_called", "known_assets", "scan_phase",
-                "gates", "limits", "surface_coverage", "complete_attempts"):
+                "gates", "limits", "surface_coverage", "completion"):
         assert key in doc, key
     assert doc["skill_history"] == []
     assert doc["known_assets"]["auth_tokens"] == []

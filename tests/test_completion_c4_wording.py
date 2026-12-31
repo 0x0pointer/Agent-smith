@@ -238,8 +238,8 @@ def test_a_hostile_title_does_not_reorder_the_condensed_blocker():
     assert v.top().kind == "poc_missing"
     out = CR.render_text(v)
     assert "\n\n  [1] NO POC FILES: " in out and "NO DIAGRAM" not in out
-    from mcp_server.session_tools.blocker_response import _blocker_priority
-    assert _blocker_priority(CR.blocker_text(v.blockers[0])) == 5     # leading tag only
+    from tests._completion_texts import tag_priority
+    assert tag_priority(CR.blocker_text(v.blockers[0])) == 5          # leading tag only
 
 
 @pytest.mark.parametrize("condensed", [False, True])

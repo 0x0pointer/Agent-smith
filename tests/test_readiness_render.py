@@ -144,8 +144,8 @@ def test_phase_blocker_tags_are_byte_identical():
                              condensed=True)
     assert b.startswith("PHASE B NOT COMPLETE — ")
     assert render.phase_blocker(assess(_sess_doc(scan_phase="synthesis"))) is None
-    from mcp_server.session_tools.blocker_response import _blocker_priority
-    assert _blocker_priority(a) == 1 and _blocker_priority(b) == 2
+    from tests._completion_texts import tag_priority
+    assert tag_priority(a) == 1 and tag_priority(b) == 2
 
 
 def test_phase_blocker_never_has_empty_body():

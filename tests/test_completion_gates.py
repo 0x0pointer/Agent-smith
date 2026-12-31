@@ -374,8 +374,9 @@ CELL_SETS = {
 
 # ═══ row parity: the rows fire exactly where the legacy leaves fired ═════════════════════
 
-_TAGS = sorted({t for t, _p in C.priority_table()}
-               | {"COVER UNCOVERED SURFACE BEFORE COMPLETING"}, key=len, reverse=True)
+_TAGS = sorted({s.tag for s in C.BLOCKER_SPEC.values()}
+               | {t for s in C.BLOCKER_SPEC.values() for t, _p in s.variants.values()},
+               key=len, reverse=True)
 # Kinds whose legacy text began '<TAG>: <n> …' with n == the row's outstanding count.
 _COUNTED = {"poc_missing", "finding_quality", "lead_pending", "integrity_untooled",
             "integrity_suspect_na", "integrity_skipped_unevidenced", "integrity_na_untooled",

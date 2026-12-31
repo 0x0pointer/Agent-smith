@@ -10,8 +10,8 @@ Rules (each pinned by tests/test_readiness_render.py):
   * no tool, action or recipe is ever named — the obligations state the unmet RULE and the STATE
     that discharges it; the model chooses the method;
   * the phase-blocker leading tags ('PHASE A NOT COMPLETE' / 'PHASE B NOT COMPLETE') and the
-    redirect tag ('DEFERRED — ') are byte-identical to the legacy strings, because
-    ``blocker_response._blocker_priority`` and the tests match on them.
+    redirect tag ('DEFERRED — ') are byte-identical to the legacy strings, because operators,
+    agents and the tests match on them.
 
 ``condensed`` (medium/small profiles, ``get_profile()['condensed_directives']``) narrows the focus
 to ONE obligation plus a '+N more' count — it never hides the backlog size and never prescribes.

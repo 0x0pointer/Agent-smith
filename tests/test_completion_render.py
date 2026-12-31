@@ -1,7 +1,7 @@
 """mcp_server.session_tools.completion_render: the text for a Verdict.
 
-These pin the renderer over hand-built Verdicts, and that the legacy _build_blocker_response is
-render-only. C4 (facts, not tools) — the blocker line wording, fencing and no-tool-shape lint — is
+These pin the renderer over hand-built Verdicts, and that rendering is side-effect free (the HIR
+is completion_run.apply's). C4 (facts, not tools) — the blocker line wording, fencing and no-tool-shape lint — is
 pinned in tests/test_completion_c4_wording.py.
 """
 from __future__ import annotations
@@ -118,14 +118,11 @@ def test_log_lines():
     assert CR.log_line(C.Verdict("finalize", finalize=C.FINALIZE_PASSED, readiness=SYN)) is None
 
 
-def test_build_blocker_response_is_render_only(tmp_path, monkeypatch):
+def test_rendering_an_escalate_verdict_raises_no_hir(monkeypatch):
+    # The render-only property the removed _build_blocker_response wrapper used to pin: the HIR is
+    # raised by completion_run.apply, never by turning a Verdict into text.
     import core.session as scan_session
-    import mcp_server.session_tools as st
-    monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-    scan_session.start("https://example.com")
-    C.Counters(attempts=st._MAX_COMPLETE_ATTEMPTS).to_doc(scan_session.get())   # doc-held count
     monkeypatch.setattr(scan_session, "trigger_intervention",
                         lambda *a, **k: pytest.fail("the renderer must not raise the HIR"))
-    out = st._build_blocker_response(["NO DIAGRAM: x"])
+    out = CR.render_text(blocked(outcome="escalate", counters=C.Counters(attempts=4)))
     assert "HUMAN_INTERVENTION_REQUIRED" in out
-    scan_session._current = None

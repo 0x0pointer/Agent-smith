@@ -73,25 +73,34 @@ def test_spec_rows_are_dischargeable_and_name_no_tool():
 
 
 def test_priorities_table_after_c13():
-    assert C.priority_table() == BLOCKER_PRIORITY
-    assert C.legacy_priority_table is C.priority_table
-    from mcp_server.session_tools import blocker_response
-    assert blocker_response._BLOCKER_PRIORITY == BLOCKER_PRIORITY
+    # The (tag, priority) table is BLOCKER_SPEC's tags + variants (the ONE source; S12 removed the
+    # generated string table and the string classifier that read it).
+    spec_tags = {}
+    for s in C.BLOCKER_SPEC.values():
+        spec_tags.setdefault(s.tag, s.priority)
+        for tag, pri in s.variants.values():
+            spec_tags.setdefault(tag, pri)
+    spec_tags["COVER UNCOVERED SURFACE"] = spec_tags.pop("COVER UNCOVERED SURFACE BEFORE COMPLETING")
+    assert spec_tags == dict(BLOCKER_PRIORITY)
+    for gone in ("priority_table", "legacy_priority_table", "DEFAULT_PRIORITY"):
+        assert not hasattr(C, gone), gone
+    import mcp_server.session_tools as st
+    for gone in ("_BLOCKER_PRIORITY", "_blocker_priority", "_build_blocker_response"):
+        assert not hasattr(st, gone), gone
     # C13: the three tags that defaulted to 5 (tying NO POC FILES) are ranked with their families
     assert C.BLOCKER_SPEC["coverage_empty_ai_matrix"].priority == 2
     assert C.BLOCKER_SPEC["underregistered_endpoints"].priority == 3
     assert C.BLOCKER_SPEC["findings_unmapped"].priority == 4
     # …and the dead entries are gone
-    tags = dict(C.priority_table())
     for dead in ("LOW COVERAGE", "ITERATION GATE", "WHITEBOX ITERATION GATE"):
-        assert dead not in tags
-    from mcp_server.session_tools.blocker_response import _blocker_priority
+        assert dead not in spec_tags
+    from tests._completion_texts import tag_priority
     for kind in C.BLOCKER_SPEC:
         b = C.Blocker(kind, kind)
-        assert _blocker_priority(b.tag + ": x") == b.priority, kind
-    assert _blocker_priority("PHASE B NOT COMPLETE — x") == C.Blocker(
+        assert tag_priority(b.tag + ": x") == b.priority, kind
+    assert tag_priority("PHASE B NOT COMPLETE — x") == C.Blocker(
         "phase_open", "p", variant="B").priority
-    assert _blocker_priority("⛔ ITERATION GATE: Pass 1/3 done") == C.DEFAULT_PRIORITY == 5
+    assert tag_priority("⛔ ITERATION GATE: Pass 1/3 done") is None
 
 
 # The fixes landed so far (their flags default ON; every other flag stays OFF until it lands).
@@ -111,7 +120,7 @@ def test_fix_flags_on_only_for_landed_fixes():
                                 "thorough_collects", "idle_escalate"}
     assert (C.MAX_ATTEMPTS, C.IDLE_MAX, C.QA_FRESH_S) == (4, 3, 360)
     import mcp_server.session_tools as st
-    assert st._MAX_COMPLETE_ATTEMPTS == C.MAX_ATTEMPTS
+    assert not hasattr(st, "_MAX_COMPLETE_ATTEMPTS")        # S12: the alias is gone
 
 
 def test_core_module_does_not_import_mcp_server():
@@ -179,14 +188,25 @@ def test_counters_epoch_reset_on_a_new_resolution():
     assert (same.attempts, same.last_blocker_count, same.force_epoch) == (5, 3, 1)
 
 
-def test_counters_to_doc_round_trips_with_legacy_mirrors():
+def test_counters_to_doc_round_trips_without_legacy_mirrors():
     c = C.Counters(attempts=2, passes=3, last_blocker_count=4, force_epoch=1, pass_mark=7,
                    stall_mark=8, idle=1, surface_fingerprint="fp")
     doc: dict = {}
     c.to_doc(doc)
-    assert doc["complete_attempts"] == 2 and doc["analysis_passes"] == 3
-    assert doc["surface_nudged"] == "fp"
+    assert set(doc) == {"completion"}                       # S12: no legacy mirrors written
     assert C.Counters.from_doc(doc, resolved_force_count=1) == c
+
+
+def test_counters_to_doc_drops_the_legacy_keys_of_an_old_doc():
+    # A pre-C3a doc: from_doc migrates the top-level keys; the first to_doc drops them, so a stale
+    # analysis_passes can never be max()-ed back in after the counters reset (finalize -> 0).
+    doc = {"complete_attempts": 3, "analysis_passes": 2, "surface_nudged": "abc"}
+    c = C.Counters.from_doc(doc)
+    assert (c.attempts, c.passes, c.surface_fingerprint) == (3, 2, "abc")
+    c.replace(attempts=0, passes=0).to_doc(doc)
+    for legacy in C.LEGACY_COUNTER_KEYS:
+        assert legacy not in doc
+    assert C.Counters.from_doc(doc).passes == 0
 
 
 def test_counters_force_pending_round_trips():

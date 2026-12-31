@@ -122,8 +122,7 @@ def test_blocked_counters_reach_the_doc_with_one_flush(live, monkeypatch):
     assert v.outcome == "blocked" and v.counters.attempts == 1
     assert v.applied[0] == "counters" and flushes_in_write == [1]
     doc = _disk()
-    assert doc["complete_attempts"] == 1 and doc["completion"]["attempts"] == 1   # H5
-    assert st._complete_attempts == 1                  # the read-only view reads the doc
+    assert doc["completion"]["attempts"] == 1 and doc["completion"]["attempts"] == 1   # H5
 
 
 def test_counters_write_is_skipped_when_unchanged(live, monkeypatch):
@@ -134,19 +133,13 @@ def test_counters_write_is_skipped_when_unchanged(live, monkeypatch):
 
 
 def test_counter_globals_are_absent_from_the_package():
-    # C3a: no process-global counters; the legacy names are a read-only __getattr__ view of the
-    # doc. A stray assignment would create a real global shadowing the view — none may exist.
-    for name in ("_complete_attempts", "_analysis_passes", "_last_blocker_count"):
+    # C3a + S12: no process-global counters and no legacy read view — the doc is the one store,
+    # read through Counters.from_doc. The legacy names do not resolve on the package at all.
+    for name in ("_complete_attempts", "_analysis_passes", "_last_blocker_count",
+                 "_MAX_COMPLETE_ATTEMPTS"):
         assert name not in vars(st), name
-
-
-def test_counter_views_read_the_doc(live):
-    C.Counters(attempts=3, passes=2, last_blocker_count=4).to_doc(live)
-    assert (st._complete_attempts, st._analysis_passes, st._last_blocker_count) == (3, 2, 4)
-    scan_session._current = None
-    assert (st._complete_attempts, st._analysis_passes, st._last_blocker_count) == (0, 0, None)
-    with pytest.raises(AttributeError):
-        st._no_such_counter
+        with pytest.raises(AttributeError):
+            getattr(st, name)
 
 
 def test_condensed_refund_is_persisted(live):                  # S0 row C3a flipped
@@ -157,7 +150,7 @@ def test_condensed_refund_is_persisted(live):                  # S0 row C3a flip
     v = run_mod.run()
     assert v.outcome == "blocked" and v.counters.attempts == 1        # refunded (1 < 3 blockers)
     doc = _disk()
-    assert doc["complete_attempts"] == 1 and doc["completion"]["attempts"] == 1
+    assert doc["completion"]["attempts"] == 1 and doc["completion"]["attempts"] == 1
     assert doc["completion"]["last_blocker_count"] == len(v.blockers)
 
 
@@ -168,7 +161,7 @@ def test_clean_keep_working_reset_is_persisted(live, monkeypatch):   # S0 row C3
     v = run_mod.run()
     assert v.outcome == "keep_working"
     doc = _disk()
-    assert doc["complete_attempts"] == 0 and doc["completion"]["attempts"] == 0
+    assert doc["completion"]["attempts"] == 0 and doc["completion"]["attempts"] == 0
     assert doc["completion"]["last_blocker_count"] is None
 
 
@@ -341,7 +334,7 @@ def test_same_target_resume_carries_attempts_and_passes_into_the_new_doc(live):
     disk = _disk()
     # only attempts + passes carry; the epoch is rebased on the NEW doc's (empty) history
     assert run_mod._counters(disk) == C.Counters(attempts=2, passes=2)
-    assert disk["complete_attempts"] == 2 and disk["analysis_passes"] == 2
+    assert disk["completion"]["attempts"] == 2 and disk["completion"]["passes"] == 2
     assert disk["scan_phase"] == "coverage"
 
 
@@ -356,4 +349,6 @@ def test_resume_does_not_carry_a_count_the_operator_already_reset():
 def test_fresh_start_seeds_zeroed_counters(live):
     doc = _disk()
     assert run_mod._counters(doc) == C.Counters()
-    assert doc["completion"]["attempts"] == 0 and doc["analysis_passes"] == 0
+    assert doc["completion"]["attempts"] == 0 and doc["completion"]["passes"] == 0
+    for legacy in C.LEGACY_COUNTER_KEYS:              # S12: no legacy mirrors seeded
+        assert legacy not in doc

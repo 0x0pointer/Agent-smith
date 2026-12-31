@@ -298,7 +298,7 @@ def test_over_terminal_status(env):
     env.session(status="complete")
     o = env.run()
     assert o.outcome == "over"
-    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0
+    assert o.doc["completion"]["attempts"] == 0 and o.c_attempts == 0
     assert o.advances == [] and o.digests == 0
 
 
@@ -344,7 +344,7 @@ def test_paused_flag_off_reruns_the_whole_flow(env, monkeypatch):
     assert o.outcome == "blocked"
     assert o.tags == ["NO DIAGRAM"]                                  # S0: [PHASE A …, NO DIAGRAM]
     assert "nothing blocking is owed" not in o.out
-    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1
+    assert o.doc["completion"]["attempts"] == 1 and o.c_attempts == 1
     assert o.advances == [2] and o.hirs == []
 
 
@@ -384,8 +384,8 @@ def test_danger_pending_hosts_deep_pivot_wall(env):
                             "Thorough analysis passes credited so far: 0/3.")
     assert o.advances == []
     assert "skipped_surfaces" not in o.doc
-    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1        # C11 (S0: 0)
-    assert o.doc.get("analysis_passes") in (None, 0) and o.c_passes == 0
+    assert o.doc["completion"]["attempts"] == 1 and o.c_attempts == 1        # C11 (S0: 0)
+    assert "analysis_passes" not in o.doc and o.c_passes == 0
     assert o.hirs == []
 
 
@@ -400,7 +400,7 @@ def test_danger_pending_hosts_deep_pivot_wall_flag_off(env, monkeypatch):
     assert o.out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
                             "Thorough analysis passes credited so far: 0/3.")
     assert o.advances == [] and "skipped_surfaces" not in o.doc
-    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0
+    assert o.doc["completion"]["attempts"] == 0 and o.c_attempts == 0
     assert o.hirs == []
 
 
@@ -409,7 +409,7 @@ def test_danger_wall_escalates_on_the_fourth_counted_attempt(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
-    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    outs = [env.run() for _ in range(C.MAX_ATTEMPTS)]
     assert [o.outcome for o in outs] == ["blocked"] * 3 + ["escalate"]
     assert [o.c_attempts for o in outs] == [1, 2, 3, 4]
     assert [h[0] for h in outs[-1].hirs] == ["HIR_FORCE_COMPLETE"]
@@ -423,11 +423,11 @@ def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
-    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    env.counters(attempts=C.MAX_ATTEMPTS)
     o = env.run()
     assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-    assert o.c_attempts == st._MAX_COMPLETE_ATTEMPTS + 1     # C11 (S0: not incremented)
+    assert o.c_attempts == C.MAX_ATTEMPTS + 1     # C11 (S0: not incremented)
 
 
 @row("C11")   # flag off restores the S0 row
@@ -436,11 +436,11 @@ def test_danger_wall_stale_count_not_incremented_flag_off(env, monkeypatch):
     monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
-    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    env.counters(attempts=C.MAX_ATTEMPTS)
     o = env.run()
     assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-    assert o.c_attempts == st._MAX_COMPLETE_ATTEMPTS        # not incremented
+    assert o.c_attempts == C.MAX_ATTEMPTS        # not incremented
 
 
 def _nudge_scan(env):
@@ -451,18 +451,18 @@ def _nudge_scan(env):
 @row("C11")   # FLIPPED at S11 (C11): the uncounted nudge never escalates on a carried-over count
 def test_nudge_on_a_carried_over_count_does_not_escalate(env):
     _nudge_scan(env)
-    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    env.counters(attempts=C.MAX_ATTEMPTS)
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["COVER UNCOVERED SURFACE"]
-    assert o.hirs == [] and o.c_attempts == st._MAX_COMPLETE_ATTEMPTS
-    assert o.doc["surface_nudged"]
+    assert o.hirs == [] and o.c_attempts == C.MAX_ATTEMPTS
+    assert o.doc["completion"]["surface_fingerprint"]
 
 
 @row("C11")   # flag off restores the S0 row: the nudge went through the ladder
 def test_nudge_on_a_carried_over_count_escalates_flag_off(env, monkeypatch):
     monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
     _nudge_scan(env)
-    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    env.counters(attempts=C.MAX_ATTEMPTS)
     o = env.run()
     assert o.outcome == "escalate" and o.tags == ["COVER UNCOVERED SURFACE"]
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
@@ -476,11 +476,11 @@ def test_nudge_once_then_proceed(env):
     assert o1.outcome == "blocked" and o1.tags == ["COVER UNCOVERED SURFACE"]
     assert o1.advances == [] and o1.c_attempts == 0
     assert o1.doc["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
-    assert o1.doc["surface_nudged"]
+    assert o1.doc["completion"]["surface_fingerprint"]
     o2 = env.run()
     assert "COVER UNCOVERED SURFACE" not in o2.out
     assert o2.advances == [2]
-    assert o2.doc["surface_nudged"] == o1.doc["surface_nudged"]
+    assert o2.doc["completion"]["surface_fingerprint"] == o1.doc["completion"]["surface_fingerprint"]
 
 
 # ── thorough ────────────────────────────────────────────────────────────────────────────
@@ -491,11 +491,11 @@ def test_thorough_pass_1_and_2_of_3_full(env):
     env.session(depth="thorough", tools_called=["kali"])
     o1 = env.run()
     assert o1.outcome == "thorough_pass" and o1.out.startswith("THOROUGH PASS 1/3")
-    assert o1.doc["analysis_passes"] == 1 and o1.c_passes == 1
-    assert o1.advances == [2] and o1.c_attempts == 0 and o1.doc["complete_attempts"] == 0
+    assert o1.doc["completion"]["passes"] == 1 and o1.c_passes == 1
+    assert o1.advances == [2] and o1.c_attempts == 0 and o1.doc["completion"]["attempts"] == 0
     env.work()
     o2 = env.run()
-    assert o2.out.startswith("THOROUGH PASS 2/3") and o2.doc["analysis_passes"] == 2
+    assert o2.out.startswith("THOROUGH PASS 2/3") and o2.doc["completion"]["passes"] == 2
 
 
 @row("KEEP")
@@ -524,7 +524,7 @@ def test_thorough_back_to_back_without_tool_calls_is_not_credited(env):
     assert outs[0].out.startswith("THOROUGH PASS 1/3")
     assert all(o.out.startswith("THOROUGH PASS NOT CREDITED — 1/3") for o in outs[1:])
     assert [o.c_passes for o in outs] == [1, 1, 1]
-    assert outs[-1].doc["analysis_passes"] == 1                          # S0: 3
+    assert outs[-1].doc["completion"]["passes"] == 1                          # S0: 3
     assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
     assert all(o.hirs == [] and o.c_attempts == 0 for o in outs)
     env.work()                                                           # any recorded work
@@ -543,7 +543,7 @@ def test_thorough_back_to_back_without_tool_calls_meets_the_floor_flag_off(env, 
     invocations = len(scan_session.get().get("tool_invocations") or [])
     outs = [env.run() for _ in range(3)]
     assert [o.outcome for o in outs] == ["thorough_pass", "thorough_pass", "keep_working"]
-    assert outs[-1].doc["analysis_passes"] == 3
+    assert outs[-1].doc["completion"]["passes"] == 3
     assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
 
 
@@ -570,7 +570,7 @@ def test_thorough_post_floor_blocks_on_quality_gates(env):
 @row("C1")   # the same ladder: the 4th blocked thorough call escalates; ACCEPT_PARTIAL is real
 def test_thorough_post_floor_climbs_the_ladder(env):
     _thorough_post_floor_unadjudicated(env)
-    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    outs = [env.run() for _ in range(C.MAX_ATTEMPTS)]
     assert [o.outcome for o in outs] == ["blocked"] * 3 + ["escalate"]
     assert [h[0] for h in outs[-1].hirs] == ["HIR_FORCE_COMPLETE"]
     assert any(opt.startswith("ACCEPT_PARTIAL — ") for opt in outs[-1].hirs[0][1])
@@ -580,7 +580,7 @@ def test_thorough_post_floor_climbs_the_ladder(env):
 def test_thorough_post_floor_benchmark_terminates(env):
     env.session(depth="thorough", phase="synthesis", analysis_passes=2, scan_mode="benchmark")
     env.findings(findings=[high(adjudication=None)], diagrams=())
-    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    outs = [env.run() for _ in range(C.MAX_ATTEMPTS)]
     assert outs[-1].out.startswith("SCAN ENDED WITH UNRESOLVED BLOCKERS")
     assert outs[-1].completes[0]["quality_gate"] == "failed"
     assert all(o.hirs == [] for o in outs)
@@ -616,7 +616,7 @@ def test_standard_full_wall_phase_a_in_collection_order(env):
     assert o.tags == ["GATE [", "PHASE A NOT COMPLETE", "QA BLOCKER", "PENDING LEADS",
                       "NO DIAGRAM", "NO SPIDER", "NO POC FILES", "FINDING QUALITY",
                       "ADJUDICATION REQUIRED"]
-    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1
+    assert o.doc["completion"]["attempts"] == 1 and o.c_attempts == 1
     assert o.doc["scan_phase"] == "exploit" and o.advances == [2]
     assert o.digests == 0
 
@@ -680,12 +680,12 @@ def test_condensed_refund_is_persisted(env):
     env.findings(findings=[high(poc_files=[])], diagrams=())
     env.matrix(cells=[])
     o1 = env.run()
-    assert o1.c_attempts == 1 and o1.doc["complete_attempts"] == 1 and o1.c_last == 3
+    assert o1.c_attempts == 1 and o1.doc["completion"]["attempts"] == 1 and o1.c_last == 3
     env.findings(findings=[high(poc_files=[])])        # diagram filed → 2 blockers
     o2 = env.run()
     assert o2.c_last == 2 and o2.doc["completion"]["last_blocker_count"] == 2
     assert o2.c_attempts == 1                          # refunded…
-    assert o2.doc["complete_attempts"] == 1            # …and the doc holds the refunded value
+    assert o2.doc["completion"]["attempts"] == 1            # …and the doc holds the refunded value
 
 
 @row("C3b")   # FLIPPED at S10 (C3b): S0 stored colon options and showed em-dash ones
@@ -750,7 +750,7 @@ def test_hir_resolved_by_direct_doc_edit_grants_a_fresh_budget(env):
     scan_session._SESSION_FILE.write_text(json.dumps(doc))
     o = env.run()
     assert o.outcome == "blocked" and o.c_attempts == 1 and o.hirs == []
-    assert o.doc["complete_attempts"] == 1 and o.doc["completion"]["force_epoch"] == 1
+    assert o.doc["completion"]["attempts"] == 1 and o.doc["completion"]["force_epoch"] == 1
     assert o.doc["status"] == "running"
 
 
@@ -896,7 +896,7 @@ def test_clean_keep_working_in_each_phase(env):
     env.session(profile="medium", skill_history=[])          # A: hunt not started
     oa = env.run()
     assert oa.outcome == "keep_working" and "Phase A" in oa.out
-    assert oa.c_attempts == 0 and oa.doc["complete_attempts"] == 0     # C3a flipped
+    assert oa.c_attempts == 0 and oa.doc["completion"]["attempts"] == 0     # C3a flipped
     assert oa.digests == 1 and oa.completes == []
 
     env.edit(scan_phase="coverage", skill_history=list(WORKED))

@@ -103,7 +103,7 @@ def _spec(tag, priority, why, discharged_by, discharger, variants=None,
                     variants=dict(variants or {}), operator_discharge=operator_discharge)
 
 
-# Priorities: the legacy blocker_response._BLOCKER_PRIORITY values, plus C13 (S8) — the three tags
+# Priorities: the pre-refactor string-tag priority values, plus C13 (S8) — the three tags
 # that had no legacy entry (and silently defaulted to 5, tying NO POC FILES) are ranked with their
 # families: EMPTY AI COVERAGE MATRIX 2 (with EMPTY COVERAGE MATRIX), UNDER-REGISTERED ENDPOINTS 3
 # (with INJECTION BREADTH / INTEGRITY), FINDINGS NOT MAPPED TO MATRIX 4 (with ADJUDICATION).
@@ -215,38 +215,6 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
                            "by testing)"),
 }
 
-# The (leading-tag-prefix, priority) table order (prefix matching is first-match, so order is
-# kept stable). C13 removed the dead legacy entries (LOW COVERAGE, ITERATION GATE, WHITEBOX
-# ITERATION GATE — no kind produces them any more) and added the three tags that had none.
-_PRIORITY_ORDER: tuple[str, ...] = (
-    "QA BLOCKER", "GATE [", "DEEP-PIVOT", "PHASE A NOT COMPLETE", "PHASE B NOT COMPLETE",
-    "NO PROGRESS", "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
-    "INJECTION BREADTH", "INTEGRITY", "UNDER-REGISTERED ENDPOINTS", "ADJUDICATION REQUIRED",
-    "FINDINGS NOT MAPPED TO MATRIX", "NO POC FILES", "FINDING QUALITY", "PENDING LEADS",
-    "NO SPIDER", "NO DIAGRAM",
-)
-DEFAULT_PRIORITY = 5     # an unknown leading tag (the string _blocker_priority only)
-
-
-def _tag_priorities() -> dict[str, int]:
-    out: dict[str, int] = {}
-    for spec in BLOCKER_SPEC.values():
-        out.setdefault(spec.tag, spec.priority)
-        for tag, pri in spec.variants.values():
-            out.setdefault(tag, pri)
-    return out
-
-
-def priority_table() -> tuple[tuple[str, int], ...]:
-    """The ``(leading-tag-prefix, priority)`` table, generated from BLOCKER_SPEC (the ONE source).
-    ``COVER UNCOVERED SURFACE`` is the prefix of the surface_uncovered tag."""
-    pri = _tag_priorities()
-    pri.setdefault("COVER UNCOVERED SURFACE", BLOCKER_SPEC["surface_uncovered"].priority)
-    return tuple((tag, pri[tag]) for tag in _PRIORITY_ORDER)
-
-
-legacy_priority_table = priority_table      # the name blocker_response imports (until S12)
-
 
 @dataclass(frozen=True)
 class Blocker:
@@ -315,9 +283,14 @@ def safe_qualifier(value) -> str:
     return s if _QUALIFIER_RE.match(s) else ""
 
 
+# Pre-C3a top-level counter keys: READ by Counters.from_doc (an old session.json / a resumed
+# engagement store), never written; dropped by Counters.to_doc.
+LEGACY_COUNTER_KEYS = ("complete_attempts", "analysis_passes", "surface_nudged")
+
+
 @dataclass(frozen=True)
 class Counters:
-    """The completion counters, persisted as ``sess['completion']`` (+ legacy mirrors)."""
+    """The completion counters, persisted as ``sess['completion']`` (the ONE store)."""
     attempts: int = 0
     passes: int = 0
     last_blocker_count: int | None = None
@@ -325,7 +298,7 @@ class Counters:
     pass_mark: int = 0                   # the progress mark at the last credited pass (C2)
     stall_mark: int = 0                  # the progress mark at the previous keep_working (C10b)
     idle: int = 0                        # progress-less intervals between keep_working replies
-    surface_fingerprint: str | None = None   # supersedes the top-level surface_nudged
+    surface_fingerprint: str | None = None   # the nudged uncovered-surface set (bounds N0)
     # An HIR_FORCE_COMPLETE was raised from this count and not yet seen resolved. Drives the
     # status-flip fallback of the epoch reset (a resolver that does not append to history).
     force_pending: bool = False
@@ -337,7 +310,7 @@ class Counters:
         * A legacy doc (no ``completion`` key) migrates from ``complete_attempts`` /
           ``analysis_passes`` / ``surface_nudged`` with the epoch set to the CURRENT resolved
           count, so an old resolved HIR never zeroes a live count on upgrade.
-        * Passes take the max of the sub-dict and the legacy mirror (Fix 6a).
+        * Passes take the max of the sub-dict and a pre-C3a doc's analysis_passes (Fix 6a).
         * EPOCH RESET: when more HIR_FORCE_COMPLETE resolutions are on record than the epoch has
           honoured (a resolution by ANY process — resolve_intervention, the dashboard route, the
           control-plane route's direct doc edit), attempts and the refund base reset.
@@ -374,12 +347,15 @@ class Counters:
         return c
 
     def to_doc(self, doc: dict) -> None:
-        """Write the counters into ``doc`` IN PLACE (+ the legacy mirrors). No flush."""
+        """Write the counters into ``doc`` IN PLACE. No flush.
+
+        S12: no legacy mirrors are written, and the legacy top-level keys of a pre-C3a doc
+        (``complete_attempts`` / ``analysis_passes`` / ``surface_nudged``) are DROPPED on the first
+        write — from_doc has already migrated them into these counters, and a stale
+        ``analysis_passes`` left behind would otherwise be max()-ed back in after a reset."""
         doc["completion"] = asdict(self)
-        doc["complete_attempts"] = self.attempts
-        doc["analysis_passes"] = self.passes
-        if self.surface_fingerprint is not None:
-            doc["surface_nudged"] = self.surface_fingerprint
+        for legacy in LEGACY_COUNTER_KEYS:
+            doc.pop(legacy, None)
 
     def replace(self, **kw) -> "Counters":
         return Counters(**{**asdict(self), **kw})
@@ -491,8 +467,6 @@ class PreInputs:
     deep_pivot_pending: tuple[Evidence, ...] = ()
     deep_pivot_reachable: bool = False
     surface: SurfaceGap | None = None
-    tool_invocations: int = 0         # len(tool_invocations) — informational; C2 / C10b compare
-                                      # the post-settle ``CompletionInputs.work_mark`` instead
     resolved_force_count: int = 0
     intervention_code: str = ""       # the pending intervention's code (rendered on 'paused')
 
@@ -634,8 +608,8 @@ def _check_invariants(v: Verdict) -> None:
 #       keep_working replies with no recorded progress in between -> escalate (benchmark:
 #       terminate_partial) with one operator-discharge NO PROGRESS blocker from r.first()
 #   D4  otherwise keep_working (attempts reset)
-# C3a: every counter transition is PERSISTED in the session doc (``sess['completion']`` + the
-# legacy mirrors) by the shell's apply step — the refund and the clean reset included — and a
+# C3a: every counter transition is PERSISTED in the session doc (``sess['completion']``, the one
+# store) by the shell's apply step — the refund and the clean reset included — and a
 # HIR_FORCE_COMPLETE resolution by any process resets attempts at the next read (the epoch).
 # The verdict keeps the blockers in COLLECTION order (the full wall renders in that order);
 # ``Verdict.top()`` picks the condensed one by (priority, collection index).
@@ -971,9 +945,9 @@ def _decide(inp: CompletionInputs) -> Verdict:
     degraded = tuple(inp.degraded)
     if pol.thorough:
         # D0 — a thorough complete() credits a pass (Counters.from_doc already took the max of
-        # the sub-dict and the legacy mirror, Fix 6a). C2 ('pass_requires_work'): only when
-        # progress was recorded since the last credited pass (an unknown mark, 0, credits — the
-        # check must never be what stalls a run); flag off, every call credits one.
+        # the sub-dict and a pre-C3a doc's analysis_passes, Fix 6a). C2 ('pass_requires_work'):
+        # only when progress was recorded since the last credited pass (an unknown mark, 0,
+        # credits — the check must never be what stalls a run); flag off, every call credits one.
         credited = True
         if FIX_FLAGS.get("pass_requires_work") and inp.work_mark:
             credited = inp.work_mark != c.pass_mark

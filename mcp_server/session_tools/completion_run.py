@@ -16,7 +16,7 @@ fixed and documented once:
      ``completion.decide(inp)``; ``apply(verdict, notes)``
 
 ``apply`` is a function of the Verdict alone, each step fail-soft, in fixed order: counters
-(``Counters.to_doc`` into ``sess['completion']`` + the legacy mirrors, ONE flush, before any HIR /
+(``Counters.to_doc`` into ``sess['completion']``, ONE flush, before any HIR /
 lifecycle call — H5) → activity notes → HIR → clean-complete digest → finalize (+ its digest; the
 status is re-read, and a no-op restores the pre-finalize counters and is recorded as
 ``finalize_noop`` — C2b) → steering (read once, marked, handed to the renderer).
@@ -24,7 +24,7 @@ status is re-read, and a no-op restores the pre-finalize counters and is recorde
 S11: ``gather`` also reads the progress mark (``completion.progress_mark`` over the session's
 tool-invocation log, the stored-artifact count, the matrix and the findings) — the "was work
 recorded since" signal C2 (thorough pass credit) and C10b (idle escalation) compare against the
-persisted ``pass_mark`` / ``stall_mark``. ``tool_invocations`` alone is not enough: the log is
+persisted ``pass_mark`` / ``stall_mark``. The tool-invocation log alone is not enough: the log is
 capped at 100 entries and dedups repeats, and ``report()`` work (coverage sweeps, closures,
 findings) never reaches it.
 
@@ -88,7 +88,7 @@ def _policy(cur: dict) -> C.Policy:
         benchmark=cur.get("scan_mode") == "benchmark",
         operator_attended=_safe(_attended, False),
         operator_gated=_safe(_gated, False),
-        max_attempts=_safe(lambda: int(st._MAX_COMPLETE_ATTEMPTS), C.MAX_ATTEMPTS),
+        max_attempts=C.MAX_ATTEMPTS,
     )
 
 
@@ -166,7 +166,6 @@ def gather_pre() -> C.PreInputs:
     return C.PreInputs(
         status=str(cur.get("status") or ""), policy=policy, counters=_counters(cur),
         deep_pivot_pending=pending, deep_pivot_reachable=reachable, surface=_surface(),
-        tool_invocations=len(cur.get("tool_invocations") or []),
         resolved_force_count=C.resolved_force_count(cur),
         intervention_code=_safe(lambda: str((cur.get("intervention") or {}).get("code") or ""),
                                 ""))
@@ -206,7 +205,7 @@ def gather(pre: C.PreInputs) -> C.CompletionInputs:
     return C.CompletionInputs(
         status=pre.status, policy=policy, counters=pre.counters,
         deep_pivot_pending=pre.deep_pivot_pending, deep_pivot_reachable=pre.deep_pivot_reachable,
-        surface=pre.surface, tool_invocations=pre.tool_invocations,
+        surface=pre.surface,
         resolved_force_count=pre.resolved_force_count, work_mark=mark,
         readiness=live_r, final_readiness=final_r, findings=data, matrix=matrix,
         effective_tools=effective,
@@ -270,7 +269,9 @@ def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None,
     return True
 
 
-_COUNTER_KEYS = ("completion", "complete_attempts", "analysis_passes", "surface_nudged")
+# The sub-dict plus the legacy keys to_doc drops (so dropping them on a pre-C3a doc is a change
+# that is flushed).
+_COUNTER_KEYS = ("completion",) + C.LEGACY_COUNTER_KEYS
 
 
 def _write_counters(counters: C.Counters) -> bool:

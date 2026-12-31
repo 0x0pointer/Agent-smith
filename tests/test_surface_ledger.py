@@ -225,21 +225,20 @@ def test_record_skipped_surfaces(monkeypatch):
     assert session._current["skipped_surfaces"] == snap
 
 
-def test_cover_directive_and_bounded_nudge(monkeypatch):
-    """The active cover directive names only the UNcovered instances, and the nudge is
-    BOUNDED by the pending fingerprint: the same gap won't re-nudge, so it can't stall."""
+def test_pending_fingerprint_bounds_the_nudge(monkeypatch):
+    """The nudge is BOUNDED by the pending fingerprint (persisted as
+    Counters.surface_fingerprint): it is stable while the same gap stays open, so the same gap
+    won't re-nudge and can't stall, and it empties once the gap closes. (S12: the prescriptive
+    cover_directive / nudge_needed / mark_nudged helpers are gone — the nudge text is
+    completion_render's, the bound is the doc-held counter.)"""
     monkeypatch.setattr(session, "_current", _running(surface_coverage={
         "ai-redteam": {"unit": "ai_endpoint", "discovered": ["/chat", "/tutor"], "covered": ["/chat"]}}))
-    assert ledger.nudge_needed() is True
-    d = ledger.cover_directive()
-    assert "/ai-redteam" in d          # names the skill to re-run
-    assert "/tutor" in d               # the uncovered instance
-    assert "/chat" not in d            # the covered one is not listed
-    ledger.mark_nudged()
-    assert ledger.nudge_needed() is False             # same gap already nudged → no re-nudge
-    ledger.record_covered("ai-redteam", "/tutor")     # cover it → gap closes
+    fp = ledger.pending_fingerprint()
+    assert fp and ledger.pending_fingerprint() == fp      # same gap → same bound
+    assert [i["pending"] for i in ledger.pending_overview()] == [["/tutor"]]
+    ledger.record_covered("ai-redteam", "/tutor")         # cover it → gap closes
     assert ledger.pending("ai-redteam") == []
-    assert ledger.nudge_needed() is False             # nothing uncovered
+    assert ledger.pending_fingerprint() == ""             # nothing uncovered
 
 
 def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
@@ -253,7 +252,6 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
         depth="standard",
         surface_coverage={"ai-redteam": {
             "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}},
-        complete_attempts=0, analysis_passes=0,
     ))
     from core.session import completion as C
     monkeypatch.setattr(C, "collect", lambda inp: C.Collected())
@@ -266,9 +264,9 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     assert "<<UNTRUSTED>>/chat<<END>>" in r1         # names the uncovered instance, fenced
     assert session._current["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
 
-    # The bound is persisted in the doc-held counters (+ the legacy surface_nudged mirror).
+    # The bound is persisted in the doc-held counters only (S12: no legacy surface_nudged mirror).
     fp = session._current["completion"]["surface_fingerprint"]
-    assert fp and session._current["surface_nudged"] == fp
+    assert fp and "surface_nudged" not in session._current
 
     # 2nd attempt: SAME gap already nudged → no re-nudge → proceeds (never refuses).
     r2 = _do_complete()

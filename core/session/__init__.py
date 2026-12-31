@@ -258,8 +258,6 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
         },
         "context_chars_sent": 0,
         "completion":         _fresh_completion_counters(),
-        "complete_attempts":  0,
-        "analysis_passes":    0,
         # Control-plane run metadata (absent from a single-run session.json).
         "workdir": workdir,
         "client":  client,

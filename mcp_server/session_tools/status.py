@@ -30,7 +30,7 @@ def _do_status():
     _add_status_uncovered_surface(result)
     _add_status_qa_alerts(result)
     payload = json.dumps(result, indent=2)
-    # Same envelope-bypass story as _build_blocker_response: session()
+    # Same envelope-bypass story as the completion reply: session()
     # responses don't pass through the steering injector, so status calls
     # made while Smith is in a complete()/resume() loop never see pending
     # HUMAN_STEER. Status is the natural "what's going on" call Smith

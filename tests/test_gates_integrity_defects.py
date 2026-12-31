@@ -12,9 +12,9 @@ import json
 import pytest
 
 import core.session
-import mcp_server.session_tools as st
 from core.qa_agent import _check_na_abuse
 from core.session import completion_gates as G
+from tests._completion_texts import tag_priority
 
 
 def _na(cid, **kw):
@@ -157,8 +157,8 @@ POC = "NO POC FILES: 1 high/critical finding(s) have no linked PoC."
 
 @pytest.mark.parametrize("blocker", [PHASE_A, PHASE_B, DEEP_PIVOT, COVER])
 def test_phase_and_pivot_blockers_outrank_poc(blocker):
-    assert st._blocker_priority(blocker) < st._blocker_priority(POC)
-    assert st._blocker_priority(blocker) > st._blocker_priority("QA BLOCKER [X]: y")
+    assert tag_priority(blocker) < tag_priority(POC)
+    assert tag_priority(blocker) > tag_priority("QA BLOCKER [X]: y")
 
 
 def test_small_profile_gets_no_phase_blocker_but_cannot_finalize_in_a(monkeypatch):
@@ -215,8 +215,9 @@ def test_phases_exposes_public_lead_dicts():
 ])
 def test_title_embedded_keyword_does_not_reorder(blocker):
     lead = blocker.split(":", 1)[0]
-    expected = dict(st._BLOCKER_PRIORITY)[lead]
-    assert st._blocker_priority(blocker) == expected
+    expected = tag_priority(lead)
+    assert expected is not None
+    assert tag_priority(blocker) == expected
 
 
 @pytest.mark.parametrize("blocker,pri", [
@@ -239,9 +240,9 @@ def test_title_embedded_keyword_does_not_reorder(blocker):
     ("EMPTY AI COVERAGE MATRIX: garak/transform", 2),
     ("UNDER-REGISTERED ENDPOINTS: 1 write endpoint(s)", 3),
     ("FINDINGS NOT MAPPED TO MATRIX: 2", 4),
-    # … and the dead ITERATION GATE entries are gone (no kind emits them): the default 5
-    ("⛔ ITERATION GATE: Pass 1/3 done", 5),
-    ("⛔ WHITEBOX ITERATION GATE: Analysis pass 1/3 done", 5),
+    # … and the dead ITERATION GATE entries are gone (no kind emits them): unranked
+    ("⛔ ITERATION GATE: Pass 1/3 done", None),
+    ("⛔ WHITEBOX ITERATION GATE: Analysis pass 1/3 done", None),
 ])
 def test_every_blocker_family_keeps_its_priority(blocker, pri):
-    assert st._blocker_priority(blocker) == pri
+    assert tag_priority(blocker) == pri

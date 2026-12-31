@@ -169,16 +169,6 @@ def test_c2b_a_raising_lifecycle_complete_is_not_claimed_either(live, monkeypatc
     assert render.render_text(v).startswith("COMPLETION NOT RECORDED")
 
 
-def test_c2b_autonomous_finalize_wrapper_does_not_claim_a_no_op(live, monkeypatch):
-    from mcp_server.session_tools import complete as cmod
-    C.Counters(attempts=1).to_doc(live)
-    scan_session._flush()
-    monkeypatch.setattr(scan_session, "complete", lambda **k: {})
-    out = cmod._autonomous_finalize("autonomous_saturated")
-    assert out.startswith("COMPLETION NOT RECORDED")
-    assert run_mod.doc_counters().attempts == 1
-
-
 # ── C12 autoclose only on a live scan ───────────────────────────────────────────────────
 
 @pytest.fixture
@@ -421,12 +411,12 @@ def test_c13_condensed_render_shows_the_ranked_blocker():
 
 
 def test_c13_every_kind_tag_is_in_the_priority_table():
-    table = dict(C.priority_table())
+    # Every tag (and variant tag) ranks as its own kind — none falls back to a default (the C13
+    # bug: three tags silently tied NO POC FILES at 5). S12: the table is BLOCKER_SPEC itself.
+    from tests._completion_texts import tag_priority
     for kind, spec in C.BLOCKER_SPEC.items():
-        tags = [spec.tag] + [t for t, _p in spec.variants.values()]
-        for tag in tags:
-            prefix = "COVER UNCOVERED SURFACE" if kind == "surface_uncovered" else tag
-            assert prefix in table, kind
+        for tag, pri in ((spec.tag, spec.priority), *spec.variants.values()):
+            assert tag_priority(tag + ": x") == pri, kind
 
 
 # ── C10a KIND_TEXT wording + the keep-working operator escape ──────────────────────────

@@ -2,8 +2,7 @@
 
 The decision is made by ``core.session.completion`` (pure) and its effects are applied by
 ``completion_run``; this module only turns a Verdict into words. Each piece of wording has ONE
-home here (the legacy builders — ``_build_blocker_response``, ``_thorough_keep_working_response``,
-``_completion_held_for_operator``, ``_autonomous_finalize`` — are thin wrappers over it).
+home here (the pre-refactor string builders were removed in the S12 cleanup).
 
 C4 (facts, not tools): a blocker line is rendered from ``BLOCKER_SPEC`` alone — the
 byte-identical leading tag, the unmet rule (``why``), the discharging STATE (``discharged_by``) —

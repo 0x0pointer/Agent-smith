@@ -1617,7 +1617,6 @@ class TestResolveResetsCompleteAttempts:
         (count still ≥ 4) and the cascade restarts — 11 → 15 → 17 → 19 →
         21 → 24 → 29 in the user's logs."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
         self._start_with_attempts(tmp_path, monkeypatch, 12)
         scan_session.trigger_intervention(
             code="HIR_FORCE_COMPLETE", situation="x", tried=[], options=[],
@@ -1626,7 +1625,6 @@ class TestResolveResetsCompleteAttempts:
         scan_session.resolve_intervention("CONTINUE", "fix the cells")
         assert _doc_counters().attempts == 0
         assert _doc_counters().force_epoch == 1
-        assert st._complete_attempts == 0          # the read-only view agrees
 
     def test_reset_survives_a_reload_in_another_process(self, tmp_path, monkeypatch):
         """The resolution is on disk, so a worker that only re-reads session.json (a different

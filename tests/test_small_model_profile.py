@@ -51,8 +51,9 @@ def test_adjudication_directive_digest_much_shorter():
 
 def test_blocker_priority_orders_concrete_before_hygiene():
     # (C13 removed the dead ITERATION GATE entry — no blocker carries that tag any more.)
-    assert st._blocker_priority("GATE [x]: chain") < st._blocker_priority("NO POC FILES: 1")
-    assert st._blocker_priority("ADJUDICATION REQUIRED — 3") < st._blocker_priority("NO DIAGRAM: ...")
+    from tests._completion_texts import tag_priority
+    assert tag_priority("GATE [x]: chain") < tag_priority("NO POC FILES: 1")
+    assert tag_priority("ADJUDICATION REQUIRED — 3") < tag_priority("NO DIAGRAM: ...")
 
 
 def _blocked_verdict(monkeypatch, profile, *blockers):

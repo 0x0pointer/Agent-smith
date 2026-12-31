@@ -11,6 +11,7 @@ import mcp_server.session_tools as st
 import mcp_server.session_tools.complete as cmod
 from core.session import completion as C
 from mcp_server.session_tools import completion_run as run_mod
+from tests._completion_texts import keep_working_live
 
 
 def _mark_terminal() -> dict:
@@ -134,7 +135,7 @@ def test_keep_working_response_never_advances(saturated, monkeypatch):
     monkeypatch.setattr(readiness, "advance",
                         lambda **k: pytest.fail("keep-working must not advance"))
     saturated["tools_called"] = ["kali"]
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     assert "NOT YET COMPLETE" in out.upper()
 
 

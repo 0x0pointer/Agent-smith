@@ -5,8 +5,8 @@ Assembles the completion-time blocker text that re-prompts the driving model
 into the senior-reviewer pass: persona + jobs + output contract + the canonical
 rubric + the concrete list of findings still awaiting a verdict.
 
-Returned as a plain string so it rides the existing completion-blocker channel
-(mcp_server.session_tools._build_blocker_response) — no envelope, no LLM call,
+Returned as a plain string so it rides plain-text replies (the recovery brief, the triage
+route) — no envelope, no LLM call,
 identical across Claude Code / opencode / Codex.
 """
 from __future__ import annotations

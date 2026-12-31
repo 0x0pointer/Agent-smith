@@ -246,6 +246,126 @@ pure. The phase moves only at these points:
 
 ---
 
+## Completion verdict (`core/session/completion.py`)
+
+`session(action='complete')` is one decision made in three layers:
+
+- `core/session/completion.py` decides. It is pure: no I/O, no log, no flush, and it never
+  imports `mcp_server` at import time.
+- `mcp_server/session_tools/completion_run.py` gathers inputs and applies the effects. It is
+  the only sequencer.
+- `mcp_server/session_tools/completion_render.py` turns a `Verdict` into the reply text.
+
+`complete._do_complete(notes)` is just `render_text(run(notes))`.
+
+**What `completion.py` owns**
+
+- `BLOCKER_SPEC`: one `KindSpec` per blocker kind. Each spec has the leading tag (kept
+  byte-identical to the pre-refactor strings), the condensed priority, `why` (the unmet rule),
+  `discharged_by` (the state that clears it), the discharger (`agent` / `operator` / `either` /
+  `self`) and the operator path. The import-time assertion fails if a kind has an empty operator
+  path or discharge. The leaf gate rows that emit `Blocker`s live in
+  `core/session/completion_gates.py`. `completion.collect` walks `GATES` in collection order and
+  fails soft per row: a raising row adds a `degraded` entry, never a blocker.
+- `Counters`: the persisted counters, `attempts`, `passes`, `last_blocker_count`, `force_epoch`,
+  `pass_mark`, `stall_mark`, `idle`, `surface_fingerprint` and `force_pending`. They live only in
+  the session doc under `sess['completion']`. Nothing holds them in process memory.
+  - `Counters.from_doc` is the only reader. Recovery, `start._prior_progress` and `gather_pre`
+    all go through it.
+  - `Counters.to_doc` is the only writer, called from `completion_run.apply` and the
+    same-target resume in `start`.
+  - A pre-C3a doc still has top-level `complete_attempts` / `analysis_passes` /
+    `surface_nudged` keys. `from_doc` migrates them once and the first `to_doc` drops them
+    (`LEGACY_COUNTER_KEYS`).
+  - The **epoch reset**: when the doc's `intervention_history` holds more resolved
+    `HIR_FORCE_COMPLETE` entries than `force_epoch` has honoured, `attempts` resets. The
+    resolving process does not matter (MCP resume, dashboard route or control-plane route).
+- `Policy`, `PreInputs`, `CompletionInputs`: every profile, env and QA read, resolved once by the
+  `mcp_server` shell (`gather_pre` reads before any write, `gather` reads after the phase
+  settle).
+- `precheck` → `nudge` → `decide`: pure and total. An internal error in `precheck` or `nudge`
+  means "no wall". In `decide` it becomes a `degraded` keep-working verdict. Neither raises.
+- `Verdict`, whose `__post_init__` enforces the deadlock-safety invariants:
+  - A blocking outcome always carries at least one blocker, and every blocker has a discharge
+    state and an operator path.
+  - `over` and `paused` carry no writes.
+  - `finalize` needs a finalize-eligible `Readiness`, except the `failed` terminate path.
+
+**Verdict kinds** (`OUTCOMES`)
+
+| Outcome | When | Effect applied |
+|---|---|---|
+| `over` | no session, or a terminal status | nothing |
+| `paused` | `intervention_required` (C6) | nothing (no attempt, no HIR re-trigger) |
+| `blocked` | blockers present, below the ladder top | counters written; steering shown |
+| `escalate` | blockers present at `MAX_ATTEMPTS` (4), or an idle streak (C10b) | `HIR_FORCE_COMPLETE` raised |
+| `terminate_partial` | the same, on a benchmark run (C7) | finalized `quality_gate='failed'` |
+| `keep_working` | nothing blocks, but the phase is not finalize-eligible (or a thorough pass is below the floor) | directive rendered from the readiness |
+| `hold` | finalize-eligible, operator-attended, not signed off | one `HIR_COMPLETION_SIGNOFF` |
+| `finalize` | finalize-eligible | `lifecycle.complete` (`notes` recorded, C15). The status is re-read; a no-op restores the counters (C2b) |
+
+`apply` runs in a fixed order, each step fail-soft:
+
+1. counters, with ONE flush before any HIR or lifecycle call, so attempts are on disk even when
+   blocked
+2. activity notes
+3. HIR
+4. the clean-complete digest
+5. finalize
+6. steering
+
+**The escalation ladder.** The standard path counts every blocked `complete()` as an attempt.
+The deep-pivot wall counts too (C11). The surface nudge is shown at most once per uncovered-set
+fingerprint and never counts.
+
+- On condensed profiles, a call whose blocker count dropped resets attempts to 1. Fixing blockers
+  one at a time is not stalling.
+- At `MAX_ATTEMPTS` the verdict escalates to `HIR_FORCE_COMPLETE`, whose options include
+  `ACCEPT_PARTIAL` (terminal from the dashboard, C3b). A benchmark run terminates
+  `terminate_partial` instead, because nobody answers its HIR (C7).
+- A thorough run credits one pass per call that follows recorded work (C2). From the floor on it
+  climbs the same ladder on the quality gates (C1).
+- `IDLE_MAX` (3) progress-less intervals between keep-working replies escalate with one
+  operator-discharge `NO PROGRESS` blocker (C10b). "Progress" is `completion.progress_mark`,
+  which moves on a tool run, an artifact, a matrix change or a finding change.
+
+So every run ends: the agent discharges the blockers, an operator answers the HIR, or a
+benchmark run terminates.
+
+**`FIX_FLAGS`.** Each stricter or semantics-changing fix has one off-switch in
+`completion.FIX_FLAGS`:
+
+- `paused_noop` (C6)
+- `hir_emdash` (C3b)
+- `signoff_passed` (C3c)
+- `qa_fresh` (C5)
+- `benchmark_terminate` (C7)
+- `skip_reason_ok` (C8)
+- `deep_pivot_counts` (C11)
+- `pass_requires_work` (C2)
+- `thorough_collects` (C1)
+- `idle_escalate` (C10b)
+
+All are on. Turning a flag off restores the pre-refactor behaviour that
+`tests/test_completion_characterization.py` pins for that row, and each fix has a flag-off test
+proving it. The dashboard's ':'-strip for C3b is JavaScript and does not read the flag. Wording
+and ordering fixes (C4, C9, C13, C14, …) are unflagged.
+
+**Facts vs choices.** The same rule as readiness applies. Code owns the facts and the rules; the
+LLM owns the choice of method.
+
+- A rendered blocker line is built from `BLOCKER_SPEC` and the blocker's evidence alone. It
+  states the unmet rule, the discharging state and, where an operator can clear it, the operator
+  path. It never names a tool, an MCP action or a parameter. A lint in
+  `tests/test_completion_c4_wording.py` enforces this.
+- Every untrusted (target-derived) evidence value is fenced with `core.prompt_fence.fence`.
+- Leading tags stay byte-identical. Condensed profiles show only `Verdict.top()`, which is
+  ranked by the typed `Blocker.priority`, so a hostile finding title can never reorder blockers.
+- Optional, clearly-labelled hints (the keep-working "Suggested approach" block, the thorough
+  briefs) stay outside the blocker lines.
+
+---
+
 ## What you get out
 
 Every scan produces a structured set of artifacts you can hand to a developer, a manager, or a vendor on day one. The paths below are relative to the scan's own folder: `runs/<run-id>/` for a scan started from the platform, the repo root for a scan driven from a terminal.

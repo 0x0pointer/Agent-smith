@@ -24,6 +24,7 @@ from core.prompt_fence import fence
 from core.session import readiness
 from mcp_server.report_tools import coverage as covmod
 from mcp_server.session_tools import recovery_build as rb
+from tests._completion_texts import keep_working_live
 
 # The production bridge_items, captured before any fixture stubs it.
 _REAL_BRIDGE_ITEMS = ph.bridge_items
@@ -73,7 +74,7 @@ def test_F7_residue_holds_finalize_and_is_owed(running, monkeypatch):
 def test_F7_synthesis_keep_working_names_residue_fenced(running, monkeypatch):
     _set_findings(monkeypatch, [_high()])
     running["scan_phase"] = ph.SYNTHESIS
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     assert "PHASE C" in out
     assert "Still owed from an earlier phase" in out
     assert fence(HOSTILE) in out
@@ -86,7 +87,7 @@ def test_F7_coverage_keep_working_names_residue(running, monkeypatch):
     monkeypatch.setattr(cov_mod, "get_matrix", lambda *a, **k: {
         "matrix": [{"status": "pending", "injection_type": "sqli", "endpoint_path": "/q"}],
         "endpoints": []})
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     assert "Phase B still owes:" in out and "open cells: 1" in out
     assert "Still owed from an earlier phase" in out and fence(HOSTILE) in out
     assert "Suggested approach (optional" in out
@@ -94,7 +95,7 @@ def test_F7_coverage_keep_working_names_residue(running, monkeypatch):
 
 def test_F7_exploit_keep_working_renders_owed_then_optional_hints(running, monkeypatch):
     _set_findings(monkeypatch, [_high()])
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     owed_at = out.index("Phase A still owes:")
     hints_at = out.index("Suggested approach (optional")
     assert owed_at < hints_at
@@ -131,7 +132,9 @@ def test_F7_signoff_hir_carries_factual_summary(running, monkeypatch):
     _set_findings(monkeypatch, [])
     running["scan_phase"] = ph.SYNTHESIS
     scan_session._flush()
-    msg = cmod._completion_held_for_operator(scan_session.get())
+    from core.session import completion as C
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected(()))   # quality gates clean
+    msg = cmod._do_complete()                    # finalize-eligible → the sign-off hold
     assert "COMPLETION HELD" in msg
     tried = scan_session.get()["intervention"]["tried"]
     assert tried[0] == "phase reached: " + ph.phase_label(ph.SYNTHESIS)

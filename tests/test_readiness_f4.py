@@ -15,9 +15,9 @@ import core.findings as findings
 import core.session as scan_session
 import core.session.gates as gates
 import core.session.phases as ph
-import mcp_server.session_tools.complete as cmod
 from core.session import readiness as rd
 from core.session import completion_gates as G
+from tests._completion_texts import keep_working_live
 from tests._completion_texts import texts as _render
 
 
@@ -177,7 +177,7 @@ def test_F4_gate_blocker_uses_the_passed_readiness(running):
 def test_F4_phase_b_text_lists_each_owed_skill_once_full(running):
     running["scan_phase"] = ph.COVERAGE
     running["gates"] = [_gate("params", "param-fuzz")]
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     assert "Still owed from an earlier phase" in out and "skill: param-fuzz" in out
     assert "Skills not yet run" not in out
 
@@ -189,6 +189,6 @@ def test_F4_phase_b_text_lists_advisory_skills_weak(running, monkeypatch):
     running["deferred_gates"] = ["later"]
     running["skill_history"].append({"skill": "ai-redteam", "worked": True, "tools": ["garak"],
                                      "tool_calls": 4})
-    out = cmod._thorough_keep_working_response(scan_session.get())
+    out = keep_working_live()
     assert "Skills not yet run: ai-redteam " in out
     assert "param-fuzz" not in out.split("Skills not yet run:", 1)[1].split("\n", 1)[0]

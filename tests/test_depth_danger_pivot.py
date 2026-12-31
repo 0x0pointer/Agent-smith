@@ -375,6 +375,18 @@ def test_recovery_next_call_steers_to_pending_host(danger_session):
     assert call and "DEEP-PIVOT resume" in call and "naabu" in call
 
 
+def test_recovery_next_call_fences_every_pending_host(danger_session):
+    # S12: every pending host is target-derived data and is fenced, not only pend[0].
+    from core.prompt_fence import fence
+    from mcp_server.session_tools.recovery_build import _deep_pivot_next_call
+    pivot.promote_internal_hosts("pod 10.8.8.8 and 10.9.9.9")
+    call = _deep_pivot_next_call()
+    pend = ledger.host_scan_pending()
+    assert len(pend) == 2
+    for h in pend:
+        assert fence(h) in call
+
+
 def test_resume_restores_surface_coverage(danger_session):
     # a prior engagement's ledger (discovered internal hosts) is carried forward on resume,
     # so the pivot obligation survives instead of being silently dropped.

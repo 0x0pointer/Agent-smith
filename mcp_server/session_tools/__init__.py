@@ -5,10 +5,9 @@ Split into a package for the <300-lines-per-file convention. This facade keeps
 the public import surface identical: `import mcp_server.session_tools` still
 registers the `@mcp.tool()` `session` dispatcher, and every name previously
 importable from the module is re-exported here. The completion counters are NOT
-module state: they live in the session doc (``sess['completion']``, read through
-``core.session.completion.Counters.from_doc``); the legacy names
-``_complete_attempts`` / ``_analysis_passes`` / ``_last_blocker_count`` remain only
-as a read-only module ``__getattr__`` view of the doc until cleanup (S12).
+module state: they live in the session doc (``sess['completion']``), read only through
+``core.session.completion.Counters.from_doc`` and written only by
+``completion_run.apply`` (see docs/architecture.md, "Completion verdict").
 """
 import asyncio
 import json
@@ -25,28 +24,6 @@ from mcp_server._app import mcp, _ensure_dict, _session_tools_called
 from mcp.server.fastmcp import Context
 
 _background_tasks: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive
-
-# After MAX_ATTEMPTS blocked complete() calls the scan escalates to the HIR_FORCE_COMPLETE
-# human-override valve. Kept low (4) so a genuinely-stuck scan reaches a human quickly with the
-# accept-gaps / skip-cells options. The condensed-profile progress refund means legitimate
-# one-blocker-at-a-time fixing does NOT accumulate attempts. Alias of completion.MAX_ATTEMPTS
-# until cleanup.
-from core.session.completion import MAX_ATTEMPTS as _MAX_COMPLETE_ATTEMPTS  # noqa: E402
-
-# Read-only legacy views of the doc-held completion counters (C3a). Assigning one of these
-# names on the package would create a real global that shadows the view — nothing may do that
-# (tests/test_completion_run.py asserts the names are absent from vars()).
-_COUNTER_VIEWS = {"_complete_attempts": "attempts", "_analysis_passes": "passes",
-                  "_last_blocker_count": "last_blocker_count"}
-
-
-def __getattr__(name: str):
-    field = _COUNTER_VIEWS.get(name)
-    if field is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    from .completion_run import doc_counters
-    return getattr(doc_counters(), field)
-
 
 _QA_STATE_FILENAME = "qa_state.json"
 
@@ -76,12 +53,7 @@ from .coverage_gates import (
 )
 from .whitebox import _is_whitebox_scan, _deepen_brief_condensed, _deepen_brief_whitebox
 from .deepen import _deepen_steps_pass1, _deepen_steps_pass2, _deepen_brief
-from .blocker_response import (
-    _pending_steer_block,
-    _BLOCKER_PRIORITY,
-    _blocker_priority,
-    _build_blocker_response,
-)
+from .blocker_response import _pending_steer_block
 from .complete import (
     _autoclose_crosscutting_best_effort,
     _do_complete,
