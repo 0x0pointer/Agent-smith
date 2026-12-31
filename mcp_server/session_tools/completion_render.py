@@ -64,12 +64,13 @@ PAUSED_TEXT = ("SCAN PAUSED — an operator decision is pending ({code}). Do not
 TERMINATED_TEXT = ("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run, no operator to answer: "
                    "{tags}. Write one brief final summary of the findings, then END your turn.")
 TERMINATED_NOOP_TEXT = (
-    "SCAN END NOT RECORDED — this benchmark run reached the attempt limit with unresolved "
-    "blockers ({tags}), but the scan is not running, so the end could not be recorded. Operator "
+    "SCAN END NOT RECORDED — this benchmark run reached the attempt limit (or a progress-less "
+    "keep-working streak) with unresolved blockers ({tags}), but the scan is not running, so the end could not be recorded. Operator "
     "action is needed. Do not call complete again; write ONE brief summary of the findings, then "
     "END your turn.")
 TERMINATE_NOTES = ("benchmark run ended with unresolved completion blockers after the attempt "
-                   "limit (no operator to answer a force-complete intervention): {tags}")
+                   "limit or a progress-less keep-working streak (no operator to answer a "
+                   "force-complete intervention): {tags}")
 # The legacy (flag-off) displayed options; under C3b ('hir_emdash') the payload shows the stored
 # HirRequest options instead (stored == displayed).
 FORCE_COMPLETE_OPTIONS_SHOWN = (
@@ -195,13 +196,14 @@ def hir_log_line(texts: list[str], attempts: int) -> str:
             f"{'; '.join(b[:80] for b in texts)}")
 
 
-def escalate_payload(texts: list[str], attempts: int, options=None) -> str:
+def escalate_payload(texts: list[str], attempts: int, options=None, situation=None) -> str:
     """The HIR_FORCE_COMPLETE JSON shown to the agent. ``options`` — the stored HirRequest options
-    (C3b: stored == displayed); None => the legacy displayed set."""
+    (C3b: stored == displayed); None => the legacy displayed set. ``situation`` — a code-owned
+    override (the C10b idle escalation states its own facts); None => the attempts wording."""
     payload = {
         "status": "HUMAN_INTERVENTION_REQUIRED",
         "code": "HIR_FORCE_COMPLETE",
-        "situation": (
+        "situation": situation or (
             f"complete() BLOCKED by {len(texts)} real quality gates after "
             f"{attempts} attempts. DO NOT retry — address the blockers first. "
             "If a pending HUMAN MESSAGE is present, REPLY first via qa_reply."
@@ -268,8 +270,19 @@ def keep_working_steer(steering) -> str:
 
 # ── keep working / thorough pass / sign-off ─────────────────────────────────────────────
 
-def thorough_pass_text(i: int, m: int, whitebox: bool) -> str:
+PASS_NOT_CREDITED_TEXT = (
+    "THOROUGH PASS NOT CREDITED — {i}/{m} analysis pass(es) credited so far. No progress has "
+    "been recorded since the last credited pass (no tool run, stored artifact, coverage-matrix "
+    "change or finding change), so this complete() call does not count as a pass; only recorded "
+    "work credits the next one. The work owed for the current pass:\n\n")
+
+
+def thorough_pass_text(i: int, m: int, whitebox: bool, credited: bool = True) -> str:
     import mcp_server.session_tools as _st
+    if not credited:     # C2: facts only — the pass count did not move
+        n = max(1, i)
+        brief = _st._deepen_brief_whitebox(n) if whitebox else _st._deepen_brief(n)
+        return PASS_NOT_CREDITED_TEXT.format(i=i, m=m) + brief
     brief = _st._deepen_brief_whitebox(i) if whitebox else _st._deepen_brief(i)
     return (
         f"THOROUGH PASS {i}/{m} — the scan is NOT done "
@@ -368,10 +381,18 @@ def _blocked_parts(v: C.Verdict, policy: C.Policy) -> tuple[str, int, list[str]]
     return msg, shown, texts
 
 
+def _stalled(v: C.Verdict) -> bool:
+    """The C10b idle escalation (its one NO PROGRESS blocker)."""
+    return any(b.kind == "keep_working_stalled" for b in v.blockers)
+
+
 def log_line(v: C.Verdict) -> str | None:
     """The activity note for a blocking verdict (None otherwise)."""
     texts = blocker_texts(v)
     counters = v.counters or C.Counters()
+    if _stalled(v):
+        return (f"complete() {v.outcome} after {C.IDLE_MAX + 1} keep-working replies with no "
+                f"recorded progress in between (C10b). Blocker: {'; '.join(b[:80] for b in texts)}")
     if v.outcome == "escalate":
         return hir_log_line(texts, counters.attempts)
     if v.outcome == "terminate_partial":
@@ -410,6 +431,20 @@ def advisory_text(v: C.Verdict) -> str:
     return ("\n\n" + "\n".join(lines)) if lines else ""
 
 
+THOROUGH_ADVISORY_LINE = (
+    "Advisory (not blocking until the {m}-pass floor is met; from then on they block completion): "
+    "{tags}.")
+
+
+def thorough_advisory_text(d: C.Directive) -> str:
+    """C1: the quality-gate blockers collected below a thorough run's pass floor, as one advisory
+    line of their (code-owned) leading tags, or ''."""
+    if not d.advisory or d.thorough_pass is None:
+        return ""
+    tags = ", ".join(dict.fromkeys(display_tag(b) for b in d.advisory))
+    return "\n\n" + THOROUGH_ADVISORY_LINE.format(m=d.thorough_pass[1], tags=tags)
+
+
 def terminate_tags(v: C.Verdict) -> str:
     """The distinct leading tags of a terminate_partial verdict (code-owned, no untrusted text)."""
     return ", ".join(dict.fromkeys(display_tag(b) for b in v.blockers))
@@ -428,8 +463,9 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
     if v.outcome == "escalate":
         texts = blocker_texts(v, policy)
         options = v.hir.options if (v.hir is not None and C.FIX_FLAGS.get("hir_emdash")) else None
-        return escalate_payload(texts, (v.counters or C.Counters()).attempts, options) + \
-            steer_block(steering)
+        situation = v.hir.situation if (_stalled(v) and v.hir is not None) else None
+        return escalate_payload(texts, (v.counters or C.Counters()).attempts, options,
+                                situation) + steer_block(steering)
     if v.outcome == "blocked":
         return _blocked_parts(v, policy)[0] + advisory_text(v) + steer_block(steering)
     if v.outcome == "terminate_partial":
@@ -445,8 +481,9 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return FINALIZED_TEXT if recorded else FINALIZE_NOOP_TEXT
     d = v.directive
     if d.thorough_pass is not None:
-        return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox) + \
-            "\n\n" + OPERATOR_ESCAPE_LINE
+        return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox,
+                                  d.pass_credited) + \
+            thorough_advisory_text(d) + "\n\n" + OPERATOR_ESCAPE_LINE
     text = keep_working_text(d.readiness, d.phase, d.pending_cells) + "\n\n" + \
         OPERATOR_ESCAPE_LINE + advisory_text(v)
     if "steer" in v.effects:

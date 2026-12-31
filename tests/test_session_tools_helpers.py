@@ -1272,8 +1272,13 @@ class TestDoComplete:
         r1 = _do_complete()
         assert "THOROUGH PASS 1/3" in r1 and "DEEPEN-BRIEF-PASS-1" in r1
         assert "SCAN COMPLETE" not in r1
+        # C2 (S11): a pass is credited only when work was recorded since the last one
+        import core.session as _ss
+        _ss.add_tool_invocation("kali", "t", "pass-1 work", "h-pass-1")
         r2 = _do_complete()
         assert "THOROUGH PASS 2/3" in r2 and "DEEPEN-BRIEF-PASS-2" in r2
+        _ss.add_tool_invocation("kali", "t", "pass-2 work", "h-pass-2")
+        _collect_returns(monkeypatch)   # C1 (S11): clean quality gates at the floor
 
         # Pass 3 → 3-pass floor met, pipeline NOT yet saturated → keep-working directive,
         # NOT a finish. (A fresh session has no findings/coverage, so nothing is saturated.)
@@ -1311,6 +1316,7 @@ class TestDoComplete:
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
                 quality_gate=quality_gate, stop_reason=stop_reason) or _mark_terminal())
         _saturate(monkeypatch)
+        _collect_returns(monkeypatch)         # C1 (S11): the quality gates are clean too
         out = _do_complete()
         assert "SCAN COMPLETE" in out
         assert seen.get("quality_gate") == "passed" and seen.get("stop_reason") == "autonomous_saturated"

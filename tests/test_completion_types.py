@@ -19,6 +19,7 @@ BLOCKER_PRIORITY = (
     ("DEEP-PIVOT", 1),
     ("PHASE A NOT COMPLETE", 1),
     ("PHASE B NOT COMPLETE", 2),
+    ("NO PROGRESS", 1),                 # C10b (S11): the idle escalation's one blocker
     ("COVER UNCOVERED SURFACE", 2),
     ("EMPTY COVERAGE MATRIX", 2),
     ("EMPTY AI COVERAGE MATRIX", 2),
@@ -47,6 +48,7 @@ EXPECTED_TAGS = {
     "adjudication_pending": "ADJUDICATION REQUIRED", "poc_missing": "NO POC FILES",
     "finding_quality": "FINDING QUALITY", "lead_pending": "PENDING LEADS",
     "spider_missing": "NO SPIDER", "diagram_missing": "NO DIAGRAM",
+    "keep_working_stalled": "NO PROGRESS",          # C10b (S11)
 }
 
 _TOOL_SHAPE = ("scan(", "kali(", "http(", "report(", "session(", "pivot(", "redteam(",
@@ -93,9 +95,11 @@ def test_priorities_table_after_c13():
 
 
 # The fixes landed so far (their flags default ON; every other flag stays OFF until it lands).
-# C6 (S8); C3b/C3c/C5/C7/C8 (S10). C2b/C12/C15/C14/C9/C13/C10a/C4 are unflagged.
+# C6 (S8); C3b/C3c/C5/C7/C8 (S10); C11/C2/C1/C10b (S11). C2b/C12/C15/C14/C9/C13/C10a/C4 are
+# unflagged.
 LANDED_FLAGS = {"paused_noop", "hir_emdash", "signoff_passed", "qa_fresh", "benchmark_terminate",
-                "skip_reason_ok"}
+                "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
+                "thorough_collects", "idle_escalate"}
 
 
 def test_fix_flags_on_only_for_landed_fixes():

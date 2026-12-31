@@ -24,6 +24,7 @@ The leaf gate rows (one ``Gate`` per blocker family) live in ``core.session.comp
 """
 from __future__ import annotations
 
+import dataclasses
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping
@@ -42,10 +43,11 @@ BlockerKind = Literal[
     "coverage_empty_matrix", "coverage_empty_ai_matrix", "integrity_untooled",
     "integrity_suspect_na", "integrity_skipped_unevidenced", "integrity_na_untooled",
     "injection_breadth", "findings_unmapped", "underregistered_endpoints", "adjudication_pending",
-    "poc_missing", "finding_quality", "lead_pending", "spider_missing", "diagram_missing"]
+    "poc_missing", "finding_quality", "lead_pending", "spider_missing", "diagram_missing",
+    "keep_working_stalled"]
 
 MAX_ATTEMPTS = 4      # blocked complete() calls before the force-complete escalation
-IDLE_MAX = 3          # consecutive tool-less keep_working verdicts before escalation (C10b)
+IDLE_MAX = 3          # progress-less intervals between keep_working replies that escalate (C10b)
 QA_FRESH_S = 360      # a QA alert blocks only when qa_state was written this recently (C5)
 
 # One off-switch per isolatable named fix. A flag is OFF until its fix lands (S8-S11) and ON
@@ -59,10 +61,10 @@ FIX_FLAGS: dict[str, bool] = {
     "qa_fresh": True,              # C5  QA alerts block only when fresh and non-phantom
     "benchmark_terminate": True,   # C7  benchmark at the ladder top -> terminate_partial
     "skip_reason_ok": True,        # C8  a canonical skip_reason evidences a skipped cell
-    "deep_pivot_counts": False,    # C11 the deep-pivot wall counts an attempt
-    "pass_requires_work": False,   # C2  a thorough pass is credited only after tool work
-    "thorough_collects": False,    # C1  thorough at/after the floor sees the quality gates
-    "idle_escalate": False,        # C10b tool-less keep_working streaks escalate
+    "deep_pivot_counts": True,     # C11 the deep-pivot wall counts an attempt
+    "pass_requires_work": True,    # C2  a thorough pass is credited only after recorded work
+    "thorough_collects": True,     # C1  thorough at/after the floor sees the quality gates
+    "idle_escalate": True,         # C10b progress-less keep_working streaks escalate
 }
 
 OPERATOR_PATH = ("the operator completes the scan from the dashboard (Complete Scan) or answers "
@@ -198,6 +200,19 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
         "NO DIAGRAM", 8,
         "No architecture diagram is on record.",
         "an architecture diagram is on record", "agent"),
+    # C10b — the idle escalation's one blocker (never collected; only decide's idle rule makes
+    # it). Operator-only: the escalation pauses the run, and what remains may not be
+    # dischargeable by testing (an empty matrix on a codebase-only review, an unevaluable rule,
+    # an operator-gated phase).
+    "keep_working_stalled": _spec(
+        "NO PROGRESS", 1,
+        "complete() was called repeatedly with no recorded progress in between (no tool run, "
+        "stored artifact, coverage-matrix change or finding change) while the scan still owes "
+        "work.",
+        "progress is recorded and the owed work is discharged", "operator",
+        operator_discharge="the operator completes the scan from the dashboard or answers the "
+                           "force-complete intervention (what remains may not be dischargeable "
+                           "by testing)"),
 }
 
 # The (leading-tag-prefix, priority) table order (prefix matching is first-match, so order is
@@ -205,7 +220,7 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
 # ITERATION GATE — no kind produces them any more) and added the three tags that had none.
 _PRIORITY_ORDER: tuple[str, ...] = (
     "QA BLOCKER", "GATE [", "DEEP-PIVOT", "PHASE A NOT COMPLETE", "PHASE B NOT COMPLETE",
-    "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
+    "NO PROGRESS", "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
     "INJECTION BREADTH", "INTEGRITY", "UNDER-REGISTERED ENDPOINTS", "ADJUDICATION REQUIRED",
     "FINDINGS NOT MAPPED TO MATRIX", "NO POC FILES", "FINDING QUALITY", "PENDING LEADS",
     "NO SPIDER", "NO DIAGRAM",
@@ -307,9 +322,9 @@ class Counters:
     passes: int = 0
     last_blocker_count: int | None = None
     force_epoch: int = 0                 # RESOLVED HIR_FORCE_COMPLETE entries already honoured
-    pass_mark: int = 0                   # len(tool_invocations) at the last credited pass
-    stall_mark: int = 0                  # len(tool_invocations) at the previous keep_working
-    idle: int = 0                        # consecutive tool-less keep_working verdicts
+    pass_mark: int = 0                   # the progress mark at the last credited pass (C2)
+    stall_mark: int = 0                  # the progress mark at the previous keep_working (C10b)
+    idle: int = 0                        # progress-less intervals between keep_working replies
     surface_fingerprint: str | None = None   # supersedes the top-level surface_nudged
     # An HIR_FORCE_COMPLETE was raised from this count and not yet seen resolved. Drives the
     # status-flip fallback of the epoch reset (a resolver that does not append to history).
@@ -377,6 +392,57 @@ def _nonneg(v) -> int:
         return 0
 
 
+def progress_mark(sess: Mapping | None, findings: Mapping | None, matrix: Mapping | None,
+                  artifacts: int = 0) -> int:
+    """A NON-ZERO fingerprint of the recorded work (C2 / C10b). It changes when any of these
+    change: the tool-invocation log (its length and its newest entry — the log is capped at 100
+    entries and dedups repeats, so its length alone stops moving), the number of stored
+    artifacts (every scan / http / kali / redteam / transform / pivot call and the server-side
+    coverage sweeps store one), the coverage matrix (endpoints, cell statuses) and the findings
+    (status, severity, adjudication, PoC, evidence, reproduction, leads, diagrams, chains).
+    ``session()`` / phase advances do not move it. Compared by inequality only. Pure; never
+    raises (an unreadable part contributes nothing)."""
+    import json
+    import zlib
+    parts: list = []
+    try:
+        inv = (sess or {}).get("tool_invocations") or []
+        last = inv[-1] if inv and isinstance(inv[-1], dict) else {}
+        parts.append(["tools", len(inv), last.get("seq"), last.get("tool"),
+                      last.get("timestamp")])
+    except Exception:
+        parts.append(["tools", None])
+    parts.append(["artifacts", _nonneg(artifacts)])
+    try:
+        m = matrix if isinstance(matrix, Mapping) else {}
+        hist: dict = {}
+        for c in m.get("matrix") or []:
+            if isinstance(c, dict):
+                k = str(c.get("status"))
+                hist[k] = hist.get(k, 0) + 1
+        parts.append(["matrix", len(m.get("endpoints") or []), sorted(hist.items())])
+    except Exception:
+        parts.append(["matrix", None])
+    try:
+        fd = findings if isinstance(findings, Mapping) else {}
+        rows = []
+        for f in fd.get("findings") or []:
+            if not isinstance(f, dict):
+                continue
+            leads = f.get("escalation_leads") or []
+            rows.append([str(f.get("id")), str(f.get("status")), str(f.get("severity")),
+                         bool(f.get("adjudication")), len(f.get("poc_files") or []),
+                         bool(str(f.get("evidence") or "").strip()), bool(f.get("reproduction")),
+                         [str(lead.get("status")) if isinstance(lead, dict) else "?"
+                          for lead in (leads if isinstance(leads, list) else [])]])
+        parts.append(["findings", rows, len(fd.get("diagrams") or []),
+                      len(fd.get("chains") or [])])
+    except Exception:
+        parts.append(["findings", None])
+    raw = json.dumps(parts, sort_keys=True, default=str).encode()
+    return zlib.crc32(raw) or 1
+
+
 def resolved_force_count(doc: dict | None) -> int:
     """How many HIR_FORCE_COMPLETE interventions carry a resolution in ``doc``'s history."""
     hist = (doc or {}).get("intervention_history") if isinstance(doc, dict) else None
@@ -425,7 +491,8 @@ class PreInputs:
     deep_pivot_pending: tuple[Evidence, ...] = ()
     deep_pivot_reachable: bool = False
     surface: SurfaceGap | None = None
-    tool_invocations: int = 0
+    tool_invocations: int = 0         # len(tool_invocations) — informational; C2 / C10b compare
+                                      # the post-settle ``CompletionInputs.work_mark`` instead
     resolved_force_count: int = 0
     intervention_code: str = ""       # the pending intervention's code (rendered on 'paused')
 
@@ -442,6 +509,10 @@ class CompletionInputs(PreInputs):
     intervention_pending: bool = False
     session: Mapping = field(default_factory=dict)   # the doc the skill/phase rows read
     whitebox: bool = False                           # the thorough brief's white-box variant
+    # The progress mark (``progress_mark``): changes whenever recorded work changed — a tool run,
+    # an artifact, a coverage-matrix or finding change. C2 credits a thorough pass and C10b
+    # resets the idle streak only when it differs from the persisted mark. 0 = unknown.
+    work_mark: int = 0
     # TRANSITIONAL: the finalize-eligibility Readiness. Equal to ``readiness`` on a running scan;
     # on a non-running one ``readiness`` is the EMPTY live view (what the blockers and the
     # keep-working text see today) while finalize is judged on the full snapshot (the legacy
@@ -460,6 +531,7 @@ class Directive:
     thorough_pass: tuple[int, int] | None = None
     whitebox: bool = False
     advisory: tuple[Blocker, ...] = ()    # collected blockers shown below the floor (not gating)
+    pass_credited: bool = True            # C2: False when this call credited no thorough pass
 
 
 @dataclass(frozen=True)
@@ -541,17 +613,26 @@ def _check_invariants(v: Verdict) -> None:
 #   P0  no session / terminal status                         -> over (no writes)
 #   P1  status intervention_required (C6, 'paused_noop')      -> paused (no writes: no attempt, no
 #       pass, no HIR re-trigger, no false SCAN COMPLETE)
-#   P2  deep-pivot hosts pending                             -> blocked[deep_pivot] (uncounted; the
-#       ladder reads the CURRENT attempts, so a carried-over count can escalate)
+#   P2  deep-pivot hosts pending                             -> blocked[deep_pivot]; C11
+#       ('deep_pivot_counts') counts the attempt, so the ladder escalates (or, benchmark,
+#       terminates) on the 4th wall; flag off it is uncounted and the ladder reads the CURRENT
+#       attempts (a carried-over count can escalate)
 #   N0  a new uncovered-surface fingerprint                  -> blocked[surface_uncovered] once per
-#       fingerprint (uncounted; same ladder read; the fingerprint is persisted in the counters)
-#   D0  thorough: passes' = passes + 1 (the doc's max, Fix 6a); below the floor -> keep_working
-#       at/after the floor: finalize-eligible -> hold | finalize, else keep_working (the thorough
-#       path never collects quality gates and never counts an attempt — B1/C1)
+#       fingerprint (uncounted; the fingerprint is persisted in the counters). C11: never
+#       escalates; flag off it goes through the ladder on the current count
+#   D0  thorough: passes' = passes + 1 (the doc's max, Fix 6a; C2 'pass_requires_work': only
+#       when the progress mark moved since the last credited pass); below the floor -> keep_working
+#       at/after the floor: C1 ('thorough_collects') collects the quality gates — blockers count
+#       an attempt and climb the D1 ladder; below the floor they are advisory only. Then
+#       finalize-eligible -> hold | finalize, else keep_working. Flag off the thorough path never
+#       collects and never counts an attempt (B1)
 #   D1  standard: attempts' = attempts + 1; collected blockers -> refund (condensed) -> escalate
 #       at max_attempts (marks force_pending; a benchmark run terminate_partial instead — C7),
 #       else blocked
 #   D2  standard, clean: finalize-eligible -> hold (attended, not signed off) | finalize
+#   D3  C10b ('idle_escalate'): a keep_working (standard or thorough) after IDLE_MAX consecutive
+#       keep_working replies with no recorded progress in between -> escalate (benchmark:
+#       terminate_partial) with one operator-discharge NO PROGRESS blocker from r.first()
 #   D4  otherwise keep_working (attempts reset)
 # C3a: every counter transition is PERSISTED in the session doc (``sess['completion']`` + the
 # legacy mirrors) by the shell's apply step — the refund and the clean reset included — and a
@@ -719,6 +800,8 @@ def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy
     (the counters remember the raised HIR for the epoch fallback) — on a benchmark run
     terminate_partial instead (C7, 'benchmark_terminate'), else blocked. ``readiness`` is
     carried so the renderer can state what an open phase still owes (C4)."""
+    if FIX_FLAGS.get("idle_escalate"):
+        counters = counters.replace(idle=0)        # C10b: a blocking verdict ends an idle streak
     if counters.attempts >= policy.max_attempts:
         if policy.benchmark and FIX_FLAGS.get("benchmark_terminate"):
             # C7: nobody answers a benchmark run's HIR — end it, honestly 'failed'.
@@ -749,7 +832,12 @@ def precheck(pre: PreInputs) -> Verdict | None:
             rows = tuple(deep_pivot_rows([e.value for e in pre.deep_pivot_pending],
                                          pre.deep_pivot_reachable))
             if rows:
-                return _ladder(rows, counters=pre.counters, policy=pre.policy,
+                counters = pre.counters
+                if FIX_FLAGS.get("deep_pivot_counts"):
+                    # C11: the wall is a blocked complete() like any other — it counts, so the
+                    # ladder reaches escalate / terminate_partial deterministically.
+                    counters = counters.replace(attempts=counters.attempts + 1)
+                return _ladder(rows, counters=counters, policy=pre.policy,
                                effects=frozenset({"steer"}))
     except Exception:
         return None
@@ -766,6 +854,12 @@ def nudge(pre: PreInputs) -> Verdict | None:
         if not rows:
             return None
         counters = pre.counters.replace(surface_fingerprint=pre.surface.fingerprint)
+        if FIX_FLAGS.get("deep_pivot_counts"):
+            # C11: the ladder reads COUNTED attempts only. The nudge is uncounted and shown at
+            # most once per fingerprint, so it never escalates (a carried-over count used to
+            # turn it into a force-complete HIR).
+            return Verdict("blocked", blockers=rows, counters=counters,
+                           effects=frozenset({"steer"}), policy=pre.policy)
         return _ladder(rows, counters=counters, policy=pre.policy,
                        effects=frozenset({"steer"}))
     except Exception:
@@ -788,6 +882,8 @@ def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, effects: f
     """Finalize-eligible: hold for an attending operator who has not signed off (one sign-off HIR,
     none while an intervention is already pending), else finalize ('passed')."""
     pol = inp.policy
+    if FIX_FLAGS.get("idle_escalate"):
+        held = held.replace(idle=0)                # C10b: only keep_working continues a streak
     if pol.operator_attended and not inp.signed_off_complete:
         return Verdict("hold", hir=None if inp.intervention_pending else signoff_hir(),
                        counters=held, effects=effects,
@@ -796,48 +892,134 @@ def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, effects: f
                    degraded=degraded, policy=pol)
 
 
+def idle_hir(calls: int) -> HirRequest:
+    """C10b: the force-complete request of an idle keep-working streak (code-owned facts; the
+    options are the force-complete ones, so ACCEPT_PARTIAL ends the run)."""
+    situation = (
+        f"Smith called complete() {calls} times in a row with no recorded progress in between "
+        "(no tool run, stored artifact, coverage-matrix change or finding change), while the scan "
+        "still owes work. What remains may not be dischargeable by testing (for example an empty "
+        "coverage matrix on a codebase-only review, a rule that cannot be evaluated, or an "
+        "operator-gated phase). The options below are HUMAN OVERRIDES.")
+    tried = tuple(f"complete() call {i + 1}/{calls} without progress" for i in range(min(calls, 5)))
+    options = FORCE_COMPLETE_OPTIONS if FIX_FLAGS.get("hir_emdash") else \
+        FORCE_COMPLETE_OPTIONS_STORED
+    return HirRequest("HIR_FORCE_COMPLETE", situation, tried, options)
+
+
+def _stalled_blocker(r: Readiness) -> Blocker:
+    """The idle escalation's one operator-discharge blocker, from ``r.first()`` (what the scan
+    owes first). Keys / evidence from the target are untrusted."""
+    ev: list[Evidence] = [Evidence("phase", str(r.phase), False),
+                          Evidence("calls without progress", str(IDLE_MAX + 1), False)]
+    try:
+        ob = r.first()
+    except Exception:
+        ob = None
+    if ob is not None:
+        ev.append(Evidence("owed", str(ob.kind), False))
+        ev.append(Evidence("item", str(ob.key), True))
+        ev.extend(e for e in tuple(ob.evidence or ())[:3] if isinstance(e, Evidence))
+    return Blocker("keep_working_stalled", f"stalled:{r.phase}", evidence=tuple(ev))
+
+
+def _keep_working(inp: CompletionInputs, directive: Directive, counters: Counters,
+                  effects: frozenset, degraded: tuple) -> Verdict:
+    """A keep_working verdict — or, C10b ('idle_escalate'), the escalation once IDLE_MAX
+    consecutive keep_working replies were given with no recorded progress in between (the work
+    mark did not move): escalate with one operator-discharge blocker (benchmark:
+    terminate_partial, C7). An unknown mark (0) never escalates. Flag off: S0."""
+    pol = inp.policy
+    if FIX_FLAGS.get("idle_escalate") and inp.work_mark:
+        idle = counters.idle + 1 if inp.work_mark == counters.stall_mark else 0
+        counters = counters.replace(idle=idle, stall_mark=inp.work_mark)
+        if idle >= IDLE_MAX:
+            blk = (_stalled_blocker(inp.readiness),)
+            done = counters.replace(idle=0)        # an answered escalation restarts the streak
+            if pol.benchmark and FIX_FLAGS.get("benchmark_terminate"):
+                return Verdict("terminate_partial", blockers=blk, finalize=TERMINATE_PARTIAL,
+                               counters=done, effects=frozenset(), degraded=degraded,
+                               policy=pol, readiness=inp.readiness)
+            return Verdict("escalate", blockers=blk, hir=idle_hir(idle + 1),
+                           counters=done.replace(force_pending=True),
+                           effects=frozenset({"steer"}), degraded=degraded, policy=pol,
+                           readiness=inp.readiness)
+    return Verdict("keep_working", directive=directive, counters=counters, effects=effects,
+                   readiness=inp.readiness, degraded=degraded, policy=pol)
+
+
+def _collected(inp: CompletionInputs, blockers: tuple, c: Counters, attempts: int,
+               degraded: tuple) -> Verdict:
+    """Collected quality-gate blockers: the condensed progress-aware refund, then the ladder."""
+    pol = inp.policy
+    last = c.last_blocker_count
+    if pol.condensed:   # progress-aware refund: one-at-a-time fixing is not stalling
+        if last is not None and len(blockers) < last:
+            attempts = 1
+        last = len(blockers)
+    effects = {"steer"}
+    if any(b.kind == "adjudication_pending" for b in blockers):
+        effects.add("log_adjudication")
+    return _ladder(blockers, counters=c.replace(attempts=attempts, last_blocker_count=last),
+                   policy=pol, effects=frozenset(effects), degraded=degraded,
+                   readiness=inp.readiness)
+
+
 def _decide(inp: CompletionInputs) -> Verdict:
     pol, c = inp.policy, inp.counters
     final_r = inp.final_readiness or inp.readiness
     degraded = tuple(inp.degraded)
     if pol.thorough:
-        # D0 — every thorough complete() credits a pass (Counters.from_doc already took the max
-        # of the sub-dict and the legacy mirror, Fix 6a).
-        passes = c.passes + 1
+        # D0 — a thorough complete() credits a pass (Counters.from_doc already took the max of
+        # the sub-dict and the legacy mirror, Fix 6a). C2 ('pass_requires_work'): only when
+        # progress was recorded since the last credited pass (an unknown mark, 0, credits — the
+        # check must never be what stalls a run); flag off, every call credits one.
+        credited = True
+        if FIX_FLAGS.get("pass_requires_work") and inp.work_mark:
+            credited = inp.work_mark != c.pass_mark
+        passes = c.passes + (1 if credited else 0)
         held = c.replace(passes=passes)
+        if credited and FIX_FLAGS.get("pass_requires_work") and inp.work_mark:
+            held = held.replace(pass_mark=inp.work_mark)
+        collects = bool(FIX_FLAGS.get("thorough_collects"))
         if passes < pol.min_passes:
-            return Verdict("keep_working", directive=_directive(inp, (passes, pol.min_passes)),
-                           counters=held, readiness=inp.readiness, degraded=degraded, policy=pol)
+            advisory: tuple = ()
+            if collects:   # C1: below the floor the quality gates are shown, never gating
+                col = collect(inp)
+                degraded = degraded + tuple(getattr(col, "degraded", ()) or ())
+                advisory = tuple(b for b in col if isinstance(b, Blocker))
+            d = dataclasses.replace(_directive(inp, (passes, pol.min_passes)),
+                                    pass_credited=credited, advisory=advisory)
+            return _keep_working(inp, d, held, frozenset(), degraded)
+        if collects:
+            # C1 ('thorough_collects'): at/after the floor the quality gates block finalize,
+            # count attempts and climb the SAME ladder (escalate attended / terminate_partial
+            # benchmark) — relaxing invariant (iii) for post-floor thorough only, so the ladder
+            # (not a silent finalize, and not an endless block) ends the run.
+            col = collect(inp)
+            degraded = degraded + tuple(getattr(col, "degraded", ()) or ())
+            blockers = tuple(b for b in col if isinstance(b, Blocker))
+            if blockers:
+                return _collected(inp, blockers, held, held.attempts + 1, degraded)
+            held = held.replace(attempts=0, last_blocker_count=None)
         if final_r.finalize_eligible:
             return _finish(inp, held=held,
                            done=held.replace(attempts=0, passes=0, last_blocker_count=None),
                            effects=frozenset(), degraded=degraded)
-        return Verdict("keep_working", directive=_directive(inp), counters=held,
-                       readiness=inp.readiness, degraded=degraded, policy=pol)
+        return _keep_working(inp, _directive(inp), held, frozenset(), degraded)
     # D1 — the standard path counts the attempt.
     attempts = c.attempts + 1
     blockers = collect(inp)
     degraded = degraded + tuple(getattr(blockers, "degraded", ()) or ())
     blockers = tuple(b for b in blockers if isinstance(b, Blocker))
     if blockers:
-        last = c.last_blocker_count
-        if pol.condensed:   # progress-aware refund: one-at-a-time fixing is not stalling
-            if last is not None and len(blockers) < last:
-                attempts = 1
-            last = len(blockers)
-        effects = {"steer"}
-        if any(b.kind == "adjudication_pending" for b in blockers):
-            effects.add("log_adjudication")
-        return _ladder(blockers, counters=c.replace(attempts=attempts, last_blocker_count=last),
-                       policy=pol, effects=frozenset(effects), degraded=degraded,
-                       readiness=inp.readiness)
+        return _collected(inp, blockers, c, attempts, degraded)
     clean = c.replace(attempts=attempts, last_blocker_count=None)
     if final_r.finalize_eligible:
         return _finish(inp, held=clean, done=clean.replace(attempts=0, passes=0),
                        effects=frozenset({"digest"}), degraded=degraded)
-    return Verdict("keep_working", directive=_directive(inp), counters=clean.replace(attempts=0),
-                   effects=frozenset({"digest", "steer"}),
-                   readiness=inp.readiness, degraded=degraded, policy=pol)
+    return _keep_working(inp, _directive(inp), clean.replace(attempts=0),
+                         frozenset({"digest", "steer"}), degraded)
 
 
 def decide(inp: CompletionInputs) -> Verdict:

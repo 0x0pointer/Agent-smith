@@ -124,6 +124,7 @@ def test_exactly_one_advance_on_the_thorough_path(saturated, monkeypatch):
     saturated["tools_called"] = ["kali"]
     scan_session._flush()
     monkeypatch.setattr(st, "_min_iterations", lambda: 1)
+    _collect_returns(monkeypatch)     # C1 (S11): post-floor thorough collects the quality gates
     out = cmod._do_complete()
     assert "NOT YET COMPLETE" in out.upper()
     assert calls == [2]

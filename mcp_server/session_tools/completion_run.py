@@ -21,6 +21,13 @@ lifecycle call — H5) → activity notes → HIR → clean-complete digest → 
 status is re-read, and a no-op restores the pre-finalize counters and is recorded as
 ``finalize_noop`` — C2b) → steering (read once, marked, handed to the renderer).
 
+S11: ``gather`` also reads the progress mark (``completion.progress_mark`` over the session's
+tool-invocation log, the stored-artifact count, the matrix and the findings) — the "was work
+recorded since" signal C2 (thorough pass credit) and C10b (idle escalation) compare against the
+persisted ``pass_mark`` / ``stall_mark``. ``tool_invocations`` alone is not enough: the log is
+capped at 100 entries and dedups repeats, and ``report()`` work (coverage sweeps, closures,
+findings) never reaches it.
+
 C3a: the session doc is the ONLY counter store. ``gather_pre`` reads ``Counters.from_doc`` (the
 epoch reset makes a HIR_FORCE_COMPLETE resolution by ANY process visible here); there are no
 process globals to reconcile. The stored HIR_FORCE_COMPLETE options are the em-dash ones the agent
@@ -136,6 +143,19 @@ def accepting() -> bool:
     return _safe(_live, False)
 
 
+def _artifact_count() -> int:
+    """How many artifacts are stored (the progress mark's artifact part). Read where the coverage
+    validation reads them (``core.coverage._ARTIFACTS_DIR`` — the same directory store_artifact
+    writes). Fail-soft: 0."""
+    import os
+
+    def _count() -> int:
+        from core import coverage as _cov
+        with os.scandir(_cov._ARTIFACTS_DIR) as it:
+            return sum(1 for e in it if e.name.endswith(".txt"))
+    return _safe(_count, 0)
+
+
 def gather_pre() -> C.PreInputs:
     """READ ONLY — the inputs of precheck / nudge (after ``load_from_disk(force=True)``)."""
     cur = _safe(lambda: _sess().get(), None) or {}
@@ -181,12 +201,13 @@ def gather(pre: C.PreInputs) -> C.CompletionInputs:
                                enforce_deep=_phases.enforce_deep_safe())
     final_r = _readiness.assess(snap)
     live_r = final_r if cur.get("status") == "running" else _readiness.assess()
+    mark = _read("work_mark", lambda: C.progress_mark(cur, data, matrix, _artifact_count()), 0)
     policy = dataclasses.replace(pre.policy, ctf=ctf)
     return C.CompletionInputs(
         status=pre.status, policy=policy, counters=pre.counters,
         deep_pivot_pending=pre.deep_pivot_pending, deep_pivot_reachable=pre.deep_pivot_reachable,
         surface=pre.surface, tool_invocations=pre.tool_invocations,
-        resolved_force_count=pre.resolved_force_count,
+        resolved_force_count=pre.resolved_force_count, work_mark=mark,
         readiness=live_r, final_readiness=final_r, findings=data, matrix=matrix,
         effective_tools=effective,
         qa_alerts=_read("qa", lambda: _cg._read_qa_alerts(_cg._qa_state_path()), ()),

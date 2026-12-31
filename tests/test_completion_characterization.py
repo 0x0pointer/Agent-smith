@@ -27,6 +27,13 @@ format, stored == displayed), C7 (benchmark terminate_partial), C5 (stale / phan
 advisory) and C8 (a canonical skip_reason is evidence). C3c (sign-off label) is a dashboard-route
 behaviour, pinned in the route tests.
 
+S11 flipped the stricter-fix rows, each with a flag-off row restoring S0: C11 (the deep-pivot
+wall counts the attempt; the uncounted nudge never escalates), C2 (a thorough pass is credited
+only after recorded progress — the KEEP pass-1/2 row now records work between its calls), C1 (a
+post-floor thorough run sees the quality gates and climbs the ladder) and C10b (IDLE_MAX
+progress-less keep-working intervals escalate; benchmark terminates). New rows add the ladder /
+benchmark / reset cases. ``Env.work()`` records tool work the way the envelope does.
+
 S9 flipped the blocker BODIES (C4, facts not tools): every blocker line is the spec wording plus
 fenced evidence; the leading tags — what these rows pin — are unchanged. The one C4 row below pins
 the body change on the Phase-A full wall (S0 bodies prescribed tool calls, e.g.
@@ -65,7 +72,7 @@ KNOWN_TAGS = sorted((
     "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
     "INJECTION BREADTH", "INTEGRITY", "ADJUDICATION REQUIRED", "NO POC FILES", "FINDING QUALITY",
     "PENDING LEADS", "NO SPIDER", "NO DIAGRAM", "FINDINGS NOT MAPPED TO MATRIX",
-    "UNDER-REGISTERED ENDPOINTS",
+    "UNDER-REGISTERED ENDPOINTS", "NO PROGRESS",
 ), key=len, reverse=True)
 
 WORKED = [{"skill": "web-exploit", "worked": True, "tools": ["http_request"], "tool_calls": 5}]
@@ -158,6 +165,12 @@ class Env:
         C.Counters(**fields).to_doc(cur)
         scan_session._flush()
         return cur
+
+    def work(self, n=None) -> None:
+        """Record tool work (a tool invocation, as the envelope does) — moves the progress mark."""
+        self._work = getattr(self, "_work", 0) + 1
+        k = self._work if n is None else n
+        scan_session.add_tool_invocation("kali", "https://example.com", f"work {k}", f"w{k}")
 
     def edit(self, **fields) -> dict:
         cur = scan_session.get()
@@ -359,7 +372,7 @@ def test_finalize_on_non_running_scan_is_not_claimed(env, monkeypatch):
 SSRF_TEXT = "SSRF reached https://10.110.32.1:443/version and pod 10.150.0.158:5000 OPEN"
 
 
-@row("KEEP")   # H2/H4; attempts flip under C11. The thorough header FLIPPED at S8 (C14)
+@row("C11")   # H2/H4 KEEP; FLIPPED at S11 (C11): the wall counts the attempt. Header: C14 (S8)
 def test_danger_pending_hosts_deep_pivot_wall(env):
     from core import pivot
     env.session(depth="danger")
@@ -367,16 +380,45 @@ def test_danger_pending_hosts_deep_pivot_wall(env):
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
     # C14 (S0: 'complete BLOCKED — thorough scan requires 3 analysis passes …')
-    assert o.out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
+    assert o.out.startswith("complete BLOCKED (attempt 1/4) — fix the following first:\n"
                             "Thorough analysis passes credited so far: 0/3.")
     assert o.advances == []
     assert "skipped_surfaces" not in o.doc
-    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0                          # C11
+    assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1        # C11 (S0: 0)
     assert o.doc.get("analysis_passes") in (None, 0) and o.c_passes == 0
     assert o.hirs == []
 
 
-@row("KEEP")   # the wall reads the CURRENT (C3a: doc-held) count; counting it flips under C11
+@row("C11")   # flag off restores the S0 row
+def test_danger_pending_hosts_deep_pivot_wall_flag_off(env, monkeypatch):
+    from core import pivot
+    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
+    env.session(depth="danger")
+    pivot.promote_internal_hosts(SSRF_TEXT)
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
+    assert o.out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
+                            "Thorough analysis passes credited so far: 0/3.")
+    assert o.advances == [] and "skipped_surfaces" not in o.doc
+    assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0
+    assert o.hirs == []
+
+
+@row("C11")   # FLIPPED at S11 (C11): the 4th wall escalates deterministically
+def test_danger_wall_escalates_on_the_fourth_counted_attempt(env):
+    from core import pivot
+    env.session(depth="danger")
+    pivot.promote_internal_hosts(SSRF_TEXT)
+    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    assert [o.outcome for o in outs] == ["blocked"] * 3 + ["escalate"]
+    assert [o.c_attempts for o in outs] == [1, 2, 3, 4]
+    assert [h[0] for h in outs[-1].hirs] == ["HIR_FORCE_COMPLETE"]
+    assert all(o.hirs == [] for o in outs[:-1])
+    assert all(o.tags == ["DEEP-PIVOT"] for o in outs)
+    assert env.run().outcome == "paused"                     # C6: no HIR re-trigger
+
+
+@row("C11")   # a stale count still escalates — and now the call is counted (S0: not incremented)
 def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
     from core import pivot
     env.session(depth="danger")
@@ -385,7 +427,45 @@ def test_danger_wall_fires_hir_on_a_stale_attempt_count(env):
     o = env.run()
     assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
     assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
+    assert o.c_attempts == st._MAX_COMPLETE_ATTEMPTS + 1     # C11 (S0: not incremented)
+
+
+@row("C11")   # flag off restores the S0 row
+def test_danger_wall_stale_count_not_incremented_flag_off(env, monkeypatch):
+    from core import pivot
+    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
+    env.session(depth="danger")
+    pivot.promote_internal_hosts(SSRF_TEXT)
+    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    o = env.run()
+    assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
+    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
     assert o.c_attempts == st._MAX_COMPLETE_ATTEMPTS        # not incremented
+
+
+def _nudge_scan(env):
+    env.session(profile="medium", surface_coverage={"ai-redteam": {
+        "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}})
+
+
+@row("C11")   # FLIPPED at S11 (C11): the uncounted nudge never escalates on a carried-over count
+def test_nudge_on_a_carried_over_count_does_not_escalate(env):
+    _nudge_scan(env)
+    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    o = env.run()
+    assert o.outcome == "blocked" and o.tags == ["COVER UNCOVERED SURFACE"]
+    assert o.hirs == [] and o.c_attempts == st._MAX_COMPLETE_ATTEMPTS
+    assert o.doc["surface_nudged"]
+
+
+@row("C11")   # flag off restores the S0 row: the nudge went through the ladder
+def test_nudge_on_a_carried_over_count_escalates_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
+    _nudge_scan(env)
+    env.counters(attempts=st._MAX_COMPLETE_ATTEMPTS)
+    o = env.run()
+    assert o.outcome == "escalate" and o.tags == ["COVER UNCOVERED SURFACE"]
+    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
 
 
 @row("KEEP")
@@ -405,13 +485,15 @@ def test_nudge_once_then_proceed(env):
 
 # ── thorough ────────────────────────────────────────────────────────────────────────────
 
-@row("KEEP")   # the brief numbers against m since S8 (C14; on full m == 3, so unchanged here)
+@row("KEEP")   # the brief numbers against m since S8 (C14; on full m == 3, so unchanged here).
+# Since S11 (C2) the second pass is credited only after recorded work, so the row does work.
 def test_thorough_pass_1_and_2_of_3_full(env):
     env.session(depth="thorough", tools_called=["kali"])
     o1 = env.run()
     assert o1.outcome == "thorough_pass" and o1.out.startswith("THOROUGH PASS 1/3")
     assert o1.doc["analysis_passes"] == 1 and o1.c_passes == 1
     assert o1.advances == [2] and o1.c_attempts == 0 and o1.doc["complete_attempts"] == 0
+    env.work()
     o2 = env.run()
     assert o2.out.startswith("THOROUGH PASS 2/3") and o2.doc["analysis_passes"] == 2
 
@@ -433,8 +515,30 @@ def test_thorough_reconciles_doc_passes(env):
     assert o.out.startswith("THOROUGH PASS 2/3") and o.c_passes == 2
 
 
-@row("C2")
-def test_thorough_back_to_back_without_tool_calls_meets_the_floor(env):
+@row("C2")   # FLIPPED at S11 (C2): S0 credited every call, so 3 tool-less calls met the floor
+def test_thorough_back_to_back_without_tool_calls_is_not_credited(env):
+    env.session(depth="thorough", tools_called=["kali"])
+    invocations = len(scan_session.get().get("tool_invocations") or [])
+    outs = [env.run() for _ in range(3)]
+    assert [o.outcome for o in outs] == ["thorough_pass"] * 3
+    assert outs[0].out.startswith("THOROUGH PASS 1/3")
+    assert all(o.out.startswith("THOROUGH PASS NOT CREDITED — 1/3") for o in outs[1:])
+    assert [o.c_passes for o in outs] == [1, 1, 1]
+    assert outs[-1].doc["analysis_passes"] == 1                          # S0: 3
+    assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
+    assert all(o.hirs == [] and o.c_attempts == 0 for o in outs)
+    env.work()                                                           # any recorded work
+    o = env.run()
+    assert o.out.startswith("THOROUGH PASS 2/3") and o.c_passes == 2
+
+
+@row("C2")   # flag off restores the S0 row. C1 off too: at the floor C1 would collect this
+#              fresh scan's quality gates (PHASE A / NO DIAGRAM) instead of the S0 keep-working.
+#              C10b off for clarity (two idle intervals, below IDLE_MAX, would not change it).
+def test_thorough_back_to_back_without_tool_calls_meets_the_floor_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "pass_requires_work", False)
+    monkeypatch.setitem(C.FIX_FLAGS, "thorough_collects", False)
+    monkeypatch.setitem(C.FIX_FLAGS, "idle_escalate", False)
     env.session(depth="thorough", tools_called=["kali"])
     invocations = len(scan_session.get().get("tool_invocations") or [])
     outs = [env.run() for _ in range(3)]
@@ -443,12 +547,50 @@ def test_thorough_back_to_back_without_tool_calls_meets_the_floor(env):
     assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
 
 
-@row("C1")
-def test_thorough_post_floor_saturated_finalizes_past_quality_gates(env):
-    """An unadjudicated, PoC-less, evidence-less high finding never blocks a thorough run."""
+def _thorough_post_floor_unadjudicated(env):
     env.session(depth="thorough", phase="synthesis", analysis_passes=2)
     env.findings(findings=[high(adjudication=None, poc_files=[], evidence="",
                                 reproduction=None)], diagrams=())
+
+
+@row("C1")   # FLIPPED at S11 (C1): S0 finalized 'passed' past every quality gate
+def test_thorough_post_floor_blocks_on_quality_gates(env):
+    """At the pass floor an unadjudicated, PoC-less, evidence-less high finding blocks a thorough
+    run like a standard one: the attempt counts and the reply is the standard wall."""
+    _thorough_post_floor_unadjudicated(env)
+    o = env.run()
+    assert o.outcome == "blocked"
+    assert sorted(o.tags) == ["ADJUDICATION REQUIRED", "FINDING QUALITY", "NO DIAGRAM",
+                              "NO POC FILES"]
+    assert o.out.startswith("complete BLOCKED (attempt 1/4)")
+    assert o.completes == [] and o.doc["status"] == "running"
+    assert o.c_attempts == 1 and o.c_passes == 3
+
+
+@row("C1")   # the same ladder: the 4th blocked thorough call escalates; ACCEPT_PARTIAL is real
+def test_thorough_post_floor_climbs_the_ladder(env):
+    _thorough_post_floor_unadjudicated(env)
+    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    assert [o.outcome for o in outs] == ["blocked"] * 3 + ["escalate"]
+    assert [h[0] for h in outs[-1].hirs] == ["HIR_FORCE_COMPLETE"]
+    assert any(opt.startswith("ACCEPT_PARTIAL — ") for opt in outs[-1].hirs[0][1])
+
+
+@row("C1")   # a benchmark thorough run terminates at the ladder top (C7) — never waits
+def test_thorough_post_floor_benchmark_terminates(env):
+    env.session(depth="thorough", phase="synthesis", analysis_passes=2, scan_mode="benchmark")
+    env.findings(findings=[high(adjudication=None)], diagrams=())
+    outs = [env.run() for _ in range(st._MAX_COMPLETE_ATTEMPTS)]
+    assert outs[-1].out.startswith("SCAN ENDED WITH UNRESOLVED BLOCKERS")
+    assert outs[-1].completes[0]["quality_gate"] == "failed"
+    assert all(o.hirs == [] for o in outs)
+
+
+@row("C1")   # flag off restores the S0 row
+def test_thorough_post_floor_saturated_finalizes_past_quality_gates_flag_off(env, monkeypatch):
+    """S0: an unadjudicated, PoC-less, evidence-less high finding never blocks a thorough run."""
+    monkeypatch.setitem(C.FIX_FLAGS, "thorough_collects", False)
+    _thorough_post_floor_unadjudicated(env)
     o = env.run()
     assert o.outcome == "finalize"
     assert o.completes and o.completes[0]["quality_gate"] == "passed"
@@ -769,17 +911,59 @@ def test_clean_keep_working_in_each_phase(env):
     assert oc.outcome == "keep_working" and "Phase C" in oc.out
 
 
-@row("C10b")
-def test_idle_keep_working_loop_on_empty_matrix_codebase_only(env):
-    env.session(profile="medium", phase="coverage", tools_called=["semgrep"])
+def _idle_codebase_scan(env, **kw):
+    env.session(profile="medium", phase="coverage", tools_called=["semgrep"], **kw)
     env.matrix(cells=[])
+
+
+@row("C10b")   # FLIPPED at S11 (C10b): S0 kept replying keep-working forever
+def test_idle_keep_working_loop_on_empty_matrix_codebase_only(env):
+    _idle_codebase_scan(env)
+    outs = [env.run() for _ in range(4)]
+    assert [o.outcome for o in outs] == ["keep_working"] * 3 + ["escalate"]
+    assert all(o.hirs == [] for o in outs[:3])
+    # C10a (S8): the reply names the operator's real escape (not 'advances the phase')
+    assert all(o.out.count("the operator can complete the scan from the dashboard") == 1
+               for o in outs[:3])
+    assert "operator completes the scan from the dashboard" in outs[0].out
+    esc = outs[-1]
+    assert esc.tags == ["NO PROGRESS"] and [h[0] for h in esc.hirs] == ["HIR_FORCE_COMPLETE"]
+    payload = hir_json(esc.out)
+    assert "4 times in a row with no recorded progress" in payload["situation"]
+    assert any(opt.startswith("ACCEPT_PARTIAL — ") for opt in payload["options"])
+    assert esc.doc["status"] == "intervention_required"
+    assert env.run().outcome == "paused"                   # C6: waits on the operator
+
+
+@row("C10b")   # recorded progress between the calls restarts the streak
+def test_idle_streak_resets_on_recorded_progress(env):
+    _idle_codebase_scan(env)
+    outs = []
+    for _ in range(6):
+        outs.append(env.run())
+        env.work()
+    assert [o.outcome for o in outs] == ["keep_working"] * 6
+
+
+@row("C10b")   # a benchmark run terminates instead of waiting on a human (C7)
+def test_idle_streak_terminates_a_benchmark_run(env):
+    _idle_codebase_scan(env, scan_mode="benchmark")
+    outs = [env.run() for _ in range(4)]
+    assert outs[-1].out.startswith("SCAN ENDED WITH UNRESOLVED BLOCKERS")
+    assert "NO PROGRESS" in outs[-1].out
+    assert outs[-1].completes[0]["quality_gate"] == "failed"
+    assert all(o.hirs == [] for o in outs)
+
+
+@row("C10b")   # flag off restores the S0 row
+def test_idle_keep_working_loop_on_empty_matrix_codebase_only_flag_off(env, monkeypatch):
+    monkeypatch.setitem(C.FIX_FLAGS, "idle_escalate", False)
+    _idle_codebase_scan(env)
     outs = [env.run() for _ in range(4)]
     assert [o.outcome for o in outs] == ["keep_working"] * 4
     assert all(o.hirs == [] for o in outs)
-    # C10a (S8): the reply names the operator's real escape (not 'advances the phase')
     assert all(o.out.count("the operator can complete the scan from the dashboard") == 1
                for o in outs)
-    assert "operator completes the scan from the dashboard" in outs[0].out
 
 
 # ── finalize / hold ─────────────────────────────────────────────────────────────────────

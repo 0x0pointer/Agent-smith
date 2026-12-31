@@ -37,6 +37,7 @@ LEGACY_TAGS = {
     "adjudication_pending": "ADJUDICATION REQUIRED", "poc_missing": "NO POC FILES",
     "finding_quality": "FINDING QUALITY", "lead_pending": "PENDING LEADS",
     "spider_missing": "NO SPIDER", "diagram_missing": "NO DIAGRAM",
+    "keep_working_stalled": "NO PROGRESS",
 }
 
 
@@ -206,6 +207,11 @@ def _hostile_rows():
                     kind="skill_owed", phase=ph.EXPLOIT, key="skill:web:x", blocking=True,
                     why="w", discharged_by="d", evidence=(Evidence("gate", "web", False),
                                                           Evidence("skill", "x", False))),))))
+    # C10b (S11): the idle escalation's blocker, built from r.first() over a hostile key
+    rows = list(rows) + [C._stalled_blocker(Readiness(
+        phase=ph.COVERAGE, enforce_deep=True, obligations=(Obligation(
+            kind="coverage_open", phase=ph.COVERAGE, key=EVIL, blocking=True, why="w",
+            discharged_by="d", evidence=(Evidence("endpoint", EVIL, True),)),)))]
     return rows
 
 
