@@ -212,10 +212,11 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
 
 @router.post("/api/complete")
 async def api_complete(request: Request) -> JSONResponse:
-    """Human-triggered scan completion.
+    """Human-triggered scan completion (the dashboard's Complete Scan button).
 
-    Only this endpoint (called from the dashboard) can mark a scan complete.
-    Smith cannot complete a scan autonomously — session(action='complete') is blocked.
+    The operator's unconditional finish. Smith can also finalize on its own: an unattended run
+    whose three phases are saturated self-completes from session(action='complete'), while an
+    operator-attended run (SMITH_OPERATOR_RESUME_ONLY) holds for this button / the sign-off.
     Body: {"notes": "optional completion notes"}
 
     Completion is unconditional — it does NOT run the adjudication pass. Triaging

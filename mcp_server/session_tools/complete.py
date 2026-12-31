@@ -33,8 +33,8 @@ async def _autoclose_crosscutting_best_effort() -> None:
 
 
 def _do_complete(notes: str | None = None) -> str:
-    """session(action='complete'): decide, apply, render. ``notes`` is threaded to the apply step
-    (the lifecycle notes stay the default text until C15)."""
+    """session(action='complete'): decide, apply, render. ``notes`` (the documented complete
+    option) are recorded by lifecycle.complete when the call finalizes (C15)."""
     from . import completion_render, completion_run
     return completion_render.render_text(completion_run.run(notes))
 
@@ -74,13 +74,16 @@ def _completion_held_for_operator(current: dict) -> str | None:
 
 def _autonomous_finalize(reason: str) -> str:
     """Finalize an already-saturated scan (or hold it for the attending operator)."""
-    from .completion_render import FINALIZED_TEXT
+    from .completion_render import FINALIZE_NOOP_TEXT, FINALIZED_TEXT
     from .completion_run import _write_counters, doc_counters, finalize_now
     held = _completion_held_for_operator(_st.scan_session.get() or {})
     if held is not None:
         return held
-    _write_counters(doc_counters().replace(attempts=0, passes=0, last_blocker_count=None))
-    finalize_now("passed", reason)
+    before = doc_counters()
+    _write_counters(before.replace(attempts=0, passes=0, last_blocker_count=None))
+    if not finalize_now("passed", reason):      # C2b: not recorded — restore, do not claim it
+        _write_counters(before)
+        return FINALIZE_NOOP_TEXT
     return FINALIZED_TEXT
 
 

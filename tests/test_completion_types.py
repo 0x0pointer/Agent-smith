@@ -11,7 +11,9 @@ import pytest
 from core.session import completion as C
 from core.session.readiness import Evidence, Obligation, Readiness
 
-LEGACY_BLOCKER_PRIORITY = (
+# The (tag, priority) table after C13 (S8): the legacy values, the three previously-unranked tags
+# ranked with their families, and the dead LOW COVERAGE / ITERATION GATE entries gone.
+BLOCKER_PRIORITY = (
     ("QA BLOCKER", 0),
     ("GATE [", 1),
     ("DEEP-PIVOT", 1),
@@ -19,17 +21,17 @@ LEGACY_BLOCKER_PRIORITY = (
     ("PHASE B NOT COMPLETE", 2),
     ("COVER UNCOVERED SURFACE", 2),
     ("EMPTY COVERAGE MATRIX", 2),
-    ("LOW COVERAGE", 2),
+    ("EMPTY AI COVERAGE MATRIX", 2),
     ("INJECTION BREADTH", 3),
     ("INTEGRITY", 3),
+    ("UNDER-REGISTERED ENDPOINTS", 3),
     ("ADJUDICATION REQUIRED", 4),
+    ("FINDINGS NOT MAPPED TO MATRIX", 4),
     ("NO POC FILES", 5),
     ("FINDING QUALITY", 5),
     ("PENDING LEADS", 6),
     ("NO SPIDER", 7),
     ("NO DIAGRAM", 8),
-    ("ITERATION GATE", 9),
-    ("WHITEBOX ITERATION GATE", 9),
 )
 
 EXPECTED_TAGS = {
@@ -68,24 +70,35 @@ def test_spec_rows_are_dischargeable_and_name_no_tool():
             assert not any(t in text for t in _TOOL_SHAPE), (kind, text)
 
 
-def test_s1_priorities_equal_the_legacy_table():
-    # The regenerated table is identical to the pre-refactor literal (same order, same values).
-    assert C.legacy_priority_table() == LEGACY_BLOCKER_PRIORITY
+def test_priorities_table_after_c13():
+    assert C.priority_table() == BLOCKER_PRIORITY
+    assert C.legacy_priority_table is C.priority_table
     from mcp_server.session_tools import blocker_response
-    assert blocker_response._BLOCKER_PRIORITY == LEGACY_BLOCKER_PRIORITY
-    # Tags without a legacy entry keep the legacy default 5 (nothing reorders until C13).
-    for kind in ("coverage_empty_ai_matrix", "findings_unmapped", "underregistered_endpoints"):
-        assert C.BLOCKER_SPEC[kind].priority == C.LEGACY_DEFAULT_PRIORITY == 5
+    assert blocker_response._BLOCKER_PRIORITY == BLOCKER_PRIORITY
+    # C13: the three tags that defaulted to 5 (tying NO POC FILES) are ranked with their families
+    assert C.BLOCKER_SPEC["coverage_empty_ai_matrix"].priority == 2
+    assert C.BLOCKER_SPEC["underregistered_endpoints"].priority == 3
+    assert C.BLOCKER_SPEC["findings_unmapped"].priority == 4
+    # …and the dead entries are gone
+    tags = dict(C.priority_table())
+    for dead in ("LOW COVERAGE", "ITERATION GATE", "WHITEBOX ITERATION GATE"):
+        assert dead not in tags
     from mcp_server.session_tools.blocker_response import _blocker_priority
     for kind in C.BLOCKER_SPEC:
         b = C.Blocker(kind, kind)
         assert _blocker_priority(b.tag + ": x") == b.priority, kind
     assert _blocker_priority("PHASE B NOT COMPLETE — x") == C.Blocker(
         "phase_open", "p", variant="B").priority
+    assert _blocker_priority("⛔ ITERATION GATE: Pass 1/3 done") == C.DEFAULT_PRIORITY == 5
 
 
-def test_fix_flags_all_off_in_s1():
-    assert C.FIX_FLAGS and not any(C.FIX_FLAGS.values())
+# The fixes landed so far (their flags default ON; every other flag stays OFF until it lands).
+LANDED_FLAGS = {"paused_noop"}       # C6 (S8); C2b/C12/C15/C14/C9/C13/C10a are unflagged
+
+
+def test_fix_flags_on_only_for_landed_fixes():
+    assert C.FIX_FLAGS
+    assert {k for k, on in C.FIX_FLAGS.items() if on} == LANDED_FLAGS
     assert set(C.FIX_FLAGS) == {"paused_noop", "hir_emdash", "qa_fresh", "benchmark_terminate",
                                 "skip_reason_ok", "deep_pivot_counts", "pass_requires_work",
                                 "thorough_collects", "idle_escalate"}
@@ -280,11 +293,14 @@ def test_keep_working_requires_a_directive_and_unknown_outcome_rejected():
 
 def test_top_is_min_priority_then_collection_order():
     a = C.Blocker("poc_missing", "poc")                 # 5
-    b = C.Blocker("coverage_empty_ai_matrix", "ai")     # 5 (ties keep collection order)
+    b = C.Blocker("finding_quality", "fq")              # 5 (ties keep collection order)
     q = C.Blocker("lead_pending", "lead")               # 6
     adj = C.Blocker("adjudication_pending", "adj")      # 4
     assert C.Verdict("blocked", blockers=(q, a, b)).top() is a
+    assert C.Verdict("blocked", blockers=(q, b, a)).top() is b
     assert C.Verdict("blocked", blockers=(q, b, a, adj)).top() is adj
+    ai = C.Blocker("coverage_empty_ai_matrix", "ai")    # 2 since C13 (was 5)
+    assert C.Verdict("blocked", blockers=(q, a, adj, ai)).top() is ai
 
 
 def test_operator_only_blocker_is_dischargeable():

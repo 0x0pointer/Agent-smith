@@ -23,7 +23,7 @@ from typing import Callable, Iterable, Mapping, Sequence
 
 from core.prompt_fence import fence as _fence
 from core.session import phases as _ph
-from core.session.completion import (Blocker, CompletionInputs, QaAlert, SurfaceGap,
+from core.session.completion import (Blocker, Collected, CompletionInputs, QaAlert, SurfaceGap,
                                      safe_qualifier)
 from core.session.readiness import Evidence, Readiness, _is_high, owed_skills_by_gate
 
@@ -111,9 +111,11 @@ def skill_gate_rows(gates: Sequence | None, r: Readiness) -> list[Blocker]:
     return out
 
 
-def phase_open_rows(r: Readiness, *, condensed: bool | None = None) -> list[Blocker]:
+def phase_open_rows(r: Readiness, *, condensed: bool | None = None,
+                    operator_gated: bool = False) -> list[Blocker]:
     """ONE blocker for an unfinished Phase A / B (none in C) — one per phase so the condensed
-    refund (blocker COUNT stability) is unaffected."""
+    refund (blocker COUNT stability) is unaffected. On an operator-gated run only an operator
+    advance moves the phase on, so the blocker is labelled operator-only (C9)."""
     if r.phase == _ph.EXPLOIT:
         variant = "A"
     elif r.phase == _ph.COVERAGE:
@@ -132,7 +134,23 @@ def phase_open_rows(r: Readiness, *, condensed: bool | None = None) -> list[Bloc
         legacy = None
     return [Blocker("phase_open", f"phase:{r.phase}", variant=variant, count=len(owed),
                     evidence=tuple(Evidence("rule", k, False) for k in kinds),
+                    discharger="operator" if operator_gated else None,
                     legacy_text=legacy)]
+
+
+PHASE_NOTHING_OWED = "phase_open:nothing_owed"
+
+
+def phase_open_gate(inp: CompletionInputs) -> list[Blocker]:
+    """The phase_open GATES row (C9). Operator-gated: the operator-only blocker. Otherwise a phase
+    with NOTHING blocking owed is not a blocker — the agent could never discharge it (the phase
+    moves on at the next saturation check) — so it is reported as a degraded note instead."""
+    r = inp.readiness
+    gated = bool(inp.policy.operator_gated)
+    rows = phase_open_rows(r, condensed=inp.policy.condensed, operator_gated=gated)
+    if rows and not gated and not r.owed(r.phase):
+        return Collected((), (PHASE_NOTHING_OWED,))
+    return rows
 
 
 def deep_pivot_rows(pending: Sequence[str], reachable: bool) -> list[Blocker]:
@@ -478,7 +496,7 @@ GATES: tuple[Gate, ...] = (
     Gate("skill_gate", _enforced,
          lambda inp: skill_gate_rows((inp.session or {}).get("gates"), inp.readiness)),
     Gate("phase_open", lambda inp: inp.policy.enforce_coverage and not inp.policy.ctf,
-         lambda inp: phase_open_rows(inp.readiness, condensed=inp.policy.condensed)),
+         phase_open_gate),
     Gate("qa_alert", _always, lambda inp: qa_rows(inp.qa_alerts)),
     Gate("lead_pending", _always, lambda inp: lead_rows(inp.findings)),
     Gate("diagram_missing", _always, lambda inp: diagram_rows(inp.findings)),

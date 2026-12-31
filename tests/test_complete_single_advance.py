@@ -13,6 +13,16 @@ from core.session import completion as C
 from mcp_server.session_tools import completion_run as run_mod
 
 
+def _mark_terminal() -> dict:
+    """A fake lifecycle.complete must still RECORD the terminal transition: complete() re-reads the
+    status afterwards and refuses to claim a completion that did not happen (C2b)."""
+    import core.session as _ss
+    cur = _ss.get()
+    if cur:
+        cur["status"] = "complete"
+    return cur or {}
+
+
 def _collect_returns(monkeypatch, *texts):
     """S5: the decision walks ``completion.collect`` — patch it with typed blockers."""
     bs = tuple(C.Blocker("diagram_missing", f"b{i}", legacy_text=t) for i, t in enumerate(texts))
@@ -83,7 +93,7 @@ def test_saturated_scan_finalizes_in_one_complete(saturated, monkeypatch):
     seen = {}
     monkeypatch.setattr(scan_session, "complete",
                         lambda notes="", stop_reason=None, quality_gate=None: seen.update(
-                            stop_reason=stop_reason, quality_gate=quality_gate) or {})
+                            stop_reason=stop_reason, quality_gate=quality_gate) or _mark_terminal())
     _collect_returns(monkeypatch)
     out = cmod._do_complete()
     assert "SCAN COMPLETE" in out

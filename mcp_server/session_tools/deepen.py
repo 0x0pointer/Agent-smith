@@ -3,7 +3,6 @@ from core import findings as findings_store
 from core import session as scan_session
 
 import mcp_server.session_tools as _st
-from ._common import _THOROUGH_MIN_ITERATIONS
 from .whitebox import _deepen_brief_condensed
 
 
@@ -179,18 +178,20 @@ def _deepen_brief(iteration: int) -> str:
     )
 
     # ── Build the ordered mandatory re-run list ─────────────────────────────────
+    # Passes are numbered against the profile's floor (C14: was a hard-coded 3).
+    m = _st._min_iterations()
     if iteration == 1:
         steps = _deepen_steps_pass1(has_ai_ep, skills_run, unchained)
         intro = (
-            f"⛔ ITERATION GATE: Pass 1/{_THOROUGH_MIN_ITERATIONS} done — "
-            "thorough depth requires {_THOROUGH_MIN_ITERATIONS} full passes. "
+            f"⛔ ITERATION GATE: Pass 1/{m} done — "
+            f"thorough depth requires {m} full passes. "
             "RE-RUN ALL TOOLS NOW, harder than pass 1. "
             "Execute every step below before calling complete() again:"
-        ).format(_THOROUGH_MIN_ITERATIONS=_THOROUGH_MIN_ITERATIONS)
+        )
     elif iteration == 2:
         steps = _deepen_steps_pass2(criticals, has_ai_ep, skills_run)
         intro = (
-            f"⛔ ITERATION GATE: Pass 2/{_THOROUGH_MIN_ITERATIONS} done — "
+            f"⛔ ITERATION GATE: Pass 2/{m} done — "
             "one more full pass required at MAXIMUM aggression. "
             "Execute every step below before calling complete() again:"
         )
@@ -202,7 +203,7 @@ def _deepen_brief(iteration: int) -> str:
             "and any skill not invoked since the last iteration."
         ]
         intro = (
-            f"⛔ ITERATION GATE: Pass {iteration}/{_THOROUGH_MIN_ITERATIONS} done — "
+            f"⛔ ITERATION GATE: Pass {iteration}/{m} done — "
             "quality gates still blocking. "
             "Execute every step below before calling complete() again:"
         )

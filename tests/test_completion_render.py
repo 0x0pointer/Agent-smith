@@ -45,10 +45,12 @@ def test_condensed_shows_the_top_blocker_only():
 
 
 def test_thorough_header_below_the_floor():
+    # C14: the plain header (not relabelled as a pass requirement) + a separate pass-count fact
     out = CR.render_text(blocked(policy=C.Policy(thorough=True, min_passes=3),
                                  counters=C.Counters(passes=1), blockers=WALL[:1]))
-    assert out.startswith("complete BLOCKED — thorough scan requires 3 analysis passes "
-                          "(quality-clean passes: 1/3):")
+    assert out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
+                          "Thorough analysis passes credited so far: 1/3.\n\n  [1] ")
+    assert "requires 3 analysis passes" not in out
 
 
 def test_escalate_payload_shape_and_steer_block():
@@ -95,9 +97,10 @@ def test_thorough_pass_uses_the_facade_briefs(monkeypatch):
     d = C.Directive(phase=ph.EXPLOIT, readiness=SYN, thorough_pass=(1, 3))
     out = CR.render_text(C.Verdict("keep_working", directive=d))
     assert out.startswith("THOROUGH PASS 1/3 — the scan is NOT done (2 more mandatory pass(es)")
-    assert out.endswith("BRIEF-1")
+    tail = "\n\n" + CR.OPERATOR_ESCAPE_LINE                      # C10a: the operator escape
+    assert out.endswith("BRIEF-1" + tail)
     d2 = C.Directive(phase=ph.EXPLOIT, readiness=SYN, thorough_pass=(2, 2), whitebox=True)
-    assert CR.render_text(C.Verdict("keep_working", directive=d2)).endswith("WB-2")
+    assert CR.render_text(C.Verdict("keep_working", directive=d2)).endswith("WB-2" + tail)
 
 
 def test_blocker_text_falls_back_to_the_spec_without_legacy_text():

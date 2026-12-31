@@ -295,8 +295,11 @@ async def _dispatch_async_action(action: str, opts: dict) -> str | None:
         return await _do_setup_gate(opts)
     if action == "complete":
         # Async so we can propagate app-wide cross-cutting verdicts to their cells
-        # (best-effort) before the completion gate evaluates coverage.
-        await _autoclose_crosscutting_best_effort()
+        # (best-effort) before the completion gate evaluates coverage — only on a LIVE scan
+        # (C12): never a cell write on a finished, cleared or paused scan.
+        from .completion_run import accepting
+        if accepting():
+            await _autoclose_crosscutting_best_effort()
         return _do_complete(opts.get("notes"))
     if action == "set_skill":
         return await _do_set_skill_async(opts)

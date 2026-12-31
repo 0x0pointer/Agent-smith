@@ -298,10 +298,14 @@ def test_collect_clean_inputs_yield_nothing():
 def test_collect_ctf_exempts_empty_matrix_and_phase():    # S0 test_ctf_exemptions
     empty = {"meta": {"total_cells": 0}, "matrix": []}
     web = frozenset({"httpx", "spider"})
-    assert _kinds(inputs(readiness=R(COV), matrix=empty, effective_tools=web)) == [
+    owed = R(COV, (ob("coverage_empty", COV),))
+    assert _kinds(inputs(readiness=owed, matrix=empty, effective_tools=web)) == [
         "phase_open", "coverage_empty_matrix"]
-    assert _kinds(inputs(readiness=R(COV), matrix=empty, effective_tools=web,
+    assert _kinds(inputs(readiness=owed, matrix=empty, effective_tools=web,
                          policy=pol(ctf=True))) == []
+    # C9: nothing owed in the phase on a non-gated run -> no phase_open blocker (degraded note)
+    assert _kinds(inputs(readiness=R(COV), matrix=empty, effective_tools=web)) == [
+        "coverage_empty_matrix"]
 
 
 def test_collect_phase_a_skips_coverage_and_integrity():  # S0 test_phase_a_skips_*

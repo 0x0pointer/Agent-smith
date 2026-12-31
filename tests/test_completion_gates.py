@@ -634,9 +634,14 @@ def test_gates_walk_matches_live_collector(live, profile, phase, fset, cset):
     inp = _inputs_from_live()
     expected = st._collect_completion_blockers(inp.findings, set(inp.effective_tools),
                                                r=readiness.assess())
+    # C9: the GATES row drops a PHASE blocker with NOTHING owed on a non-gated run (it was
+    # undischargeable); the legacy string collector still emits it.
+    r = inp.readiness
+    if inp.policy.enforce_coverage and not r.owed(r.phase):
+        expected = [t for t in expected if not t.startswith(("PHASE A NOT", "PHASE B NOT"))]
     rows = _walk(inp)
     assert _texts(rows) == expected
-    assert len(rows) >= 3          # the sets above always raise something
+    assert len(rows) >= 2          # the sets above always raise something
 
 
 def test_gates_walk_ctf_exemptions(live):

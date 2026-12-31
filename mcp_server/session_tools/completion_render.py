@@ -5,9 +5,11 @@ The decision is made by ``core.session.completion`` (pure) and its effects are a
 home here (the legacy builders — ``_build_blocker_response``, ``_thorough_keep_working_response``,
 ``_completion_held_for_operator``, ``_autonomous_finalize`` — are thin wrappers over it).
 
-S4-S8 PARITY: the output is byte-identical to the pre-refactor flow — a blocker line is its
-``legacy_text``, the HIR_FORCE_COMPLETE payload shows today's em-dash options while the stored ones
-stay in the colon format (C3b), and the 'thorough scan requires N passes' header survives (C14).
+S4-S8 PARITY: a blocker line is its ``legacy_text`` (+ the C9 operator-only label), and the
+HIR_FORCE_COMPLETE payload shows today's em-dash options while the stored ones stay in the colon
+format (C3b). S8 changed only: 'paused' (C6), the not-recorded finalize (C2b), the plain
+blocked header with a separate thorough pass-count line (C14), and the keep-working operator
+escape line (C10a).
 
 Reads (no writes): the deepen briefs (``_st._deepen_brief*`` — patchable on the facade), the
 uncovered-surface advisory line and the readiness renderer. Steering is passed in as
@@ -16,8 +18,11 @@ uncovered-surface advisory line and the readiness renderer. Steering is passed i
 from __future__ import annotations
 
 import json
+import re
 
 from core.session import completion as C
+
+_CODE_RE = re.compile(r"^[A-Z_]+$")
 
 SCAN_OVER_TEXT = (
     "SCAN IS OVER — the operator finalized or cleared this scan from the "
@@ -42,6 +47,16 @@ FINALIZE_NOTES = (
     "autonomous completion — all phases saturated (deep exploitation, systematic "
     "coverage, synthesis); every applicable skill ran and every provable chain was pursued"
 )
+# C10a: every keep_working carries the operator's escape — some owed state (an empty matrix on a
+# codebase-only review, a rule that cannot be evaluated) is not dischargeable by testing.
+OPERATOR_ESCAPE_LINE = ("If what remains cannot be discharged by testing, the operator can "
+                        "complete the scan from the dashboard.")
+FINALIZE_NOOP_TEXT = (
+    "COMPLETION NOT RECORDED — all three phases are saturated, but the scan is not running, so the "
+    "completion could not be recorded. Operator action is needed: the operator completes the scan "
+    "from the dashboard (Complete Scan) or answers the pending intervention. Do not call complete "
+    "again; write ONE brief summary of the findings, then END your turn."
+)
 PAUSED_TEXT = ("SCAN PAUSED — an operator decision is pending ({code}). Do not call complete "
                "again; END your turn and wait.")
 TERMINATED_TEXT = ("SCAN ENDED WITH UNRESOLVED BLOCKERS — benchmark run, no operator to answer: "
@@ -56,9 +71,15 @@ FORCE_COMPLETE_OPTIONS_SHOWN = (
 
 # ── blockers ────────────────────────────────────────────────────────────────────────────
 
+OPERATOR_ONLY_LABEL = "  Operator-only discharge: this blocker clears only when {state}."
+
+
 def blocker_text(b: C.Blocker) -> str:
-    """One blocker line. S4-S8: the byte-identical legacy string when the row set one."""
+    """One blocker line. S4-S8: the byte-identical legacy string when the row set one, plus the
+    operator-only label when only an operator action discharges it (C9)."""
     if b.legacy_text is not None:
+        if b.operator_only:
+            return b.legacy_text + "\n" + OPERATOR_ONLY_LABEL.format(state=b.discharged_by)
         return b.legacy_text
     qual = f" [{b.qualifier}]" if b.qualifier else ""
     return f"{b.tag}{qual}: {b.why} Owed until: {b.discharged_by}."
@@ -68,7 +89,10 @@ def blocked_text(texts: list[str], priorities: list[int], *, attempts: int, max_
                  passes: int, min_passes: int, condensed: bool, thorough: bool
                  ) -> tuple[str, int]:
     """The blocked-completion message (header + numbered lines) and how many lines it shows.
-    Condensed profiles with more than one blocker show only the first lowest-priority one."""
+    Condensed profiles with more than one blocker show only the first lowest-priority one.
+    Below a thorough scan's pass floor the header is NOT relabelled (C14: it used to claim the
+    block was about passes even for a deep-pivot / surface blocker); the pass count is a separate
+    fact line."""
     total = len(texts)
     if condensed and total > 1:
         idx = min(range(total), key=lambda i: priorities[i])
@@ -76,18 +100,15 @@ def blocked_text(texts: list[str], priorities: list[int], *, attempts: int, max_
         header = (
             f"complete BLOCKED — {total} blockers remain; fixing them ONE AT A TIME so each "
             f"fits your context. Fix THIS one, then call session(action='complete') again for "
-            f"the next:\n\n"
-        )
-    elif thorough and passes < min_passes:
-        shown = list(texts)
-        header = (
-            f"complete BLOCKED — thorough scan requires {min_passes} analysis passes "
-            f"(quality-clean passes: {passes}/{min_passes}):\n\n"
+            f"the next:\n"
         )
     else:
         shown = list(texts)
         header = (f"complete BLOCKED (attempt {attempts}/{max_attempts}) — fix the following "
-                  f"first:\n\n")
+                  f"first:\n")
+    if thorough and passes < min_passes:
+        header += f"Thorough analysis passes credited so far: {passes}/{min_passes}.\n"
+    header += "\n"
     return header + "\n\n".join(f"  [{i + 1}] {b}" for i, b in enumerate(shown)), len(shown)
 
 
@@ -162,7 +183,8 @@ def steer_block(steering) -> str:
 
 
 def keep_working_steer(steering) -> str:
-    """The 'PENDING HUMAN INSTRUCTIONS' block appended to a standard keep-working, or ''."""
+    """The 'PENDING HUMAN INSTRUCTIONS' block appended to a standard keep-working, or ''. Every
+    directive listed here is marked injected by the apply step (C14)."""
     st = tuple(steering or ())
     if not st:
         return ""
@@ -287,7 +309,8 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
     if v.outcome == "over":
         return SCAN_OVER_TEXT
     if v.outcome == "paused":
-        return PAUSED_TEXT.format(code="intervention")
+        code = v.paused_on if _CODE_RE.match(v.paused_on or "") else "intervention"
+        return PAUSED_TEXT.format(code=code)
     if v.outcome == "escalate":
         texts = [blocker_text(b) for b in v.blockers]
         return escalate_payload(texts, (v.counters or C.Counters()).attempts) + \
@@ -299,11 +322,15 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
     if v.outcome == "hold":
         return HELD_TEXT
     if v.outcome == "finalize":
-        return FINALIZED_TEXT
+        # C2b: never claim a completion lifecycle.complete did not record (a no-op or a failure)
+        recorded = not ({"finalize_noop", "finalized:failed"} & set(v.applied))
+        return FINALIZED_TEXT if recorded else FINALIZE_NOOP_TEXT
     d = v.directive
     if d.thorough_pass is not None:
-        return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox)
-    text = keep_working_text(d.readiness, d.phase, d.pending_cells)
+        return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox) + \
+            "\n\n" + OPERATOR_ESCAPE_LINE
+    text = keep_working_text(d.readiness, d.phase, d.pending_cells) + "\n\n" + \
+        OPERATOR_ESCAPE_LINE
     if "steer" in v.effects:
         text += keep_working_steer(steering)
     return text

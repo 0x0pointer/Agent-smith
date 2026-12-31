@@ -289,12 +289,12 @@ def test_apply_blocked_marks_all_steering_human_first(live):
     assert q.get_pending() == []
 
 
-def test_apply_keep_working_marks_only_the_first(live):        # C14 flips this
+def test_apply_keep_working_marks_every_directive(live):        # C14 (S0: only the first)
     q = _steer(("first", "QA"), ("second", "QA"))
     d = C.Directive(phase=ph.SYNTHESIS, readiness=SYN)
     out = run_mod.apply(C.Verdict("keep_working", directive=d, effects=frozenset({"steer"})))
     assert [s[3] for s in out.steering] == ["first", "second"]
-    assert [x.message for x in q.get_pending()] == ["second"]
+    assert q.get_pending() == []
 
 
 def test_apply_without_steer_effect_reads_no_steering(live):

@@ -55,7 +55,9 @@ EVIDENCE_LABELS = frozenset({
 })
 
 # The ONE place that holds the rule wording. ``why`` states the unmet rule; ``discharged_by``
-# states the STATE that discharges it — never a method, a tool or an action.
+# states the STATE that discharges it — never a method, a tool or an action. coverage_empty and
+# unevaluated name the operator's real escape (C10a): an operator phase ADVANCE does not clear
+# them (they stay as residue that still holds finalize, F7) — only completing the scan does.
 KIND_TEXT: dict[str, tuple[str, str]] = {
     "recon_not_run": (
         "No recon-class mapping of the target is on record yet, so depth cannot be judged.",
@@ -90,8 +92,8 @@ KIND_TEXT: dict[str, tuple[str, str]] = {
     ),
     "coverage_empty": (
         "The coverage matrix has no cells, so breadth cannot be measured.",
-        "at least one endpoint is registered in the coverage matrix, or the operator advances "
-        "the phase",
+        "at least one endpoint is registered in the coverage matrix, or the operator completes "
+        "the scan from the dashboard",
     ),
     "coverage_open": (
         "Closeable, confirmed coverage cells are still pending or in progress.",
@@ -101,7 +103,7 @@ KIND_TEXT: dict[str, tuple[str, str]] = {
         "A phase-exit rule could not be evaluated from the recorded scan state, so the phase exit "
         "is held rather than assumed clear.",
         "the recorded state the rule reads is well-formed again so the rule can be evaluated, or "
-        "the operator advances the phase",
+        "the operator completes the scan from the dashboard",
     ),
 }
 

@@ -49,8 +49,9 @@ def test_adjudication_directive_digest_much_shorter():
 
 # ── #1 one-blocker-at-a-time ─────────────────────────────────────────────────
 
-def test_blocker_priority_orders_concrete_before_iteration():
-    assert st._blocker_priority("GATE [x]: chain") < st._blocker_priority("⛔ ITERATION GATE: pass")
+def test_blocker_priority_orders_concrete_before_hygiene():
+    # (C13 removed the dead ITERATION GATE entry — no blocker carries that tag any more.)
+    assert st._blocker_priority("GATE [x]: chain") < st._blocker_priority("NO POC FILES: 1")
     assert st._blocker_priority("ADJUDICATION REQUIRED — 3") < st._blocker_priority("NO DIAGRAM: ...")
 
 

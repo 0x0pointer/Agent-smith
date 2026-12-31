@@ -47,11 +47,11 @@ MAX_ATTEMPTS = 4      # blocked complete() calls before the force-complete escal
 IDLE_MAX = 3          # consecutive tool-less keep_working verdicts before escalation (C10b)
 QA_FRESH_S = 360      # a QA alert blocks only when qa_state was written this recently (C5)
 
-# One off-switch per isolatable named fix. ALL OFF until each fix lands (S8-S11): with every flag
-# off the verdict reproduces the pre-refactor behaviour pinned by
-# tests/test_completion_characterization.py.
+# One off-switch per isolatable named fix. A flag is OFF until its fix lands (S8-S11) and ON
+# after; with every flag off the verdict reproduces the pre-refactor behaviour pinned by
+# tests/test_completion_characterization.py (each landed fix has a flag-off test proving it).
 FIX_FLAGS: dict[str, bool] = {
-    "paused_noop": False,          # C6  intervention_required -> 'paused', zero writes
+    "paused_noop": True,           # C6  intervention_required -> 'paused', zero writes
     "hir_emdash": False,           # C3b one 'CHOICE — text' option format, stored == displayed
     "qa_fresh": False,             # C5  QA alerts block only when fresh and non-phantom
     "benchmark_terminate": False,  # C7  benchmark at the ladder top -> terminate_partial
@@ -85,16 +85,23 @@ class KindSpec:
     # Kinds with more than one byte-identical leading tag (phase_open: PHASE A / PHASE B) carry
     # {variant: (tag, priority)}; a Blocker selects one with ``variant``.
     variants: Mapping[str, tuple[str, int]] = field(default_factory=dict)
+    # The discharge STATE when a Blocker is operator-only (``Blocker.discharger == 'operator'``,
+    # C9) — e.g. an operator-gated phase that only an operator advance discharges. '' => the
+    # ``discharged_by`` state still applies.
+    operator_discharge: str = ""
 
 
-def _spec(tag, priority, why, discharged_by, discharger, variants=None) -> KindSpec:
+def _spec(tag, priority, why, discharged_by, discharger, variants=None,
+          operator_discharge="") -> KindSpec:
     return KindSpec(tag=tag, priority=priority, why=why, discharged_by=discharged_by,
                     operator_path=OPERATOR_PATH, discharger=discharger,
-                    variants=dict(variants or {}))
+                    variants=dict(variants or {}), operator_discharge=operator_discharge)
 
 
-# S1 priorities equal the legacy blocker_response._BLOCKER_PRIORITY exactly (tags with no legacy
-# entry keep its default 5), so nothing reorders until C13.
+# Priorities: the legacy blocker_response._BLOCKER_PRIORITY values, plus C13 (S8) — the three tags
+# that had no legacy entry (and silently defaulted to 5, tying NO POC FILES) are ranked with their
+# families: EMPTY AI COVERAGE MATRIX 2 (with EMPTY COVERAGE MATRIX), UNDER-REGISTERED ENDPOINTS 3
+# (with INJECTION BREADTH / INTEGRITY), FINDINGS NOT MAPPED TO MATRIX 4 (with ADJUDICATION).
 BLOCKER_SPEC: Mapping[str, KindSpec] = {
     "qa_alert": _spec(
         "QA BLOCKER", 0,
@@ -116,7 +123,9 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
         "PHASE A NOT COMPLETE", 1,
         "The scan has not reached the synthesis phase.",
         "the phase's blocking obligations are discharged and the phase advances", "either",
-        variants={"A": ("PHASE A NOT COMPLETE", 1), "B": ("PHASE B NOT COMPLETE", 2)}),
+        variants={"A": ("PHASE A NOT COMPLETE", 1), "B": ("PHASE B NOT COMPLETE", 2)},
+        operator_discharge="the operator advances the phase (this run's phase transitions are "
+                           "operator-gated, so testing alone never moves it on)"),
     "surface_uncovered": _spec(
         "COVER UNCOVERED SURFACE BEFORE COMPLETING", 2,
         "Discovered per-skill surface instances have not been covered.",
@@ -126,7 +135,7 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
         "Web testing happened but the coverage matrix has no registered endpoint.",
         "at least one endpoint is registered in the coverage matrix", "agent"),
     "coverage_empty_ai_matrix": _spec(
-        "EMPTY AI COVERAGE MATRIX", 5,
+        "EMPTY AI COVERAGE MATRIX", 2,
         "AI red-team work happened but no LLM/MCP endpoint is registered in the coverage matrix.",
         "at least one LLM/MCP endpoint is registered in the coverage matrix", "agent"),
     "integrity_untooled": _spec(
@@ -151,12 +160,12 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
         "every injectable parameter with a sqli cell also has xss, ssti, ssrf and cmdi cells",
         "agent"),
     "findings_unmapped": _spec(
-        "FINDINGS NOT MAPPED TO MATRIX", 5,
+        "FINDINGS NOT MAPPED TO MATRIX", 4,
         "Confirmed injection-class findings outnumber the injection cells marked vulnerable.",
         "each injection-class high/critical finding is linked to a vulnerable injection cell, or "
         "reclassified", "agent"),
     "underregistered_endpoints": _spec(
-        "UNDER-REGISTERED ENDPOINTS", 5,
+        "UNDER-REGISTERED ENDPOINTS", 3,
         "Write endpoints are registered without parameter cells.",
         "each write endpoint has parameter cells", "agent"),
     "adjudication_pending": _spec(
@@ -187,18 +196,17 @@ BLOCKER_SPEC: Mapping[str, KindSpec] = {
         "an architecture diagram is on record", "agent"),
 }
 
-# Legacy priority tags with no producing kind (removed at C13). Kept so the regenerated
-# blocker_response._BLOCKER_PRIORITY tuple is identical to the pre-refactor one.
-LEGACY_DEAD_TAGS: Mapping[str, int] = {"LOW COVERAGE": 2, "ITERATION GATE": 9,
-                                       "WHITEBOX ITERATION GATE": 9}
-# The legacy _BLOCKER_PRIORITY order (prefix matching is first-match, so order is preserved).
-_LEGACY_PRIORITY_ORDER: tuple[str, ...] = (
+# The (leading-tag-prefix, priority) table order (prefix matching is first-match, so order is
+# kept stable). C13 removed the dead legacy entries (LOW COVERAGE, ITERATION GATE, WHITEBOX
+# ITERATION GATE — no kind produces them any more) and added the three tags that had none.
+_PRIORITY_ORDER: tuple[str, ...] = (
     "QA BLOCKER", "GATE [", "DEEP-PIVOT", "PHASE A NOT COMPLETE", "PHASE B NOT COMPLETE",
-    "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "LOW COVERAGE", "INJECTION BREADTH",
-    "INTEGRITY", "ADJUDICATION REQUIRED", "NO POC FILES", "FINDING QUALITY", "PENDING LEADS",
-    "NO SPIDER", "NO DIAGRAM", "ITERATION GATE", "WHITEBOX ITERATION GATE",
+    "COVER UNCOVERED SURFACE", "EMPTY COVERAGE MATRIX", "EMPTY AI COVERAGE MATRIX",
+    "INJECTION BREADTH", "INTEGRITY", "UNDER-REGISTERED ENDPOINTS", "ADJUDICATION REQUIRED",
+    "FINDINGS NOT MAPPED TO MATRIX", "NO POC FILES", "FINDING QUALITY", "PENDING LEADS",
+    "NO SPIDER", "NO DIAGRAM",
 )
-LEGACY_DEFAULT_PRIORITY = 5
+DEFAULT_PRIORITY = 5     # an unknown leading tag (legacy string shim only)
 
 
 def _tag_priorities() -> dict[str, int]:
@@ -210,16 +218,15 @@ def _tag_priorities() -> dict[str, int]:
     return out
 
 
-def legacy_priority_table() -> tuple[tuple[str, int], ...]:
-    """The legacy ``(leading-tag-prefix, priority)`` table, generated from BLOCKER_SPEC (+ the
-    dead legacy tags) in the legacy order. ``COVER UNCOVERED SURFACE`` is the legacy prefix of the
-    surface_uncovered tag."""
+def priority_table() -> tuple[tuple[str, int], ...]:
+    """The ``(leading-tag-prefix, priority)`` table, generated from BLOCKER_SPEC (the ONE source).
+    ``COVER UNCOVERED SURFACE`` is the prefix of the surface_uncovered tag."""
     pri = _tag_priorities()
     pri.setdefault("COVER UNCOVERED SURFACE", BLOCKER_SPEC["surface_uncovered"].priority)
-    out = []
-    for tag in _LEGACY_PRIORITY_ORDER:
-        out.append((tag, LEGACY_DEAD_TAGS[tag] if tag in LEGACY_DEAD_TAGS else pri[tag]))
-    return tuple(out)
+    return tuple((tag, pri[tag]) for tag in _PRIORITY_ORDER)
+
+
+legacy_priority_table = priority_table      # the name blocker_response imports (until S12)
 
 
 @dataclass(frozen=True)
@@ -266,7 +273,14 @@ class Blocker:
 
     @property
     def discharged_by(self) -> str:
+        if self.effective_discharger == "operator" and self.spec.operator_discharge:
+            return self.spec.operator_discharge
         return self.spec.discharged_by
+
+    @property
+    def operator_only(self) -> bool:
+        """Only an operator action discharges this blocker (C9) — rendered with a label."""
+        return self.effective_discharger == "operator"
 
     @property
     def operator_path(self) -> str:
@@ -411,6 +425,7 @@ class PreInputs:
     surface: SurfaceGap | None = None
     tool_invocations: int = 0
     resolved_force_count: int = 0
+    intervention_code: str = ""       # the pending intervention's code (rendered on 'paused')
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -470,6 +485,7 @@ class Verdict:
     applied: tuple[str, ...] = ()
     policy: Policy | None = None                # what the renderer needs (condensed, floor, …)
     steering: tuple = ()                        # filled by apply: (id, trigger, priority, message)
+    paused_on: str = ""                         # 'paused': the pending intervention's code (C6)
 
     def __post_init__(self):
         _check_invariants(self)
@@ -521,6 +537,8 @@ def _check_invariants(v: Verdict) -> None:
 # With every FIX_FLAGS entry off this reproduces the pre-refactor session(action='complete') flow
 # (pinned by tests/test_completion_characterization.py):
 #   P0  no session / terminal status                         -> over (no writes)
+#   P1  status intervention_required (C6, 'paused_noop')      -> paused (no writes: no attempt, no
+#       pass, no HIR re-trigger, no false SCAN COMPLETE)
 #   P2  deep-pivot hosts pending                             -> blocked[deep_pivot] (uncounted; the
 #       ladder reads the CURRENT attempts, so a carried-over count can escalate)
 #   N0  a new uncovered-surface fingerprint                  -> blocked[surface_uncovered] once per
@@ -621,7 +639,8 @@ def _warn_gate_once(family: str, exc: Exception) -> None:
 def collect(inp: CompletionInputs) -> Collected:
     """Walk ``completion_gates.GATES`` (looked up at call time) in the legacy collection order.
     Each row is fail-soft: a raising row yields no blocker and names its family in
-    ``.degraded`` (warned once)."""
+    ``.degraded`` (warned once). A row may also return a ``Collected`` carrying its own
+    ``.degraded`` notes (e.g. the C9 'phase_open:nothing_owed' guard); they are merged."""
     from core.session import completion_gates as _cg
     out: list[Blocker] = []
     degraded: list[str] = []
@@ -629,7 +648,11 @@ def collect(inp: CompletionInputs) -> Collected:
         try:
             if not gate.applies(inp):
                 continue
-            out.extend(b for b in (gate.fn(inp) or []) if isinstance(b, Blocker))
+            rows = gate.fn(inp)
+            if rows is None:     # NOT `or []`: an empty Collected is falsy but carries notes
+                rows = ()
+            out.extend(b for b in rows if isinstance(b, Blocker))
+            degraded.extend(getattr(rows, "degraded", ()) or ())   # a row's own advisory notes
         except Exception as exc:
             degraded.append(gate.family)
             _warn_gate_once(gate.family, exc)
@@ -650,11 +673,13 @@ def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy
 
 
 def precheck(pre: PreInputs) -> Verdict | None:
-    """over / the deep-pivot wall / None (continue). Pure; never raises (an internal error means
-    'no wall', like the legacy fail-soft deep-pivot check)."""
+    """over / paused / the deep-pivot wall / None (continue). Pure; never raises (an internal
+    error means 'no wall', like the legacy fail-soft deep-pivot check)."""
     try:
         if pre.status is None or pre.status in _terminal_statuses():
             return Verdict("over", policy=pre.policy)
+        if pre.status == "intervention_required" and FIX_FLAGS.get("paused_noop"):
+            return Verdict("paused", policy=pre.policy, paused_on=str(pre.intervention_code or ""))
     except Exception:
         return None
     try:

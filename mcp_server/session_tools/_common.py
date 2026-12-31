@@ -18,9 +18,10 @@ from core import session as scan_session
 
 import mcp_server.session_tools as _st
 
-# Minimum complete() calls required before thorough scans are allowed to finish.
-# Each blocked call is one "iteration" — the model must go deeper and try again.
-# This is the FULL-profile default; _min_iterations() scales it down by profile.
+# Minimum analysis passes a thorough scan must be credited before it may finish. Every thorough
+# complete() call credits one pass (core.session.completion, D0) — it does NOT verify that the
+# pass's quality gates were clean. This is the FULL-profile default; _min_iterations() scales it
+# down by profile, and the deepen briefs number passes against _min_iterations().
 _THOROUGH_MIN_ITERATIONS = 3
 
 

@@ -5,8 +5,9 @@ performs the pre-decision writes the decision depends on, and applies the Verdic
 fixed and documented once:
 
   1. ``load_from_disk(force=True)``; ``pre = gather_pre()``                         (read only)
-  2. ``completion.precheck(pre)`` — over: return, NO writes (a cleared session is never
-     recreated); the deep-pivot wall: apply it (no surface record, no advance — H2/H4)
+  2. ``completion.precheck(pre)`` — over / paused: return, NO writes (a cleared session is never
+     recreated; a paused scan re-runs nothing — C6); the deep-pivot wall: apply it (no surface
+     record, no advance — H2/H4)
   3. ``surface_ledger.record_skipped_surfaces('budget/time')``                     (write, H4)
   4. ``completion.nudge(pre)`` — the bounded cover-before-complete nudge: apply it
   5. graph cross-run persist (opt-in, file only), then ``settle()``: restore_gates →
@@ -16,13 +17,15 @@ fixed and documented once:
 
 ``apply`` is a function of the Verdict alone, each step fail-soft, in fixed order: counters
 (``Counters.to_doc`` into ``sess['completion']`` + the legacy mirrors, ONE flush, before any HIR /
-lifecycle call — H5) → activity notes → HIR → clean-complete digest → finalize (+ its digest) →
-steering (read once, marked, handed to the renderer).
+lifecycle call — H5) → activity notes → HIR → clean-complete digest → finalize (+ its digest; the
+status is re-read, and a no-op restores the pre-finalize counters and is recorded as
+``finalize_noop`` — C2b) → steering (read once, marked, handed to the renderer).
 
 C3a: the session doc is the ONLY counter store. ``gather_pre`` reads ``Counters.from_doc`` (the
 epoch reset makes a HIR_FORCE_COMPLETE resolution by ANY process visible here); there are no
 process globals to reconcile. Still legacy (later fixes): the stored HIR_FORCE_COMPLETE options
-stay in the colon format (C3b); lifecycle notes stay the default text (C15).
+stay in the colon format (C3b). The caller's ``notes`` reach lifecycle.complete on every finalize
+path (C15).
 """
 from __future__ import annotations
 
@@ -120,6 +123,17 @@ def _surface() -> C.SurfaceGap | None:
         return None
 
 
+def accepting() -> bool:
+    """READ ONLY: a session exists on disk and is ``running`` — the only state in which the
+    dispatcher's pre-complete cross-cutting autoclose may write coverage cells (C12)."""
+    def _live() -> bool:
+        ss = _sess()
+        ss.load_from_disk(force=True)
+        cur = ss.get()
+        return bool(cur) and cur.get("status") == "running"
+    return _safe(_live, False)
+
+
 def gather_pre() -> C.PreInputs:
     """READ ONLY — the inputs of precheck / nudge (after ``load_from_disk(force=True)``)."""
     cur = _safe(lambda: _sess().get(), None) or {}
@@ -131,7 +145,9 @@ def gather_pre() -> C.PreInputs:
         status=str(cur.get("status") or ""), policy=policy, counters=_counters(cur),
         deep_pivot_pending=pending, deep_pivot_reachable=reachable, surface=_surface(),
         tool_invocations=len(cur.get("tool_invocations") or []),
-        resolved_force_count=C.resolved_force_count(cur))
+        resolved_force_count=C.resolved_force_count(cur),
+        intervention_code=_safe(lambda: str((cur.get("intervention") or {}).get("code") or ""),
+                                ""))
 
 
 def gather(pre: C.PreInputs) -> C.CompletionInputs:
@@ -214,11 +230,20 @@ def schedule_digest() -> None:
     _cmod._schedule_digest_writeback_best_effort()
 
 
-def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None) -> None:
-    """lifecycle.complete + the finalize digest. ``notes`` is ignored until C15 (default text)."""
+def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None) -> bool:
+    """lifecycle.complete, then RE-READ the status (C2b): returns True when the scan is now
+    terminal (and schedules the finalize digest), False when lifecycle.complete was a silent no-op
+    (the scan was not running). ``notes`` — session(complete, notes=…) — are recorded when given
+    (C15); otherwise the default autonomous-completion text."""
     from .completion_render import FINALIZE_NOTES
-    _sess().complete(notes=FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
+    ss = _sess()
+    text = notes.strip() if isinstance(notes, str) else ""
+    ss.complete(notes=text or FINALIZE_NOTES, stop_reason=stop_reason, quality_gate=quality_gate)
+    status = (ss.get() or {}).get("status")
+    if status not in C._terminal_statuses():
+        return False
     schedule_digest()
+    return True
 
 
 _COUNTER_KEYS = ("completion", "complete_attempts", "analysis_passes", "surface_nudged")
@@ -257,9 +282,9 @@ def _log(v: C.Verdict) -> None:
 
 
 def _steer(v: C.Verdict) -> tuple:
-    """Read the active steering once, mark what the reply will surface, return it for the render.
-    Blocked / escalate surface and mark every directive (HUMAN_STEER first); a standard
-    keep-working lists them all but marks only the first (the legacy behaviour — C14)."""
+    """Read the active steering once, mark EVERY directive the reply will surface, return it for
+    the render. Blocked / escalate order HUMAN_STEER first; a standard keep-working lists them in
+    queue order (C14: it used to list all but mark only the first)."""
     from core.steering import steering_queue
     from .completion_render import blocked_steer_order, steering_tuples
     steering = steering_tuples(steering_queue.get_active())
@@ -267,10 +292,10 @@ def _steer(v: C.Verdict) -> tuple:
         return ()
     if v.outcome in ("blocked", "escalate"):
         steering = blocked_steer_order(steering)
-        for sid, *_rest in steering:
-            steering_queue.mark_injected(sid)
-    elif v.outcome == "keep_working":
-        steering_queue.mark_injected(steering[0][0])
+    elif v.outcome != "keep_working":
+        return ()
+    for sid, *_rest in steering:
+        steering_queue.mark_injected(sid)
     return steering
 
 
@@ -288,6 +313,8 @@ def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
         except Exception:
             applied.append(f"{name}:failed")
 
+    # C2b: what the doc held before a finalize verdict's counter reset, restored on a no-op.
+    before = _safe(doc_counters, None) if v.finalize is not None else None
     if v.counters is not None:
         step("counters", lambda: _write_counters(v.counters))
     step("log", lambda: _log(v))
@@ -296,7 +323,18 @@ def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
     if "digest" in v.effects:
         step("digest", schedule_digest)
     if v.finalize is not None:
-        step("finalized", lambda: finalize_now(v.finalize[0], v.finalize[1], notes))
+        try:
+            done = finalize_now(v.finalize[0], v.finalize[1], notes)
+        except Exception:
+            done = None
+        if done:
+            applied.append("finalized")
+        else:
+            # C2b: lifecycle.complete did not record the completion (the scan is not running) —
+            # the reply must not claim it, and the counters must not stay reset.
+            applied.append("finalize_noop" if done is False else "finalized:failed")
+            if before is not None and v.counters is not None:
+                step("counters_restored", lambda: _write_counters(before))
     steering: tuple = ()
     if "steer" in v.effects:
         try:

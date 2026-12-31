@@ -16,6 +16,11 @@ Counters: ``Obs.c_attempts`` / ``c_passes`` / ``c_last`` are the completion coun
 session doc holds them (``Counters.from_doc``). Until S7 they were the in-memory package globals;
 C3a (S7) made the doc the ONE store, so the C3a rows (refund persisted, cross-process HIR
 resolution, clean reset persisted) are FLIPPED below and say so.
+
+S8 flipped the neutral-fix rows, each saying so: C6 (paused no-op; flag-off row kept), C2b
+(finalize not claimed), C12 (no autoclose on a finished scan), C15 (notes honoured), C14 (the
+thorough header, keep-working marks every directive), C9 (operator-only label), C13 (condensed
+priority) and C10a (operator escape wording).
 """
 from __future__ import annotations
 
@@ -70,6 +75,8 @@ def tag_of(text: str) -> str:
 def classify(out: str) -> str:
     if out.startswith("SCAN IS OVER"):
         return "over"
+    if out.startswith("SCAN PAUSED"):
+        return "paused"
     if out.lstrip().startswith("{") and "HUMAN_INTERVENTION_REQUIRED" in out:
         return "escalate"
     if out.startswith("complete BLOCKED"):
@@ -82,6 +89,8 @@ def classify(out: str) -> str:
         return "hold"
     if out.startswith("SCAN COMPLETE"):
         return "finalize"
+    if out.startswith("COMPLETION NOT RECORDED"):
+        return "finalize_noop"
     return "?"
 
 
@@ -275,33 +284,59 @@ def test_over_cleared_session_not_recreated(env):
 
 # ── paused / non-running ────────────────────────────────────────────────────────────────
 
-@row("C6")
-def test_paused_standard_full_reruns_the_whole_flow(env):
-    """status=intervention_required is NOT short-circuited today: attempts count, the advance is a
-    no-op, readiness is EMPTY (so the phase blocker says nothing is owed) and the scan blocks."""
+def _paused_scan(env):
     env.session(status="intervention_required",
                 intervention={"code": "HIR_FORCE_COMPLETE", "options": [], "resolution": None})
     env.findings(diagrams=())
+
+
+@row("C6")   # FLIPPED at S8 (C6): S0 re-ran the whole flow (see the flag-off test below)
+def test_paused_scan_is_a_no_op(env):
+    """status=intervention_required short-circuits: 'paused', zero writes — no attempt, no
+    advance, no HIR re-trigger, no counters flushed."""
+    _paused_scan(env)
+    before = scan_session._SESSION_FILE.read_text()
+    o = env.run()
+    assert o.outcome == "paused"
+    assert o.out.startswith("SCAN PAUSED — an operator decision is pending (HIR_FORCE_COMPLETE)")
+    assert o.advances == [] and o.hirs == [] and o.completes == [] and o.digests == 0
+    assert scan_session._SESSION_FILE.read_text() == before      # nothing written
+    assert o.c_attempts == 0
+
+
+@row("C6")   # flag off restores the S0 row (modulo C9, which has no flag — see below)
+def test_paused_flag_off_reruns_the_whole_flow(env, monkeypatch):
+    """S0: status=intervention_required is NOT short-circuited: attempts count, the advance is a
+    no-op, readiness is EMPTY and the scan blocks. S0 also showed 'PHASE A NOT COMPLETE … nothing
+    blocking is owed'; C9 (S8, unflagged) drops that undischargeable phase blocker on a non-gated
+    run, so only NO DIAGRAM remains."""
+    monkeypatch.setitem(C.FIX_FLAGS, "paused_noop", False)
+    _paused_scan(env)
     o = env.run()
     assert o.outcome == "blocked"
-    assert o.tags == ["PHASE A NOT COMPLETE", "NO DIAGRAM"]
-    assert "nothing blocking is owed" in o.out
+    assert o.tags == ["NO DIAGRAM"]                                  # S0: [PHASE A …, NO DIAGRAM]
+    assert "nothing blocking is owed" not in o.out
     assert o.doc["complete_attempts"] == 1 and o.c_attempts == 1
     assert o.advances == [2] and o.hirs == []
 
 
-@row("C2b")
-def test_finalize_on_non_running_scan_claims_complete(env):
+@row("C2b")   # FLIPPED at S8 (C2b): S0 replied SCAN COMPLETE and left the counters reset
+def test_finalize_on_non_running_scan_is_not_claimed(env, monkeypatch):
     """An unattended scan paused by a pending HIR whose state is saturated: lifecycle.complete is a
-    silent no-op (status != running) but the reply still says SCAN COMPLETE."""
+    silent no-op (status != running), so the reply says the completion was NOT recorded and the
+    counters keep their pre-finalize values. (With C6 on such a scan is 'paused' before it can
+    reach finalize; the row needs C6 off to reach it.)"""
+    monkeypatch.setitem(C.FIX_FLAGS, "paused_noop", False)
     env.session(phase="synthesis", status="intervention_required",
                 intervention={"code": "HIR_STALLED_DEPTH", "options": [], "resolution": None})
+    env.counters(attempts=2, passes=1)
     o = env.run()
-    assert o.outcome == "finalize"
+    assert o.outcome == "finalize_noop" and "SCAN COMPLETE" not in o.out
     assert o.completes == [{"notes": o.completes[0]["notes"], "stop_reason": "autonomous_saturated",
                             "quality_gate": "passed"}]
     assert o.doc["status"] == "intervention_required"     # the no-op
-    assert o.c_attempts == 0 and o.c_passes == 0
+    assert o.c_attempts == 2 and o.c_passes == 1          # not reset (S0: 0 / 0)
+    assert o.digests == 1                                 # the clean digest; no finalize digest
 
 
 # ── deep-pivot wall + surface nudge ─────────────────────────────────────────────────────
@@ -309,14 +344,16 @@ def test_finalize_on_non_running_scan_claims_complete(env):
 SSRF_TEXT = "SSRF reached https://10.110.32.1:443/version and pod 10.150.0.158:5000 OPEN"
 
 
-@row("KEEP")   # H2/H4; attempts flip under C11, the thorough header under C14
+@row("KEEP")   # H2/H4; attempts flip under C11. The thorough header FLIPPED at S8 (C14)
 def test_danger_pending_hosts_deep_pivot_wall(env):
     from core import pivot
     env.session(depth="danger")
     pivot.promote_internal_hosts(SSRF_TEXT)
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
-    assert o.out.startswith("complete BLOCKED — thorough scan requires 3 analysis passes")  # C14
+    # C14 (S0: 'complete BLOCKED — thorough scan requires 3 analysis passes …')
+    assert o.out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
+                            "Thorough analysis passes credited so far: 0/3.")
     assert o.advances == []
     assert "skipped_surfaces" not in o.doc
     assert o.doc["complete_attempts"] == 0 and o.c_attempts == 0                          # C11
@@ -353,7 +390,7 @@ def test_nudge_once_then_proceed(env):
 
 # ── thorough ────────────────────────────────────────────────────────────────────────────
 
-@row("KEEP")   # the brief's '/3' hard-code flips under C14
+@row("KEEP")   # the brief numbers against m since S8 (C14; on full m == 3, so unchanged here)
 def test_thorough_pass_1_and_2_of_3_full(env):
     env.session(depth="thorough", tools_called=["kali"])
     o1 = env.run()
@@ -445,7 +482,7 @@ def test_standard_full_wall_phase_b_coverage_family(env):
                       "UNDER-REGISTERED ENDPOINTS"]
 
 
-@row("KEEP")   # ordering of EMPTY AI / UNDER-REGISTERED / FINDINGS NOT MAPPED flips under C13
+@row("C13")   # FLIPPED at S8 (C13): S0 showed NO POC FILES (EMPTY AI defaulted to 5, lost the tie)
 def test_condensed_one_at_a_time(env):
     env.session(profile="medium", phase="coverage", tools_called=["nmap", "garak"])
     env.findings(findings=[high(poc_files=[])], diagrams=())
@@ -453,7 +490,7 @@ def test_condensed_one_at_a_time(env):
     o = env.run()
     assert o.outcome == "blocked"
     assert o.out.startswith("complete BLOCKED — 3 blockers remain; fixing them ONE AT A TIME")
-    assert o.tags == ["NO POC FILES"]                 # EMPTY AI (default 5) loses the tie
+    assert o.tags == ["EMPTY AI COVERAGE MATRIX"]     # priority 2 now outranks NO POC FILES (5)
     assert o.c_last == 3
 
 
@@ -571,6 +608,10 @@ def test_idle_keep_working_loop_on_empty_matrix_codebase_only(env):
     outs = [env.run() for _ in range(4)]
     assert [o.outcome for o in outs] == ["keep_working"] * 4
     assert all(o.hirs == [] for o in outs)
+    # C10a (S8): the reply names the operator's real escape (not 'advances the phase')
+    assert all(o.out.count("the operator can complete the scan from the dashboard") == 1
+               for o in outs)
+    assert "operator completes the scan from the dashboard" in outs[0].out
 
 
 # ── finalize / hold ─────────────────────────────────────────────────────────────────────
@@ -598,7 +639,8 @@ def test_attended_hold_signoff_cycle(env, monkeypatch):
     assert [s.split(" — ")[0] for s in o1.hirs[0][1]] == ["COMPLETE", "KEEP_GOING"]
     assert o1.doc["status"] == "intervention_required"
     o2 = env.run()                                   # paused: idempotent, no second HIR
-    assert o2.outcome == "hold" and o2.hirs == []
+    assert o2.outcome == "paused" and o2.hirs == []  # C6 (S0: 'hold' re-rendered, no HIR)
+    assert "HIR_COMPLETION_SIGNOFF" in o2.out
     scan_session.resolve_intervention("KEEP_GOING — resume")
     o3 = env.run()
     assert o3.outcome == "hold" and [h[0] for h in o3.hirs] == ["HIR_COMPLETION_SIGNOFF"]
@@ -617,12 +659,14 @@ def test_benchmark_never_held(env, monkeypatch):
 
 # ── gating rules ────────────────────────────────────────────────────────────────────────
 
-@row("KEEP")   # the operator-only discharge label lands under C9
+@row("KEEP")   # the operator-only discharge label landed at S8 (C9)
 def test_operator_gated_phase_a_blocks_with_nothing_owed(env):
     env.session(operator_gated=True)
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["PHASE A NOT COMPLETE"]
     assert "nothing blocking is owed" in o.out
+    assert "Operator-only discharge: this blocker clears only when the operator advances the " \
+           "phase" in o.out                                                         # C9
     assert o.doc["scan_phase"] == "exploit" and o.doc["phase_advice"] == "coverage"
 
 
@@ -658,8 +702,8 @@ def test_a_to_c_in_one_call_before_the_blockers(env):
 
 # ── steering / notes / dispatcher ───────────────────────────────────────────────────────
 
-@row("C14")
-def test_keep_working_steering_marks_only_the_first(env):
+@row("C14")   # FLIPPED at S8 (C14): S0 listed both directives but marked only the first
+def test_keep_working_steering_marks_every_listed_directive(env):
     from core import steering as steering_mod
     env.session(profile="medium", skill_history=[])
     env.steer("first", trigger="QA", code="RESUME_TESTING")
@@ -667,8 +711,7 @@ def test_keep_working_steering_marks_only_the_first(env):
     o = env.run()
     assert o.outcome == "keep_working"
     assert "PENDING HUMAN INSTRUCTIONS" in o.out and "first" in o.out and "second" in o.out
-    pending = [d.message for d in steering_mod.steering_queue.get_pending()]
-    assert pending == ["second"]
+    assert steering_mod.steering_queue.get_pending() == []
 
 
 @row("KEEP")
@@ -683,20 +726,20 @@ def test_blocked_steering_marks_all(env):
     assert steering_mod.steering_queue.get_pending() == []
 
 
-@row("C15")
-def test_notes_are_ignored(env):
-    """S5 threads ``notes`` from the dispatcher into _do_complete / run(); the lifecycle notes stay
-    the default text until C15."""
+@row("C15")   # FLIPPED at S8 (C15): S0 ignored the notes (the default text was recorded)
+def test_notes_are_honoured(env):
+    """The dispatcher threads ``notes`` into _do_complete / run(); a finalize records them."""
     import inspect
     assert list(inspect.signature(cmod._do_complete).parameters) == ["notes"]
     env.session()
     out = cmod._do_complete("operator notes")
     assert classify(out) == "finalize"
-    assert env.completes[0]["notes"].startswith("autonomous completion")
+    assert env.completes[0]["notes"] == "operator notes"
+    assert scan_session.get()["notes"] == "operator notes"
 
 
-@row("C12")
-async def test_dispatcher_autocloses_before_the_terminal_check(env, monkeypatch):
+@row("C12")   # FLIPPED at S8 (C12): S0 ran the autoclose (a cell write) on the finished scan
+async def test_dispatcher_does_not_autoclose_a_finished_scan(env, monkeypatch):
     calls = []
 
     async def fake_autoclose():
@@ -705,4 +748,4 @@ async def test_dispatcher_autocloses_before_the_terminal_check(env, monkeypatch)
     env.session(status="complete")
     out = await st._dispatch_async_action("complete", {"notes": "operator notes"})
     assert out.startswith("SCAN IS OVER")
-    assert calls == ["complete"]           # ran on a finished scan
+    assert calls == []                     # no autoclose on a finished scan

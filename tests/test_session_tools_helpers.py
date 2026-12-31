@@ -35,6 +35,16 @@ from mcp_server.session_tools import (
 # _has_ctf_flag
 # ---------------------------------------------------------------------------
 
+def _mark_terminal() -> dict:
+    """A fake lifecycle.complete must still RECORD the terminal transition: complete() re-reads the
+    status afterwards and refuses to claim a completion that did not happen (C2b)."""
+    import core.session as _ss
+    cur = _ss.get()
+    if cur:
+        cur["status"] = "complete"
+    return cur or {}
+
+
 def test_has_ctf_flag_empty_data_returns_false():
     assert _has_ctf_flag({}) is False
 
@@ -1174,7 +1184,7 @@ class TestDoComplete:
         monkeypatch.setattr(
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
-                notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or {})
+                notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or _mark_terminal())
         _saturate(monkeypatch)
         _collect_returns(monkeypatch)
         with patch("mcp_server.session_tools._effective_tools", return_value=set()):
@@ -1287,7 +1297,7 @@ class TestDoComplete:
         monkeypatch.setattr(
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
-                quality_gate=quality_gate, stop_reason=stop_reason) or {})
+                quality_gate=quality_gate, stop_reason=stop_reason) or _mark_terminal())
         _saturate(monkeypatch)
         out = _do_complete()
         assert "SCAN COMPLETE" in out

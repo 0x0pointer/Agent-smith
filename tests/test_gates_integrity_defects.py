@@ -234,8 +234,13 @@ def test_title_embedded_keyword_does_not_reorder(blocker):
     ("PENDING LEADS: 1", 6),
     ("NO SPIDER: httpx", 7),
     ("NO DIAGRAM: call", 8),
-    ("⛔ ITERATION GATE: Pass 1/3 done", 9),
-    ("⛔ WHITEBOX ITERATION GATE: Analysis pass 1/3 done", 9),
+    # C13: ranked with their families (they defaulted to 5 and tied NO POC FILES) …
+    ("EMPTY AI COVERAGE MATRIX: garak/transform", 2),
+    ("UNDER-REGISTERED ENDPOINTS: 1 write endpoint(s)", 3),
+    ("FINDINGS NOT MAPPED TO MATRIX: 2", 4),
+    # … and the dead ITERATION GATE entries are gone (no kind emits them): the default 5
+    ("⛔ ITERATION GATE: Pass 1/3 done", 5),
+    ("⛔ WHITEBOX ITERATION GATE: Analysis pass 1/3 done", 5),
 ])
 def test_every_blocker_family_keeps_its_priority(blocker, pri):
     assert st._blocker_priority(blocker) == pri
