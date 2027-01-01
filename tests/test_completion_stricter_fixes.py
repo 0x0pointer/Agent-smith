@@ -323,6 +323,42 @@ def test_c1_post_floor_climbs_the_same_ladder(monkeypatch, bench, outcome):
         assert v.hir.code == "HIR_FORCE_COMPLETE" and v.counters.force_pending
 
 
+def test_c7_operator_gated_benchmark_parks_instead_of_terminating(monkeypatch):
+    """C7 regression: an operator-gated benchmark run HAS an operator — they advance the phases
+    from the dashboard — so at the ladder top it must escalate and PARK on the force-complete
+    HIR, never self-terminate. Only a truly-unattended benchmark run (nothing advances its
+    phases) falls through to terminate_partial."""
+    _flag(monkeypatch, "thorough_collects", True)
+    _blocks(monkeypatch, "poc_missing")
+    c = C.Counters(passes=3, attempts=3)
+
+    unattended = C.Policy(thorough=True, min_passes=3, benchmark=True)
+    v1 = C.decide(_inputs(policy=unattended, counters=c))
+    assert v1.outcome == "terminate_partial" and v1.finalize == C.TERMINATE_PARTIAL
+    assert v1.hir is None
+
+    gated = C.Policy(thorough=True, min_passes=3, benchmark=True, operator_gated=True)
+    v2 = C.decide(_inputs(policy=gated, counters=c))
+    assert v2.outcome == "escalate" and v2.finalize is None
+    assert v2.hir.code == "HIR_FORCE_COMPLETE" and v2.counters.force_pending
+
+
+def test_c7_operator_gated_benchmark_idle_streak_parks(monkeypatch):
+    """The C10b idle escalation is the other C7 site: an operator-gated benchmark run that goes
+    idle escalates and parks for its operator rather than terminating."""
+    _flag(monkeypatch, "idle_escalate", True)
+    _blocks(monkeypatch)
+    base = dict(readiness=OWED, work_mark=9,
+                counters=C.Counters(idle=C.IDLE_MAX, stall_mark=9))
+
+    unattended = C.decide(_inputs(policy=C.Policy(benchmark=True, enforce_coverage=False), **base))
+    assert unattended.outcome == "terminate_partial" and unattended.hir is None
+
+    gated = C.decide(_inputs(
+        policy=C.Policy(benchmark=True, operator_gated=True, enforce_coverage=False), **base))
+    assert gated.outcome == "escalate" and gated.hir is not None
+
+
 def test_c1_condensed_refund_applies_to_thorough(monkeypatch):
     _flag(monkeypatch, "thorough_collects", True)
     _blocks(monkeypatch, "poc_missing")
@@ -529,8 +565,8 @@ def test_s11_sweep_production_flags_hold_the_invariants(seed, monkeypatch):
         assert v.blockers and v.counters is not None
         for b in v.blockers:
             assert b.discharged_by.strip() and b.operator_path.strip()
-    if v.outcome == "escalate" and policy.benchmark:
-        pytest.fail("a benchmark run never waits on a human")
+    if v.outcome == "escalate" and policy.benchmark and not policy.operator_gated:
+        pytest.fail("a truly-unattended benchmark run never waits on a human (C7)")
     if v.outcome == "keep_working" and mark:      # an unknown mark leaves the streak alone
         assert v.counters.idle < C.IDLE_MAX
     text = R.render_text(v)

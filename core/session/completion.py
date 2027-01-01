@@ -689,6 +689,19 @@ FINALIZE_SIGNOFF = ("passed", "operator_signoff")
 # C7: a benchmark run at the top of the ladder ends instead of waiting on an operator who is not
 # there; lifecycle.complete maps quality_gate 'failed' to incomplete_with_unresolved_blockers.
 TERMINATE_PARTIAL = ("failed", "benchmark_unresolved_blockers")
+
+
+def _c7_terminates(policy: "Policy") -> bool:
+    """Whether C7 ends a benchmark run at the ladder top instead of raising an HIR.
+
+    Only a TRULY unattended run self-terminates. An operator-gated run HAS an operator — they
+    advance the phases A->B->C from the dashboard — so its force-complete / idle HIR is something
+    a human will answer; it must park on the HIR and wait, exactly like an attended run, never
+    self-terminate. Gating C7 on ``not operator_gated`` keeps the "no one will answer" premise
+    honest: terminate only when nothing advances the phases either.
+    """
+    return (policy.benchmark and not policy.operator_gated
+            and FIX_FLAGS.get("benchmark_terminate", False))
 # C8: the canonical documented skip reasons (CLAUDE.md coverage 'skipped' reason=) — a skipped
 # cell carrying one is an explicit, evidenced gap, not an unevidenced skip.
 SKIP_REASONS: frozenset = frozenset({"agent_policy_block", "operator_declined", "out_of_scope",
@@ -817,8 +830,9 @@ def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy
         counters = counters.replace(idle=0)        # C10b: a blocking verdict ends an idle streak
     n = counters.attempts if attempts is None else attempts
     if n >= policy.max_attempts:
-        if policy.benchmark and FIX_FLAGS.get("benchmark_terminate"):
-            # C7: nobody answers a benchmark run's HIR — end it, honestly 'failed'.
+        if _c7_terminates(policy):
+            # C7: nobody answers a truly-unattended benchmark run's HIR — end it, honestly
+            # 'failed'. An operator-gated run falls through to escalate and parks for its operator.
             return Verdict("terminate_partial", blockers=blockers, finalize=TERMINATE_PARTIAL,
                            counters=counters, effects=effects, degraded=degraded,
                            policy=policy, readiness=readiness)
@@ -974,7 +988,7 @@ def _keep_working(inp: CompletionInputs, directive: Directive, counters: Counter
         if idle >= IDLE_MAX:
             blk = (_stalled_blocker(inp.readiness),)
             done = counters.replace(idle=0)        # an answered escalation restarts the streak
-            if pol.benchmark and FIX_FLAGS.get("benchmark_terminate"):
+            if _c7_terminates(pol):
                 return Verdict("terminate_partial", blockers=blk, finalize=TERMINATE_PARTIAL,
                                counters=done, effects=frozenset(), degraded=degraded,
                                policy=pol, readiness=inp.readiness)
