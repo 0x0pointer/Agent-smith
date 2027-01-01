@@ -78,6 +78,9 @@ def _chains_from_cred_leaks(g: m.Graph, findings: list) -> list[dict]:
                                          key=lambda s: _SEV_RANK.get(s, 0)),
                 "rationale": f"'{lk.label}' leaks credential material on the same host as "
                              f"'{other.label}' — chain the leak into authenticated access.",
+                "kind": "cred_reuse",
+                "leaker_id": lk.id.split(":", 1)[1],
+                "target_id": other.id.split(":", 1)[1],
                 "finding_ids": [lk.id.split(":", 1)[1], other.id.split(":", 1)[1]],
                 "_score": _sev(lk) + _sev(other),
             })

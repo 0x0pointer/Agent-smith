@@ -390,6 +390,8 @@ def bridge_key(b: Mapping) -> str:
     if b.get("kind") == "primitive_unblock":
         return (f"bridge:primitive_unblock:{str(b.get('provider_id', ''))}>"
                 f"{str(b.get('blocked_id', ''))}")
+    if b.get("kind") == "cred_reuse":
+        return f"bridge:cred_reuse:{str(b.get('leaker_id', ''))}>{str(b.get('target_id', ''))}"
     fids = [str(x) for x in (b.get("finding_ids") or []) if x]
     return f"bridge:lateral_pivot:{'>'.join(fids)}"
 
@@ -405,6 +407,9 @@ def _bridge_obligations(fd: dict, bridges) -> list[Obligation]:
             ev = [Evidence("provider", pid, True), Evidence("blocked", bid, True)]
             if b.get("primitive"):
                 ev.append(Evidence("primitive", str(b.get("primitive")), True))
+        elif kind == "cred_reuse":
+            lid, tid = str(b.get("leaker_id", "")), str(b.get("target_id", ""))
+            ev = [Evidence("leaker", lid, True), Evidence("target", tid, True)]
         else:   # lateral_pivot
             fids = [str(x) for x in (b.get("finding_ids") or []) if x]
             ev = [Evidence("finding", x, True) for x in fids]

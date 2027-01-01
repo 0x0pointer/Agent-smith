@@ -125,6 +125,20 @@ class TestPerKind:
         assert o.key == "bridge:lateral_pivot:p>b"
         assert rd.Evidence("host", "10.0.0.9", True) in o.evidence
 
+    def test_cred_reuse_bridge_key_and_evidence(self):
+        lk, tg = _f("lk", "Secrets leak", "high"), _f("tg", "Admin API", "critical")
+        cr = {"kind": "cred_reuse", "leaker_id": "lk", "target_id": "tg",
+              "finding_ids": ["lk", "tg"]}
+        r = rd.assess(snap(findings=[lk, tg], bridges=[cr]))
+        (o,) = [x for x in r.owed() if x.kind == "bridge_open"]
+        assert o.phase == ph.EXPLOIT and o.key == "bridge:cred_reuse:lk>tg"
+        assert rd.Evidence("leaker", "lk", True) in o.evidence
+        assert rd.Evidence("target", "tg", True) in o.evidence
+        # proving the leak->auth->target chain (both ends) discharges it
+        chained = rd.assess(snap(findings=[lk, tg], bridges=[cr], chains=[
+            {"steps": [{"from_finding_id": "lk", "to_finding_id": "tg"}]}]))
+        assert not chained.owed()
+
     def test_coverage_empty_and_open(self):
         s = _sess_doc(scan_phase="coverage")
         r = rd.assess(snap(s, matrix={"matrix": []}))

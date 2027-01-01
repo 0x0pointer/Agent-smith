@@ -465,6 +465,28 @@ def bridge_items(findings_data: dict, bridges=None) -> list[dict]:
                     or _pursued(findings.get(fids[0], {}) or {}, chain_fids)):
                 continue
             out.append(b)
+        elif kind == "cred_reuse":
+            # A finding that LEAKS credential material + another confirmed finding on the SAME
+            # host (_chains_from_cred_leaks): "leak the creds, authenticate, then reach the
+            # second bug" — the cred chain main proves and a breadth-first model skips. Obligate
+            # it only when the TARGET is a significant surface (high/critical) so it never grinds
+            # on trivia. Discharged when a FILED chain covers BOTH ends (the leak->auth->target
+            # chain is proven), OR the reuse is written off with a documented dead-end lead on
+            # either end — NOT merely by the target being pursued via some other route: the teeth
+            # are "prove THIS cred chain, or say why it's a dead-end", never by silence.
+            lid, tid = b.get("leaker_id", ""), b.get("target_id", "")
+            tgt = findings.get(tid, {}) or {}
+            if not _real(lid) or not _real(tid):
+                continue
+            if tgt.get("severity") not in ("high", "critical"):
+                continue
+            covered = lid in chain_fids and tid in chain_fids
+            dismissed = any(l.get("status") in ("done", "dismissed")
+                            for f in (findings.get(lid, {}) or {}, tgt)
+                            for l in _lead_dicts(f))
+            if covered or dismissed:
+                continue
+            out.append(b)
     return out
 
 

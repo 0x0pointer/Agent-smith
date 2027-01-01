@@ -520,3 +520,65 @@ class TestOpenBridgesWedgeCure:
                             "title": "SQLi to OS command execution", "description": ""}],
               "chains": []}
         assert ph.depth_saturated(sess, fd) is True
+
+
+class TestCredReuseBridge:
+    """cred_reuse bridges (a credential-LEAK finding + a confirmed same-host finding) are
+    obligated like the other bridges: prove the leak->authenticate->target chain, or dismiss it
+    with a documented dead-end. Only a HIGH/CRITICAL target is obligated (high-confidence), and
+    the target being pursued via some OTHER route does NOT discharge it — the teeth are 'prove
+    THIS cred chain, or say why not', the chaining discipline a breadth-first model skips."""
+
+    def _patch(self, monkeypatch, bridges):
+        import core.graph as g
+        monkeypatch.setattr(g, "build_graph", lambda *a, **k: object())
+        monkeypatch.setattr(g, "candidate_chains", lambda graph: bridges)
+
+    def _b(self, leaker="lk", target="tg"):
+        return {"kind": "cred_reuse", "leaker_id": leaker, "target_id": target,
+                "finding_ids": [leaker, target]}
+
+    def _fd(self, target_sev="critical", target_extra=None, leaker_extra=None, chains=None):
+        lk = {"id": "lk", "severity": "high", "title": "Secrets leak in /debug",
+              "description": "", "status": "confirmed"}
+        lk.update(leaker_extra or {})
+        tg = {"id": "tg", "severity": target_sev, "title": "Admin API",
+              "description": "", "status": "confirmed"}
+        tg.update(target_extra or {})
+        return {"findings": [lk, tg], "chains": chains or []}
+
+    def test_real_unproven_cred_chain_counts(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(self._fd()) == 1
+
+    def test_low_sev_target_not_obligated(self, monkeypatch):
+        # high-confidence only: a leaked cred into a low-sev surface never wedges the phase.
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(self._fd(target_sev="low")) == 0
+        assert ph.open_bridges(self._fd(target_sev="medium")) == 0
+
+    def test_filed_chain_over_both_ends_discharges(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "lk", "to_finding_id": "tg"}]}])
+        assert ph.open_bridges(fd) == 0
+
+    def test_dismissed_lead_on_either_end_discharges(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(
+            self._fd(leaker_extra={"escalation_leads": [{"status": "dismissed"}]})) == 0
+        assert ph.open_bridges(
+            self._fd(target_extra={"escalation_leads": [{"status": "done"}]})) == 0
+
+    def test_target_pursued_elsewhere_does_NOT_discharge(self, monkeypatch):
+        # the teeth: the target sits in a DIFFERENT filed chain (not with the leaker), so the
+        # leak->auth->target chain is still unproven → the obligation stands.
+        self._patch(monkeypatch, [self._b()])
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "other", "to_finding_id": "tg"}]}])
+        assert ph.open_bridges(fd) == 1
+
+    def test_phantom_or_false_positive_end_not_counted(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(
+            self._fd(leaker_extra={"status": "false_positive"})) == 0
+        self._patch(monkeypatch, [self._b(target="ghost")])
+        assert ph.open_bridges(self._fd()) == 0
