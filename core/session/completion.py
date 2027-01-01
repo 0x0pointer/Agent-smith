@@ -70,6 +70,9 @@ FIX_FLAGS: dict[str, bool] = {
     "pass_requires_work": True,    # C2  a thorough pass is credited only after recorded work
     "thorough_collects": True,     # C1  thorough at/after the floor sees the quality gates
     "idle_escalate": True,         # C10b progress-less keep_working streaks escalate
+    "idle_cycles_gated": True,     # C16 an operator-gated run CYCLES its phase on an idle streak
+                                   # instead of escalating to a force-complete HIR (the operator
+                                   # advances A->B->C; it must keep hunting until they do)
     "degraded_holds": True,        # a completion check that raised (or an unreadable input it
                                    # needs) never lets the scan finalize / hold as saturated
 }
@@ -526,6 +529,8 @@ class Directive:
     whitebox: bool = False
     advisory: tuple[Blocker, ...] = ()    # collected blockers shown below the floor (not gating)
     pass_credited: bool = True            # C2: False when this call credited no thorough pass
+    operator_gated: bool = False          # C16: phases advance only on operator action, never on
+                                          # saturation — the directive must say so and keep cycling
 
 
 @dataclass(frozen=True)
@@ -702,6 +707,18 @@ def _c7_terminates(policy: "Policy") -> bool:
     """
     return (policy.benchmark and not policy.operator_gated
             and FIX_FLAGS.get("benchmark_terminate", False))
+
+
+def _idle_cycles_phase(policy: "Policy") -> bool:
+    """C16: whether an idle keep_working streak keeps CYCLING the phase instead of escalating to a
+    force-complete HIR (C10b). True for an operator-gated run: its phases advance ONLY when the
+    operator says so, so a saturated phase is not a dead end to park on — the agent must keep
+    working it (re-sweep, deepen, chain, re-probe promoted hosts) until the operator advances. An
+    idle HIR would only freeze a danger run that should keep hunting; the PHASE NOT COMPLETE
+    obligation already tells the operator to advance. A non-gated run still escalates (C10b), so a
+    truly unattended agent spinning on an undischargeable blocker still surfaces.
+    """
+    return bool(FIX_FLAGS.get("idle_cycles_gated", False) and policy.operator_gated)
 # C8: the canonical documented skip reasons (CLAUDE.md coverage 'skipped' reason=) — a skipped
 # cell carrying one is an explicit, evidenced gap, not an unevidenced skip.
 SKIP_REASONS: frozenset = frozenset({"agent_policy_block", "operator_declined", "out_of_scope",
@@ -917,7 +934,8 @@ def _pending_cells(matrix: Mapping | None) -> int:
 def _directive(inp: CompletionInputs, thorough_pass: tuple[int, int] | None = None) -> Directive:
     return Directive(phase=inp.readiness.phase, readiness=inp.readiness,
                      pending_cells=_pending_cells(inp.matrix), thorough_pass=thorough_pass,
-                     whitebox=bool(inp.whitebox))
+                     whitebox=bool(inp.whitebox),
+                     operator_gated=bool(inp.policy.operator_gated))
 
 
 def _finish(inp: CompletionInputs, *, held: Counters, done: Counters, effects: frozenset,
@@ -985,7 +1003,11 @@ def _keep_working(inp: CompletionInputs, directive: Directive, counters: Counter
     if FIX_FLAGS.get("idle_escalate") and inp.work_mark:
         idle = counters.idle + 1 if inp.work_mark == counters.stall_mark else 0
         counters = counters.replace(idle=idle, stall_mark=inp.work_mark)
-        if idle >= IDLE_MAX:
+        if idle >= IDLE_MAX and _idle_cycles_phase(pol):
+            # C16: operator-gated — CYCLE the phase instead of parking on a force-complete HIR.
+            # Reset the streak so the run keeps working (and keep_working never carries idle>=MAX).
+            counters = counters.replace(idle=0)
+        elif idle >= IDLE_MAX:
             blk = (_stalled_blocker(inp.readiness),)
             done = counters.replace(idle=0)        # an answered escalation restarts the streak
             if _c7_terminates(pol):

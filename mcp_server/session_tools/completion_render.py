@@ -299,21 +299,36 @@ def thorough_pass_text(i: int, m: int, whitebox: bool, credited: bool = True) ->
     )
 
 
-def keep_working_text(r, phase: str, pending_cells: int) -> str:
+def keep_working_text(r, phase: str, pending_cells: int, operator_gated: bool = False) -> str:
     """The 'SCAN NOT YET COMPLETE' directive for ``phase``: what the phase still owes (rendered
     from the readiness obligations — fenced evidence, no method) plus, in B and C, the residue an
     earlier phase left behind (F7); prescriptive hints are a separate OPTIONAL block."""
     from core.session import phases as _phases
     from .recovery_build import (_SUGGESTED_HEADING, _exploit_hunt_call, _owed_block,
                                  _residue_block, _synthesis_call)
-    header = (
-        "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
-        "Phases AUTO-ADVANCE A→B→C on genuine saturation of the current phase (the operator can also "
-        "advance early from the dashboard, or with a typed 'advance to phase B' / 'complete' steer). "
-        "A complete() call never forces a phase advance; do NOT stop or hand off; keep "
-        "doing the current phase's work — it advances on its own once this phase is genuinely drained. "
-        f"Current phase: {_phases.phase_label(phase)}."
-    )
+    if operator_gated:
+        # C16: phases are OPERATOR-GATED — they do NOT auto-advance. Telling the agent they
+        # auto-advance on saturation made it drain the phase, wait for a move that never came, and
+        # idle on complete(). State the truth: keep CYCLING this phase until the operator advances.
+        header = (
+            "SCAN NOT YET COMPLETE — keep testing the current phase. Phases are OPERATOR-GATED: "
+            "they do NOT auto-advance. Only the operator advances A→B→C from the dashboard (or with "
+            "a typed 'advance to phase B' / 'complete' steer). A complete() call never moves the "
+            "phase, and you must NOT stop, hand off, or idle on complete() waiting for an advance. "
+            "Even once this phase's tracked obligations read drained, KEEP CYCLING it — re-run "
+            "coverage sweeps, deepen every confirmed finding into a proven exploit chain, re-probe "
+            "promoted internal hosts through the foothold, and hunt surface not yet in the matrix — "
+            f"until the operator advances you. Current phase: {_phases.phase_label(phase)}."
+        )
+    else:
+        header = (
+            "SCAN NOT YET COMPLETE — there is still work owed in the current phase; keep testing. "
+            "Phases AUTO-ADVANCE A→B→C on genuine saturation of the current phase (the operator can also "
+            "advance early from the dashboard, or with a typed 'advance to phase B' / 'complete' steer). "
+            "A complete() call never forces a phase advance; do NOT stop or hand off; keep "
+            "doing the current phase's work — it advances on its own once this phase is genuinely drained. "
+            f"Current phase: {_phases.phase_label(phase)}."
+        )
     # The ADVISORY uncovered per-instance surface (non-blocking). Fail-soft.
     try:
         from core.session import surface_ledger as _ledger
@@ -353,10 +368,15 @@ def keep_working_text(r, phase: str, pending_cells: int) -> str:
             "report(action='coverage', data={type:'auto_crosscutting'}), then next_batch/bulk_tested.")
     lines.append("  • Adjudicate each high/critical finding, then go DEEPER — chain confirmed findings "
                  "to maximum impact and re-test at escalating aggression.")
-    lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
-                 "(the operator can also advance early from the dashboard). Once all three phases are "
-                 "saturated an operator-attended run HOLDS for the operator's dashboard sign-off (it "
-                 "never self-marks complete); a fully-autonomous run self-completes.")
+    if operator_gated:
+        lines.append("Keep going — phases are OPERATOR-GATED, so this does NOT auto-advance to "
+                     "synthesis on saturation; keep cycling coverage until the operator advances "
+                     "you from the dashboard.")
+    else:
+        lines.append("Keep going — the scan AUTO-ADVANCES to synthesis once coverage is genuinely drained "
+                     "(the operator can also advance early from the dashboard). Once all three phases are "
+                     "saturated an operator-attended run HOLDS for the operator's dashboard sign-off (it "
+                     "never self-marks complete); a fully-autonomous run self-completes.")
     return "\n".join(lines)
 
 
@@ -510,7 +530,7 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return thorough_pass_text(d.thorough_pass[0], d.thorough_pass[1], d.whitebox,
                                   d.pass_credited) + \
             thorough_advisory_text(d) + "\n\n" + OPERATOR_ESCAPE_LINE + advisory_text(v)
-    text = keep_working_text(d.readiness, d.phase, d.pending_cells) + "\n\n" + \
+    text = keep_working_text(d.readiness, d.phase, d.pending_cells, d.operator_gated) + "\n\n" + \
         OPERATOR_ESCAPE_LINE + advisory_text(v)
     if "steer" in v.effects:
         text += keep_working_steer(steering)

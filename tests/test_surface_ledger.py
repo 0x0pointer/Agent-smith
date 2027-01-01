@@ -67,6 +67,22 @@ def test_untracked_skill_is_ignored(monkeypatch):
     assert ledger.pending("pentester") == []
 
 
+def test_attribute_covered_skips_deep_pivot_host_unit(monkeypatch):
+    """A promoted internal host must NOT be credited covered just because a tool fired against it
+    while a host-unit skill (network-assess) was active — deep-pivot host coverage is gated on a
+    GENUINE reach (record_host_scanned). Without this, Phase A false-saturates with hosts that
+    were only NAMED by a (direct, timed-out) scan, draining the deep-pivot obligation unscanned."""
+    host = "postgres-svc.vuln-bank-db.svc.cluster.local"
+    monkeypatch.setattr(session, "_current", _running(skill="network-assess"))
+    ledger.record_discovered("network-assess", host)
+    # a tool firing against the host while network-assess is active must NOT cover it
+    ledger.attribute_covered("nmap", host)
+    assert host in ledger.host_scan_pending()
+    # only a genuine reach (record_host_scanned) clears the deep-pivot obligation
+    ledger.record_host_scanned(host, True)
+    assert host not in ledger.host_scan_pending()
+
+
 def test_no_session_is_safe(monkeypatch):
     monkeypatch.setattr(session, "_current", None)
     # No crash, empty results.
@@ -131,6 +147,23 @@ async def test_discovered_from_cve_finding(monkeypatch, findings_file):
 # ── 3. covered-attribution via add_tool_called (the gates.py hook) ───────────────
 
 def test_covered_attribution_exact_match(monkeypatch):
+    """Non-host units are covered by the exact-match tool-attribution path."""
+    monkeypatch.setattr(session, "_current", _running(
+        skill="ai-redteam",
+        skill_history=[{"skill": "ai-redteam", "worked": False}],
+        surface_coverage={"ai-redteam": {
+            "unit": "ai_endpoint", "discovered": ["/a/chat", "/b/chat"], "covered": []}},
+    ))
+
+    session.add_tool_called("redteam", "http://t.example/a/chat")
+
+    assert "/a/chat" not in ledger.pending("ai-redteam")   # covered
+    assert "/b/chat" in ledger.pending("ai-redteam")       # untouched
+
+
+def test_host_unit_tool_firing_is_reach_gated(monkeypatch):
+    """A HOST-unit (deep-pivot) skill is NOT covered by a tool merely firing against the host —
+    host coverage is reach-gated (record_host_scanned), so Phase A can't false-saturate."""
     monkeypatch.setattr(session, "_current", _running(
         skill="post-exploit",
         skill_history=[{"skill": "post-exploit", "worked": False}],
@@ -140,8 +173,8 @@ def test_covered_attribution_exact_match(monkeypatch):
 
     session.add_tool_called("nmap", "10.0.0.7")
 
-    assert "10.0.0.7" not in ledger.pending("post-exploit")   # covered
-    assert "10.0.0.8" in ledger.pending("post-exploit")       # untouched
+    assert "10.0.0.7" in ledger.pending("post-exploit")   # NOT covered by a tool firing
+    assert "10.0.0.8" in ledger.pending("post-exploit")
 
 
 def test_covered_attribution_url_path_for_ai(monkeypatch):

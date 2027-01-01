@@ -66,6 +66,27 @@ def test_extract_metadata_and_cluster_hosts():
     assert any("cluster.local" in h for h in hosts)
 
 
+def test_extract_no_escaped_newline_glue():
+    """A JSON-encoded tool blob renders newlines as the two chars backslash+n; the host regex used
+    to glue the 'n' onto the next host ('...local\\nredis...' -> 'nredis...'). Normalising the
+    escape first keeps the real host and drops the phantom."""
+    import json
+    blob = json.dumps({"out": "vuln-bank-db.svc.cluster.local\nredis.vuln-bank-db.svc.cluster.local"})
+    hosts = netextract.extract_internal_hosts(blob)
+    assert "redis.vuln-bank-db.svc.cluster.local" in hosts
+    assert "nredis.vuln-bank-db.svc.cluster.local" not in hosts
+
+
+def test_extract_drops_bare_dns_suffixes():
+    """The <label>.<suffix> regex also matches when the 'label' is itself a suffix token, promoting
+    the bare search-domain 'svc.cluster.local' as if it were a host. It is never a scannable host."""
+    hosts = netextract.extract_internal_hosts(
+        "search svc.cluster.local cluster.local ; real redis.vuln-bank-db.svc.cluster.local")
+    assert "svc.cluster.local" not in hosts
+    assert "cluster.local" not in hosts
+    assert "redis.vuln-bank-db.svc.cluster.local" in hosts
+
+
 def test_looks_like_ip():
     assert netextract.looks_like_ip("10.150.0.158")
     assert not netextract.looks_like_ip("kubernetes.default.svc.cluster.local")

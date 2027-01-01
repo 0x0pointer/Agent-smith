@@ -343,17 +343,35 @@ def test_c7_operator_gated_benchmark_parks_instead_of_terminating(monkeypatch):
     assert v2.hir.code == "HIR_FORCE_COMPLETE" and v2.counters.force_pending
 
 
-def test_c7_operator_gated_benchmark_idle_streak_parks(monkeypatch):
-    """The C10b idle escalation is the other C7 site: an operator-gated benchmark run that goes
-    idle escalates and parks for its operator rather than terminating."""
+def test_c16_operator_gated_idle_cycles_phase_not_parks(monkeypatch):
+    """C16: an operator-gated run that goes idle must keep CYCLING its phase (keep_working), NOT
+    escalate to a force-complete HIR — its phases advance only on operator action, so a saturated
+    phase is something to keep hunting, never a wall to park on. A non-gated benchmark run still
+    escalates/terminates on the idle streak (C10b/C7 preserved)."""
     _flag(monkeypatch, "idle_escalate", True)
+    _flag(monkeypatch, "idle_cycles_gated", True)
     _blocks(monkeypatch)
     base = dict(readiness=OWED, work_mark=9,
                 counters=C.Counters(idle=C.IDLE_MAX, stall_mark=9))
 
+    # non-gated benchmark: idle streak still self-terminates (C7)
     unattended = C.decide(_inputs(policy=C.Policy(benchmark=True, enforce_coverage=False), **base))
     assert unattended.outcome == "terminate_partial" and unattended.hir is None
 
+    # operator-gated: cycles the phase instead of parking
+    gated = C.decide(_inputs(
+        policy=C.Policy(benchmark=True, operator_gated=True, enforce_coverage=False), **base))
+    assert gated.outcome == "keep_working" and gated.hir is None
+    assert gated.directive is not None and gated.directive.operator_gated is True
+
+
+def test_c16_flag_off_operator_gated_idle_still_parks(monkeypatch):
+    """Flag off: C16 is disabled and an operator-gated idle streak escalates/parks as before (C7)."""
+    _flag(monkeypatch, "idle_escalate", True)
+    _flag(monkeypatch, "idle_cycles_gated", False)
+    _blocks(monkeypatch)
+    base = dict(readiness=OWED, work_mark=9,
+                counters=C.Counters(idle=C.IDLE_MAX, stall_mark=9))
     gated = C.decide(_inputs(
         policy=C.Policy(benchmark=True, operator_gated=True, enforce_coverage=False), **base))
     assert gated.outcome == "escalate" and gated.hir is not None

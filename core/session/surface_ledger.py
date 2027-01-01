@@ -400,6 +400,14 @@ def attribute_covered(tool_name: str = "", target: str = "") -> None:
         active = _sess._current.get("skill")
         if active not in SKILL_UNITS:
             return
+        # Deep-pivot HOST coverage is gated on a GENUINE per-host reach (``record_host_scanned``,
+        # fed by the reach verdicts / the pivot tool), NEVER on "a tool fired against this host
+        # while a host-unit skill was active". Crediting a promoted internal host here let Phase A
+        # saturate with hosts that were only NAMED by a (direct, timed-out) scan — including
+        # extraction-artefact hosts that can never be reached — draining the deep-pivot obligation
+        # without a real pivot. Leave host-unit crediting to ``record_host_scanned``.
+        if active in HOST_UNIT_SKILLS or SKILL_UNITS.get(active) == "host":
+            return
         e = (_sess._current.get("surface_coverage") or {}).get(active)
         if not isinstance(e, dict):
             return

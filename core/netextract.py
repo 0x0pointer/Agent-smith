@@ -24,6 +24,21 @@ _INTERNAL_NAME_RE = re.compile(
     r"(?<![\w.-])[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*"
     r"\.(?:svc\.cluster\.local|cluster\.local|internal|consul)\.?(?![\w.-])", re.I)
 
+# Tool output is often a JSON-encoded blob where a newline/tab is the TWO characters backslash+n
+# (or t/r/f/v), not a real control char. The `<label>.<suffix>` regex then matches across the
+# escape, gluing the escape letter onto the next host ("…local\nredis…" → "nredis…"). Normalise
+# these escape sequences to a space before extraction so host boundaries are clean.
+_ESCAPE_WS_RE = re.compile(r"\\[nrtfv]")
+
+# Bare DNS SEARCH-suffixes the `<label>.<suffix>` regex also matches when the "label" is itself a
+# suffix token (svc.cluster.local, cluster.local, default.svc.cluster.local). These are search
+# domains / namespace suffixes, never a scannable host — a real service always has a service label
+# in front (``<svc>.svc.cluster.local``). Dropped after extraction.
+_BARE_DNS_SUFFIXES = frozenset({
+    "svc.cluster.local", "cluster.local", "svc.cluster", "cluster.local.",
+    "default.svc.cluster.local", "svc", "local", "cluster",
+})
+
 _META_HOSTS = ("metadata.google.internal", "169.254.169.254", "169.254.170.2",
                "kubernetes.default.svc.cluster.local", "kubernetes.default.svc",
                "kubernetes.default")
@@ -235,6 +250,7 @@ def extract_internal_hosts(text: str) -> set[str]:
     """
     if not text:
         return set()
+    text = _ESCAPE_WS_RE.sub(" ", text)
     low = text.lower()
     out: set = set()
     for mo in _IP_RE.finditer(text):
@@ -248,7 +264,7 @@ def extract_internal_hosts(text: str) -> set[str]:
     out |= {mh for mh in metas if not any(mh != o and mh in o for o in metas)}
     # Drop the scanner's own container/gateway infra (Docker bridge + Desktop vpnkit) — it's
     # reachable only because the scanner is containerized, never a pivot target.
-    return {h for h in out if not _scanner_infra_host(h)}
+    return {h for h in out if not _scanner_infra_host(h) and h not in _BARE_DNS_SUFFIXES}
 
 
 def looks_like_ip(host: str) -> bool:
