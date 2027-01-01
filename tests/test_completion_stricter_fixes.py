@@ -323,12 +323,15 @@ def test_c1_post_floor_climbs_the_same_ladder(monkeypatch, bench, outcome):
         assert v.hir.code == "HIR_FORCE_COMPLETE" and v.counters.force_pending
 
 
-def test_c7_operator_gated_benchmark_parks_instead_of_terminating(monkeypatch):
-    """C7 regression: an operator-gated benchmark run HAS an operator — they advance the phases
-    from the dashboard — so at the ladder top it must escalate and PARK on the force-complete
-    HIR, never self-terminate. Only a truly-unattended benchmark run (nothing advances its
-    phases) falls through to terminate_partial."""
+def test_c16_operator_gated_benchmark_cycles_at_ladder_top_not_parks(monkeypatch):
+    """C16 (supersedes the old C7-park contract): an operator-gated benchmark run must CYCLE at
+    the ladder top — stay on the 'blocked' rung and keep hunting Phase A until the operator
+    advances A->B->C — never escalate to a force-complete HIR and park. The quality-gate ladder
+    reads ``counters.attempts``, so the cycling verdict resets it to 0 (no climb back to the top)
+    and must NOT arm ``force_pending`` (no HIR is raised). Only a truly-unattended benchmark run
+    (nothing advances its phases) still falls through to terminate_partial (C7 preserved)."""
     _flag(monkeypatch, "thorough_collects", True)
+    _flag(monkeypatch, "idle_cycles_gated", True)
     _blocks(monkeypatch, "poc_missing")
     c = C.Counters(passes=3, attempts=3)
 
@@ -339,8 +342,39 @@ def test_c7_operator_gated_benchmark_parks_instead_of_terminating(monkeypatch):
 
     gated = C.Policy(thorough=True, min_passes=3, benchmark=True, operator_gated=True)
     v2 = C.decide(_inputs(policy=gated, counters=c))
-    assert v2.outcome == "escalate" and v2.finalize is None
-    assert v2.hir.code == "HIR_FORCE_COMPLETE" and v2.counters.force_pending
+    assert v2.outcome == "blocked" and v2.finalize is None
+    assert v2.hir is None and not v2.counters.force_pending
+    assert v2.counters.attempts == 0                      # read counter reset -> cycles forever
+
+
+def test_c16_wall_gated_cycles_not_parks(monkeypatch):
+    """C16 door 3: the deep-pivot WALL is an independent road into the SAME ladder on its own
+    ``wall_attempts`` budget. Under operator-gating it must cycle too — 'blocked', no HIR, with
+    only ``wall_attempts`` reset (the quality-gate ``attempts`` is the wrong counter to zero on
+    this path and must be left alone). A non-gated benchmark run still terminates/escalates."""
+    _flag(monkeypatch, "deep_pivot_counts", True)
+    _flag(monkeypatch, "idle_cycles_gated", True)
+    pol = C.Policy(deep_pivot=True, benchmark=True, operator_gated=True)
+    c = C.Counters(attempts=2, wall_attempts=3, wall_fingerprint=_wall_fp("10.0.0.5"))
+    v = C.precheck(_pre(policy=pol, counters=c, deep_pivot_pending=_hosts("10.0.0.5")))
+    assert v.outcome == "blocked" and v.hir is None
+    assert [b.kind for b in v.blockers] == ["deep_pivot"]
+    assert v.counters.wall_attempts == 0                  # wall budget reset -> cycles
+    assert v.counters.attempts == 2                       # quality-gate counter untouched
+    assert not v.counters.force_pending
+
+
+def test_c16_flag_off_gated_ladder_still_parks(monkeypatch):
+    """Flag off: C16 is disabled, so an operator-gated run at the ladder top escalates and parks
+    on the force-complete HIR exactly as before (old C7 contract)."""
+    _flag(monkeypatch, "thorough_collects", True)
+    _flag(monkeypatch, "idle_cycles_gated", False)
+    _blocks(monkeypatch, "poc_missing")
+    c = C.Counters(passes=3, attempts=3)
+    gated = C.Policy(thorough=True, min_passes=3, benchmark=True, operator_gated=True)
+    v = C.decide(_inputs(policy=gated, counters=c))
+    assert v.outcome == "escalate" and v.hir.code == "HIR_FORCE_COMPLETE"
+    assert v.counters.force_pending
 
 
 def test_c16_operator_gated_idle_cycles_phase_not_parks(monkeypatch):

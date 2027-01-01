@@ -846,10 +846,22 @@ def _ladder(blockers: tuple[Blocker, ...], *, counters: Counters, policy: Policy
     if FIX_FLAGS.get("idle_escalate"):
         counters = counters.replace(idle=0)        # C10b: a blocking verdict ends an idle streak
     n = counters.attempts if attempts is None else attempts
+    if _idle_cycles_phase(policy):
+        # C16 (door 2 & 3): an operator-gated run NEVER parks on the ladder. It stays on the
+        # 'blocked' rung and keeps cycling Phase A until the operator advances A->B->C. This one
+        # gate covers EVERY caller that funnels here: the quality-gate ladder (_collected, on
+        # counters.attempts) AND the deep-pivot wall (precheck, on its own wall_attempts). Reset
+        # only the counter THIS caller reads, so it can't climb back to the escalation threshold
+        # on the next complete(). No force_pending: no HIR is raised, so the epoch-reset fallback
+        # must stay disarmed. 'blocked' (not keep_working): _ladder has no directive in scope and
+        # a keep_working without one is invariant-illegal (and would be swallowed on the wall path).
+        reset = {"attempts": 0} if attempts is None else {"wall_attempts": 0}
+        return Verdict("blocked", blockers=blockers, counters=counters.replace(**reset),
+                       effects=effects, degraded=degraded, policy=policy, readiness=readiness)
     if n >= policy.max_attempts:
         if _c7_terminates(policy):
             # C7: nobody answers a truly-unattended benchmark run's HIR — end it, honestly
-            # 'failed'. An operator-gated run falls through to escalate and parks for its operator.
+            # 'failed'. (An operator-gated run never reaches here: it is caught above and cycles.)
             return Verdict("terminate_partial", blockers=blockers, finalize=TERMINATE_PARTIAL,
                            counters=counters, effects=effects, degraded=degraded,
                            policy=policy, readiness=readiness)
