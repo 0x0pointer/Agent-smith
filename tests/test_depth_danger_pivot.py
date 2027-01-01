@@ -420,6 +420,20 @@ def test_resume_restores_surface_coverage(danger_session):
     assert ledger.host_scan_pending() == ["10.20.20.2"]        # obligation restored (1 still owed)
 
 
+def test_context_mode_keeps_prior_hosts_pending_not_skipped(danger_session):
+    """import_prior mode='context' promises 'nothing skipped'. A prior host's 'covered'/'unreachable'
+    must NOT be restored for a HOST unit — host_scan_pending() subtracts them, so restoring them
+    would silently discharge the deep-pivot obligation and skip re-scanning that host. Only
+    'discovered' is carried, keeping every prior internal host PENDING (resume mode still trust-skips)."""
+    from mcp_server.report_tools.coverage import _restore_prior_surface_coverage
+    prior = {"surface_coverage": {"network-assess": {
+        "unit": "host", "discovered": ["10.20.20.1", "10.20.20.2"],
+        "covered": ["10.20.20.1"], "unreachable": []}}}
+    n = _restore_prior_surface_coverage(prior, [], mode="context")
+    assert n == 2                                               # only the 2 discovered carried
+    assert set(ledger.host_scan_pending()) == {"10.20.20.1", "10.20.20.2"}  # nothing skipped
+
+
 def test_host_scanned_reached_covers_network_assess_only(danger_session):
     """Host-coverage honesty gate: a bare port-scan REACH credits network-assess (recon done) but
     NOT post-exploit / lateral-movement / reverse-shell — a port-scan is not a shell/pivot/cred-reuse,

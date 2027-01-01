@@ -101,6 +101,52 @@ def test_start_adopts_control_plane_seed(monkeypatch, tmp_path):
     assert out["limits"] == {"max_cost_usd": None, "max_time_minutes": None, "max_tool_calls": 0}
 
 
+def test_start_recovers_operator_gated_on_restart_without_seed(monkeypatch, tmp_path):
+    """Worker RESTART: the control-plane seed is consumed on the first start() (control_plane_seed
+    popped), so a second start() for the same run finds NO adoptable seed. operator_gated must
+    still be recovered from the prior persisted doc of the SAME run_id — otherwise a gated run
+    silently reverts to auto-advance on restart and every gated completion fix no-ops."""
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setenv("SMITH_RUN_ID", "run-restart")
+    monkeypatch.setenv("SMITH_WORKDIR", str(tmp_path))
+    import core.session as sess
+    from core import db as _db
+
+    live = seed_session_doc("run-restart", "http://t.example", "danger",
+                            workdir=str(tmp_path), status="running", operator_gated=True)
+    live.pop("control_plane_seed", None)                       # already adopted → a live doc
+    repo = _db.get_repository()
+    repo.create_run("run-restart", live, str(tmp_path))
+    repo.save_snapshot("run-restart", "session", live)
+    monkeypatch.setattr(sess, "_current", None)
+
+    out = sess.start("http://t.example", depth="danger")       # the worker's restart start()
+
+    assert out["operator_gated"] is True                       # gating recovered across restart
+
+
+def test_start_does_not_carry_operator_gated_from_another_run(monkeypatch, tmp_path):
+    """The restart recovery keys on run_id: a genuinely NEW run (new run_id) must NOT inherit a
+    prior run's gating, even on the same target — else an ungated scan would silently become gated."""
+    _configure_db(monkeypatch, tmp_path)
+    monkeypatch.setenv("SMITH_RUN_ID", "run-fresh")
+    monkeypatch.setenv("SMITH_WORKDIR", str(tmp_path))
+    import core.session as sess
+    from core import db as _db
+
+    other = seed_session_doc("run-OLD", "http://t.example", "danger",
+                             workdir=str(tmp_path), status="running", operator_gated=True)
+    other.pop("control_plane_seed", None)
+    repo = _db.get_repository()
+    repo.create_run("run-OLD", other, str(tmp_path))
+    repo.save_snapshot("run-OLD", "session", other)
+    monkeypatch.setattr(sess, "_current", None)
+
+    out = sess.start("http://t.example", depth="danger")
+
+    assert not out.get("operator_gated")                       # new run_id → no inherited gating
+
+
 def test_start_keeps_explicit_source_instance_over_control_plane_seed(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
     monkeypatch.setenv("SMITH_RUN_ID", "run-adopt")

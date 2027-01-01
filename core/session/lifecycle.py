@@ -210,6 +210,14 @@ def start(
     _seed = _adoptable_control_plane_seed(target)
     if _seed:
         _adopt_seed_into_current(_seed)
+    else:
+        # No adoptable seed, but this may be a worker RESTART of an already-seeded run
+        # (the seed is consumed — control_plane_seed popped — on the first start()). The
+        # fresh literal above does not carry operator_gated, so without this the flag would
+        # silently revert to auto-advance on restart and every gated completion fix no-ops.
+        # Recover it from the prior persisted doc of the SAME run_id only (a genuinely new
+        # run has a new run_id, so this can never wrongly gate a fresh scan).
+        _carry_operator_gated_across_restart()
     # Operator-provided reverse-shell listener (SMITH_LHOST="host[:port]") — a routable attacker
     # endpoint the target can call back to. Stored as a known asset so /reverse-shell uses a REAL
     # LHOST instead of a placeholder; when unset, the skill falls back to the OOB collaborator as
@@ -486,6 +494,35 @@ def _adopt_seed_into_current(seed: dict) -> None:
     if cur.get("source_instance") is None and seed.get("source_instance") is not None:
         cur["source_instance"] = seed["source_instance"]
     cur.pop("control_plane_seed", None)   # the seed has been adopted; it is a live doc now
+
+
+def _carry_operator_gated_across_restart() -> None:
+    """Preserve ``operator_gated`` across a worker restart when the control-plane seed has
+    already been consumed.
+
+    ``operator_gated`` is per-run intent the control plane sets once, carried into the live
+    doc by ``_adopt_seed_into_current`` on the FIRST ``start()``. That adoption pops
+    ``control_plane_seed``, so a second ``start()`` (a worker restart / doc rebuild for the
+    same run) finds no adoptable seed and the freshly built literal omits the flag —
+    silently reverting a gated run to auto-advance and no-opping every gated completion path.
+
+    Recover it from the prior persisted doc of the SAME ``run_id`` only. A genuinely new run
+    carries a new ``run_id`` (from ``run_context``), so this can never wrongly gate a fresh
+    scan of the same target. Fail-soft: any error leaves the flag untouched (default False).
+    """
+    cur = _sess._current
+    if not isinstance(cur, dict) or cur.get("operator_gated"):
+        return
+    try:
+        if not run_context.multi_run_mode():
+            return
+        rid = run_context.run_id()
+        prior = _load_db_session() or _load_session_file()
+        if isinstance(prior, dict) and str(prior.get("run_id") or "") == rid \
+                and prior.get("operator_gated"):
+            cur["operator_gated"] = True
+    except Exception:
+        return
 
 
 def _force_load_from_disk() -> dict | None:

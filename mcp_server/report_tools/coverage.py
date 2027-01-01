@@ -334,16 +334,24 @@ def _merge_prior_assets(prior: dict, notes: list) -> int:
     return merged
 
 
-def _restore_prior_surface_coverage(prior: dict, notes: list) -> int:
+def _restore_prior_surface_coverage(prior: dict, notes: list, mode: str = "resume") -> int:
     """Restore the prior store's per-instance surface ledger (deep-pivot network-assess host
     coverage, AI endpoints, etc.) into the live session, set-union per skill, so a resumed
     scan CONTINUES the pivot obligation instead of silently dropping every prior-discovered
-    internal host (the blocker reads host_scan_pending() off this). Fail-soft."""
+    internal host (the blocker reads host_scan_pending() off this). Fail-soft.
+
+    Mode-aware for HOST units: host_scan_pending() subtracts covered|unreachable from
+    discovered, so restoring a prior host's 'covered'/'unreachable' DRAINS the deep-pivot
+    obligation for that host. In ``mode='resume'`` that is the intended trust-skip of an
+    unchanged target. In ``mode='context'`` the contract is "nothing skipped" — so for host
+    units we carry only 'discovered', keeping every prior internal host PENDING (obligation
+    loaded as context, re-scanned this run) instead of silently skipping it."""
     sc = prior.get("surface_coverage") or {}
     if not sc:
         return 0
     try:
         import core.session as _sess
+        from core.session.surface_ledger import HOST_UNIT_SKILLS, SKILL_UNITS
         if not _sess._current:
             return 0
         live = _sess._current.setdefault("surface_coverage", {})
@@ -354,7 +362,11 @@ def _restore_prior_surface_coverage(prior: dict, notes: list) -> int:
             le = live.setdefault(skill, {"unit": e.get("unit"), "discovered": [], "covered": []})
             if e.get("unit") and not le.get("unit"):
                 le["unit"] = e["unit"]
-            for key in ("discovered", "covered", "unreachable"):
+            host_unit = (e.get("unit") == "host" or skill in HOST_UNIT_SKILLS
+                         or SKILL_UNITS.get(skill) == "host")
+            keys = ("discovered",) if (host_unit and mode != "resume") \
+                else ("discovered", "covered", "unreachable")
+            for key in keys:
                 cur = le.setdefault(key, [])
                 for v in (e.get(key) or []):
                     if v not in cur:
@@ -509,7 +521,7 @@ async def _do_coverage_import_prior(data, cov: Any) -> str:
 
     notes: list[str] = []
     merged = _merge_prior_assets(prior, notes)
-    restored_sc = _restore_prior_surface_coverage(prior, notes)
+    restored_sc = _restore_prior_surface_coverage(prior, notes, mode)
     if restored_sc:
         notes.append(f"restored {restored_sc} prior surface-coverage instance(s) — "
                      "deep-pivot obligation carried forward (resumed scan continues the pivot)")
