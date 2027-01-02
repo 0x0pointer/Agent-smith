@@ -71,10 +71,9 @@ def test_inject_pending_gates_lets_model_finish_recon_first():
     model finish its current recon/mapping step — not an insistent 'invoke NOW,
     before any other action, do not defer' that yanks it mid-recon."""
     required = []
-    gate = {"id": "auth_coverage", "required_skills": ["credential-audit"],
+    gate = {"id": "auth_coverage", "required_skills": ["credential-audit"], "status": "pending",
             "trigger": "auth endpoint /login"}
-    with patch("core.session.pending_gates", return_value=[gate]), \
-         patch("core.session.get", return_value={"skill_history": []}):
+    with patch("core.session.get", return_value={"skill_history": [], "gates": [gate]}):
         planner._inject_pending_gates(required)
     assert len(required) == 1
     msg = required[0].lower()
@@ -87,21 +86,24 @@ def test_inject_pending_gates_lets_model_finish_recon_first():
     assert "do not defer" not in msg
 
 
-def test_inject_pending_gates_skips_already_invoked_skill():
-    required = []
-    gate = {"id": "auth_coverage", "required_skills": ["credential-audit"], "trigger": "auth"}
-    with patch("core.session.pending_gates", return_value=[gate]), \
-         patch("core.session.get", return_value={"skill_history": [{"skill": "credential-audit"}]}):
-        planner._inject_pending_gates(required)
-    assert required == []   # skill already chained → no directive
+def test_inject_pending_gates_uses_the_completion_bar():
+    """A skill that did its work is no longer named; one that was merely invoked still is, exactly
+    as completion would say."""
+    gate = {"id": "auth_coverage", "required_skills": ["credential-audit"], "trigger": "auth", "status": "pending"}
+    for worked, named in ((True, 0), (False, 1)):
+        required = []
+        history = [{"skill": "credential-audit", "worked": worked}]
+        with patch("core.session.get", return_value={"skill_history": history, "gates": [gate]}), \
+             patch("core.session.gates.skill_worked_in", return_value=worked):
+            planner._inject_pending_gates(required)
+        assert len(required) == named
 
 
 def test_cve_gate_no_longer_points_at_local_kb():
     required = []
-    gate = {"id": "analyze_cve", "required_skills": ["analyze-cve"],
+    gate = {"id": "analyze_cve", "required_skills": ["analyze-cve"], "status": "pending",
             "trigger": "CVE identified: CVE-2023-25577"}
-    with patch("core.session.pending_gates", return_value=[gate]), \
-         patch("core.session.get", return_value={"skill_history": []}):
+    with patch("core.session.get", return_value={"skill_history": [], "gates": [gate]}):
         planner._inject_pending_gates(required)
     assert len(required) == 1
     assert "analyze-cve" in required[0]

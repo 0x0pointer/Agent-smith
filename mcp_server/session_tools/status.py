@@ -4,6 +4,7 @@ import json
 from core import cost as cost_tracker
 from core import findings as findings_store
 from core import session as scan_session
+from core.session.readiness import owed_gates
 
 import mcp_server.session_tools as _st
 from .blocker_response import _pending_steer_block
@@ -116,16 +117,9 @@ def _build_status_base(
             ),
         }
 
-    unsatisfied = _st.scan_session.pending_gates()
-    if unsatisfied:
-        result["pending_gates"] = [
-            {
-                "gate_id": g["id"],
-                "trigger": g["trigger"],
-                "missing_skills": sorted(set(g["required_skills"]) - set(g.get("satisfied_skills", []))),
-            }
-            for g in unsatisfied
-        ]
+    owed = owed_gates(current)
+    if owed:
+        result["pending_gates"] = owed
     if current.get("skill") and current.get("status") == "running":
         step = current.get("current_step", "")
         step_msg = f" Resume at step: {step}." if step else ""

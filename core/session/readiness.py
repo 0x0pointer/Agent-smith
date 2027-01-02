@@ -243,6 +243,20 @@ def owed_skills_by_gate(r: Readiness, *, include_deferred: bool = False,
     return {gid: sorted(skills) for gid, skills in out.items()}
 
 
+def owed_gates(sess: dict | None = None) -> list[dict]:
+    """The skill-chain gates that still owe work, as ``{gate_id, trigger, missing_skills}``: what
+    status, the recovery brief and the planner name. Same bar as completion (a skill counts once it
+    did its work, not when it was merely invoked). Deferred gates are left out."""
+    if sess is None:
+        import core.session as _sess
+        sess = _sess.get() or {}
+    r = Readiness(phase=_ph.current_phase(sess), enforce_deep=True,
+                  obligations=tuple(_skill_obligations(sess, _ph.enforce_deep_safe())))
+    owed = owed_skills_by_gate(r)
+    return [{"gate_id": g.get("id", ""), "trigger": g.get("trigger", ""), "missing_skills": owed[g.get("id", "")]}
+            for g in sess.get("gates", []) or [] if isinstance(g, dict) and owed.get(g.get("id", ""))]
+
+
 # ── inputs ───────────────────────────────────────────────────────────────────────────────
 
 def snapshot() -> Snapshot:

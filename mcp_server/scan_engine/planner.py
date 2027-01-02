@@ -53,25 +53,13 @@ def _inject_pending_gates(required: list[str]) -> None:
     """
     try:
         from core import session as scan_session
-        pending_gates = scan_session.pending_gates()
-        if not pending_gates:
-            return
-        satisfied_skills = {
-            e["skill"] for e in (scan_session.get() or {}).get("skill_history", [])
-        }
-        for gate in pending_gates:
-            missing = [
-                s for s in gate.get("required_skills", [])
-                if s not in satisfied_skills
-            ]
-            if not missing:
-                continue
-            trigger = gate.get("trigger", "")
-            for skill in missing:
+        from core.session.readiness import owed_gates
+        for gate in owed_gates(scan_session.get() or {}):
+            for skill in gate["missing_skills"]:
                 required.insert(0, (
-                    f"CHAIN REQUIRED (before completion): /{skill} — gate '{gate['id']}' triggered by {_fence(trigger)}. "
+                    f"CHAIN REQUIRED (before completion): /{skill} — gate '{gate['gate_id']}' triggered by {_fence(gate['trigger'])}. "
                     f"Finish your current recon/mapping step first if you're mid-task, then chain it: "
-                    f"session(action='set_skill', options={{skill: '{skill}', reason: 'gate {gate['id']}'}}) then Skill('{skill}'). "
+                    f"session(action='set_skill', options={{skill: '{skill}', reason: 'gate {gate['gate_id']}'}}) then Skill('{skill}'). "
                     "Don't leave it unaddressed — this gate blocks completion."
                 ))
             # Inject at most one gate per response to avoid context flooding.
@@ -153,13 +141,9 @@ def _graph_bridge_steer(g) -> list[str]:
     QA fires): a ready-made chain the model otherwise never self-assembles. Own
     fail-soft so a graph error here never costs the other steers."""
     try:
-        from core.graph import candidate_chains
-        try:
-            from mcp_server.report_tools.diagrams import _proven_chain_fids
-            proven = _proven_chain_fids()
-        except Exception:
-            proven = None
-        bridges = [c for c in candidate_chains(g, proven) if c.get("kind") == "primitive_unblock"]
+        from core import findings as _findings
+        from core.session.phases import proposable_chains
+        bridges = [c for c in proposable_chains(_findings._load(), g) if c.get("kind") == "primitive_unblock"]
         if not bridges:
             return []
         b = bridges[0]

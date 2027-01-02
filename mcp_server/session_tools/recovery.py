@@ -5,6 +5,7 @@ from core.run_status import FINISHED
 from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
+from core.session.readiness import owed_gates
 
 from .recovery_build import (
     _build_recovery_result,
@@ -211,14 +212,7 @@ def _do_recovery():
     integrity_warnings = _check_coverage_integrity(cov.get("matrix", []), tools_run)
 
     # Pending gates
-    unsatisfied_gates = [
-        {
-            "gate_id": g["id"],
-            "trigger": g["trigger"],
-            "missing_skills": sorted(set(g["required_skills"]) - set(g.get("satisfied_skills", []))),
-        }
-        for g in scan_session.pending_gates()
-    ]
+    unsatisfied_gates = owed_gates(scan_session.get() or current)
 
     # Profile-aware: limit cells shown in recovery for small models
     from mcp_server.scan_engine.budget import get_profile

@@ -288,18 +288,15 @@ def test_build_status_base_no_warning_when_matrix_has_cells():
 def test_build_status_base_pending_gates_included():
     with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
-            mock_sess.pending_gates.return_value = [
-                {"id": "g1", "trigger": "api", "required_skills": ["api-security"], "satisfied_skills": []}
-            ]
             result = _build_status_base(
-                current={"target": "x", "depth": "recon", "status": "running"},
+                current={"target": "x", "depth": "recon", "status": "running", "gates": [
+                    {"id": "g1", "trigger": "api", "required_skills": ["api-security"], "status": "pending"}]},
                 summary={"est_cost_usd": 0, "tool_calls_total": 0},
                 remaining={},
                 cov=_make_cov(),
                 data={"findings": [], "diagrams": []},
             )
-    assert "pending_gates" in result
-    assert result["pending_gates"][0]["gate_id"] == "g1"
+    assert result["pending_gates"] == [{"gate_id": "g1", "trigger": "api", "missing_skills": ["api-security"]}]
 
 
 def test_build_status_base_recovery_hint_when_skill_running():

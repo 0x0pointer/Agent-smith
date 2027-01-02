@@ -255,7 +255,7 @@ def test_composition_alert_carries_bridge_refs(monkeypatch):
     monkeypatch.setattr(graph, "build_graph", lambda: None)
     monkeypatch.setattr(graph, "candidate_chains", lambda g: [bridge])
     monkeypatch.setattr(checks_depth._qa, "_has_pending_directives", lambda: True)
-    alert = checks_depth._check_composition_obligation({"findings": [], "chains": []})
+    alert = checks_depth._check_composition_obligation({"findings": [{"id": "F-9"}, {"id": "F-10"}], "chains": []})
     assert alert["refs"] == [bridge_key(bridge), "F-10"]
     assert bridge_key(bridge) == "bridge:primitive_unblock:F-9>F-10"
 

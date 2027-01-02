@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 
+import core.graph as cg
 import core.session as _sess
 import core.session.gates as gates
 import core.session.phases as ph
@@ -123,3 +124,32 @@ def test_skill_worked_wraps_skill_worked_in_over_globals(monkeypatch):
     assert gates.skill_worked("web-exploit") is gates.skill_worked_in("web-exploit", s, None, True)
     monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
     assert gates.skill_worked("web-exploit") is True
+
+
+# ── phases.proposable_chains ─────────────────────────────────────────────────────────────
+
+def _suggestions(monkeypatch, findings, chains=(), **kw):
+    lead = {"kind": "escalation", "finding_ids": ["A"]}
+    ghost = {"kind": "escalation", "finding_ids": ["gone"]}
+    bridge = {"kind": "primitive_unblock", "provider_id": "B", "blocked_id": "A", "finding_ids": ["B", "A"]}
+    monkeypatch.setattr(cg, "candidate_chains", lambda g, proven: [lead, ghost, bridge])
+    fd = {"findings": findings, "chains": list(chains)}
+    return [c["finding_ids"] for c in ph.proposable_chains(fd, object(), **kw)]
+
+
+def test_proposals_need_real_findings_and_open_bridges(monkeypatch):
+    a, b = {"id": "A", "severity": "high"}, {"id": "B", "severity": "high"}
+    assert _suggestions(monkeypatch, [a, b]) == [["A"], ["B", "A"]]
+    assert _suggestions(monkeypatch, [a, {**b, "status": "false_positive"}]) == [["A"]]
+    dismissed = {**a, "escalation_leads": [{"lead": "x", "status": "dismissed"}]}
+    assert ["B", "A"] not in _suggestions(monkeypatch, [dismissed, b])
+
+
+def test_owed_gates_use_the_completion_bar(monkeypatch):
+    from core.session import gates, readiness
+    gate = {"id": "g", "trigger": "t", "required_skills": ["x", "y"], "satisfied_skills": ["y"], "status": "pending"}
+    monkeypatch.setattr(gates, "skill_worked_in", lambda *a: False)
+    assert readiness.owed_gates({"gates": [gate]}) == [{"gate_id": "g", "trigger": "t", "missing_skills": ["x"]}]
+    assert readiness.owed_gates({"gates": [gate], "deferred_gates": ["g"]}) == []
+    monkeypatch.setattr(gates, "skill_worked_in", lambda *a: True)
+    assert readiness.owed_gates({"gates": [gate]}) == []

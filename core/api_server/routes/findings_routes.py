@@ -245,8 +245,9 @@ async def api_graph(request: Request) -> JSONResponse:
              "candidate_chains": [], "ranked_findings": [], "next_targets": []}
     try:
         from core import session as scan_session
-        from core.graph import build_graph, candidate_chains, next_targets, rank_findings, render_view
+        from core.graph import build_graph, next_targets, rank_findings, render_view
         from core.graph import model as gm
+        from core.session.phases import proposable_chains
         _state = getattr(request, "state", None)
         run_id = getattr(_state, "run_id", None) if _state is not None else None
         if run_id:
@@ -261,6 +262,7 @@ async def api_graph(request: Request) -> JSONResponse:
         else:
             if scan_session.get() is None:
                 scan_session.load_from_disk()
+            fnd_snap = _api._read_json(_api._FINDINGS_FILE) or {}
             g = build_graph()
         qp = request.query_params
         show_untested = qp.get("show_untested") in ("1", "true", "yes")
@@ -269,8 +271,7 @@ async def api_graph(request: Request) -> JSONResponse:
         # Worklist semantics: "Proposed kill-chains" and "Deepen next" should DRAIN to
         # empty as work is proven — mirroring "next_targets", which empties when 0 cells
         # pend. Subtract chains already proven & filed via report(action='chain').
-        proven = _proven_fids()
-        cands = candidate_chains(g, proven)
+        cands = proposable_chains(fnd_snap, g, chained=_fids_from_proven_titles(fnd_snap.get("findings", [])))
         # "Deepen next" = findings still in UNPROVEN work: source of an open candidate
         # chain, or carrying a pending escalation lead. Everything worked → empty.
         open_fids = {fid for c in cands for fid in (c.get("finding_ids") or [])}
@@ -323,26 +324,6 @@ _PROVEN_CHAIN_TITLE = ("proven chain", "exploit chain proven", "full exploit cha
                        "chain proven")
 
 
-def _step_fids(step: dict) -> set:
-    """The non-sentinel from/to finding-ids of a single chain step."""
-    out: set = set()
-    for k in ("from_finding_id", "to_finding_id"):
-        v = step.get(k)
-        if v and v != "auto":
-            out.add(v)
-    return out
-
-
-def _fids_from_chain_steps(chains: list) -> set:
-    """Finding-ids referenced by any chain step's from/to (the formal findings.json
-    'chains'), excluding the 'auto' sentinel."""
-    out: set = set()
-    for ch in chains or []:
-        for s in ch.get("steps", []) or []:
-            out |= _step_fids(s)
-    return out
-
-
 def _fids_from_proven_titles(findings: list) -> set:
     """Finding-ids whose own title reads as a proven-chain narrative."""
     out: set = set()
@@ -350,21 +331,6 @@ def _fids_from_proven_titles(findings: list) -> set:
         title = (f.get("title") or "").lower()
         if f.get("id") and any(mk in title for mk in _PROVEN_CHAIN_TITLE):
             out.add(f["id"])
-    return out
-
-
-def _proven_fids() -> set:
-    """The flat set of finding-ids already worked into a proven chain — from the formal
-    findings.json 'chains' (steps → from/to_finding_id) AND from findings whose own title
-    reads as a proven chain. A candidate chain all of whose findings are in this set is
-    already done and drops off the worklist panel."""
-    out: set = set()
-    try:
-        data = _api._read_json(_api._FINDINGS_FILE)
-        out |= _fids_from_chain_steps(data.get("chains", []))
-        out |= _fids_from_proven_titles(data.get("findings", []))
-    except Exception:
-        pass
     return out
 
 

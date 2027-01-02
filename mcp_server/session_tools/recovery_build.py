@@ -112,9 +112,10 @@ def _build_recovery_result(
     # the model chains findings without being asked — the "system gets smarter as
     # it learns" behavior. Top 3, fenced. Fail-soft (never break recovery).
     try:
-        from core.graph import build_graph, candidate_chains, rank_findings
+        from core.graph import build_graph, rank_findings
+        from core.session.phases import proposable_chains
         _g = build_graph()
-        chains = candidate_chains(_g)
+        chains = proposable_chains(data, _g)
         if chains:
             result["candidate_chains"] = [
                 {"steps": [_fence(s) for s in c["steps"]],

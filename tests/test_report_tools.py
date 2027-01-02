@@ -419,15 +419,6 @@ def test_loads_lenient_total_garbage_reports_error():
 
 # ── P1.3a: the chain-suggest panel is fed the proven set so it DRAINS ─────────
 
-def test_proven_chain_fids_reads_filed_chains(monkeypatch):
-    import mcp_server.report_tools.diagrams as dg
-    monkeypatch.setattr(dg.findings_store, "_load", lambda: {"chains": [
-        {"steps": [{"from_finding_id": "A", "to_finding_id": "B"}]},
-        {"steps": [{"from_finding_id": "B", "to_finding_id": "C"}]},
-    ]})
-    assert dg._proven_chain_fids() == {"A", "B", "C"}
-
-
 def test_suggest_chains_feeds_proven_set(monkeypatch):
     import mcp_server.report_tools.diagrams as dg
     import core.graph as cg

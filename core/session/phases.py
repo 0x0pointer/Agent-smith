@@ -414,6 +414,30 @@ def bridge_items(findings_data: dict, bridges=None) -> list[dict]:
     return out
 
 
+_BRIDGE_KINDS = ("primitive_unblock", "lateral_pivot", "cred_reuse")
+
+
+def proposable_chains(findings_data: dict, g=None, *, chained=()) -> list[dict]:
+    """The candidate chains worth SUGGESTING: every finding in them is real, and a bridge among them
+    is still open by the rule that obliges it. Everything that proposes a chain (recovery brief,
+    planner, suggest panel, dashboard) reads this, so none revives a dismissed or false-positive
+    finding. ``chained`` adds finding ids the caller knows were already worked into a chain.
+    Raises on a graph error, like ``bridge_items``."""
+    import core.graph as _g
+    done = _chain_fids(findings_data) | set(chained)
+    cands = [c for c in _g.candidate_chains(_g.build_graph() if g is None else g, done) if isinstance(c, dict)]
+    findings = {f.get("id"): f for f in findings_data.get("findings", []) or [] if isinstance(f, dict)}
+    open_now = {id(b) for b in bridge_items(findings_data, cands)}
+
+    def _worth(c: dict) -> bool:
+        ends = [findings.get(x) for x in c.get("finding_ids") or [] if x]
+        if any(f is None or f.get("status", "confirmed") == "false_positive" for f in ends):
+            return False
+        return c.get("kind") not in _BRIDGE_KINDS or id(c) in open_now
+
+    return [c for c in cands if _worth(c)]
+
+
 def open_bridges(findings_data: dict) -> int:
     """Count of UNATTEMPTED compositional bridges (see bridge_items). Fail-soft → 0 (never blocks
     a transition on a graph error)."""
