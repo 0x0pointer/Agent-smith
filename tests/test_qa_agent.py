@@ -639,19 +639,6 @@ async def test_cycle_skips_when_quick_log_is_empty(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cycle_skips_when_no_new_alerts_flag_off(tmp_path, monkeypatch):
-    """C5 flag off (the S0 behaviour): an alert-free cycle writes nothing."""
-    from core.session import completion as C
-    monkeypatch.setitem(C.FIX_FLAGS, "qa_fresh", False)
-    qa_state = _setup_cycle_files(tmp_path, monkeypatch)
-    monkeypatch.setattr(core.quick_log, "quick_log",
-                        _mock_ql(entries=[_tool_entry(offset_min=2)]))
-    daemon = QADaemon()
-    await daemon._cycle()
-    assert not qa_state.exists()
-
-
-@pytest.mark.asyncio
 async def test_cycle_with_no_alerts_writes_the_empty_state(tmp_path, monkeypatch):
     """C5: an alert-free cycle RECORDS it — {alerts: [], updated_at} — so the completion gate
     reads a fresh, empty QA state instead of a missing / stale one."""
@@ -853,28 +840,6 @@ async def test_cycle_handles_corrupt_qa_state_gracefully(tmp_path, monkeypatch):
     await daemon._cycle()
     data = json.loads(qa_state.read_text())
     assert len(data["history"]) == 1
-
-
-@pytest.mark.asyncio
-async def test_cycle_skips_write_when_alerts_unchanged_flag_off(tmp_path, monkeypatch):
-    """C5 flag off (the S0 behaviour, B5): a cycle with no alerts leaves the previous cycle's
-    blocking alert on disk untouched."""
-    from core.session import completion as C
-    monkeypatch.setitem(C.FIX_FLAGS, "qa_fresh", False)
-    qa_state = _setup_cycle_files(tmp_path, monkeypatch)
-    existing_alert = {"code": "BULK_MARKING", "urgency": "high", "blocking": True,
-                      "message": "Bulk-marking detected: 15 N/A cells have no tested_by tool — run actual tools before marking N/A"}
-    qa_state.write_text(json.dumps({
-        "ts": "2026-01-01T00:00:00+00:00",
-        "alerts": [existing_alert],
-        "history": [],
-    }))
-    monkeypatch.setattr(core.quick_log, "quick_log",
-                        _mock_ql(entries=[_tool_entry(offset_min=2)]))
-    daemon = QADaemon()
-    mtime_before = qa_state.stat().st_mtime
-    await daemon._cycle()
-    assert qa_state.stat().st_mtime == mtime_before
 
 
 @pytest.mark.asyncio

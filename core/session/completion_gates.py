@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
 from core.session import phases as _ph
-from core.session.completion import (FIX_FLAGS, SKIP_REASONS, Blocker, Collected,
+from core.session.completion import (SKIP_REASONS, Blocker, Collected,
                                      CompletionInputs, QaAlert, SurfaceGap, safe_qualifier)
 from core.session.readiness import Evidence, Readiness, _is_high, owed_skills_by_gate
 
@@ -100,13 +100,11 @@ def _composition_open(a: QaAlert, r: Readiness | None) -> bool:
 
 
 def qa_gate(alerts: Iterable[QaAlert], r: Readiness | None) -> list[Blocker] | Collected:
-    """The qa_alert GATES row. C5 ('qa_fresh'): an alert blocks only when the QA state is FRESH
+    """The qa_alert GATES row. C5: an alert blocks only when the QA state is FRESH
     (written within ``QA_FRESH_S``) and — for COMPOSITION_UNATTEMPTED — not phantom (a ref is an
     open readiness bridge). A stale or phantom alert is reported as a degraded advisory note, so it
     stays visible but can no longer hold completion forever."""
     alerts = tuple(alerts or ())
-    if not FIX_FLAGS.get("qa_fresh"):
-        return qa_rows(alerts)
     keep, notes = [], []
     for a in alerts:
         code = safe_qualifier(a.code) or "?"
@@ -343,10 +341,8 @@ def integrity_suspect_na_rows(cells: Sequence[dict], bypass_types: Mapping) -> l
 
 
 def _documented_skip(c: dict) -> bool:
-    """C8 ('skip_reason_ok'): a canonical ``skip_reason`` evidences a skipped cell (an explicit,
+    """C8: a canonical ``skip_reason`` evidences a skipped cell (an explicit,
     recorded gap — e.g. the agent's own policy block, or credentials it does not hold)."""
-    if not FIX_FLAGS.get("skip_reason_ok"):
-        return False
     return str(c.get("skip_reason") or "").strip().lower() in SKIP_REASONS
 
 

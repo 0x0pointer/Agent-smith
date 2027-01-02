@@ -3,7 +3,7 @@
 Each section pins its fix on the pure decision (``core.session.completion``), the renderer
 (``completion_render``) and/or the effect sequencer (``completion_run``) over a real tmp session.
 The end-to-end rows each fix flips live in tests/test_completion_characterization.py (tagged with
-the fix id); a fix with a ``FIX_FLAGS`` entry also has a flag-off test there restoring its S0 row.
+the fix id); they run against the real entry point.
 """
 from __future__ import annotations
 
@@ -81,20 +81,11 @@ def _forbid(monkeypatch, *names):
 
 # ── C6 paused is a no-op ────────────────────────────────────────────────────────────────
 
-def test_c6_flag_is_on():
-    assert C.FIX_FLAGS["paused_noop"] is True
-
-
 def test_c6_precheck_pauses_with_the_pending_code():
     v = C.precheck(pre(status="intervention_required", intervention_code="HIR_FORCE_COMPLETE",
                        counters=C.Counters(attempts=9)))
     assert v.outcome == "paused" and v.paused_on == "HIR_FORCE_COMPLETE"
     assert v.counters is None and not v.effects and v.hir is None and v.finalize is None
-
-
-def test_c6_flag_off_falls_through(monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "paused_noop", False)
-    assert C.precheck(pre(status="intervention_required")) is None
 
 
 def test_c6_paused_beats_the_deep_pivot_wall():

@@ -305,7 +305,7 @@ pure. The phase moves only at these points:
 | `blocked` | blockers present, below the ladder top | counters written; steering shown |
 | `escalate` | blockers present at `MAX_ATTEMPTS` (4), or an idle streak (C10b) | `HIR_FORCE_COMPLETE` raised |
 | `terminate_partial` | the same, on a benchmark run (C7) | finalized `quality_gate='failed'` |
-| `keep_working` | nothing blocks, but the phase is not finalize-eligible (or a thorough pass is below the floor, or a completion check could not be evaluated — `degraded_holds`) | directive rendered from the readiness |
+| `keep_working` | nothing blocks, but the phase is not finalize-eligible (or a thorough pass is below the floor, or a completion check could not be evaluated) | directive rendered from the readiness |
 | `hold` | finalize-eligible, operator-attended, not signed off | one `HIR_COMPLETION_SIGNOFF` |
 | `finalize` | finalize-eligible | `lifecycle.complete` (`notes` recorded, C15). The status is re-read; a no-op restores the counters (C2b) |
 
@@ -337,30 +337,14 @@ counts.
   operator-discharge `NO PROGRESS` blocker (C10b). "Progress" is `completion.progress_mark`,
   which moves on a tool run, an artifact, a matrix change or a finding change.
 
-So every run ends: the agent discharges the blockers, an operator answers the HIR, or a
+- An operator-gated run never climbs to an HIR: it stays on `blocked` / `keep_working` and keeps
+  cycling its phase until the operator advances it (C16).
+
+So every other run ends: the agent discharges the blockers, an operator answers the HIR, or a
 benchmark run terminates.
 
-**`FIX_FLAGS`.** Each stricter or semantics-changing fix has one off-switch in
-`completion.FIX_FLAGS`:
-
-- `paused_noop` (C6)
-- `hir_emdash` (C3b)
-- `signoff_passed` (C3c)
-- `qa_fresh` (C5)
-- `benchmark_terminate` (C7)
-- `skip_reason_ok` (C8)
-- `deep_pivot_counts` (C11)
-- `pass_requires_work` (C2)
-- `thorough_collects` (C1)
-- `idle_escalate` (C10b)
-- `degraded_holds` — a completion check that raised (or an unreadable input it needs) never lets
-  the run finalize or hold as saturated; the degraded families are rendered and logged
-
-All are on. Turning a flag off restores the pre-refactor behaviour that
-`tests/test_completion_characterization.py` pins for that row, EXCEPT where an unflagged fix
-(C3a, C4, C9, C13, C14) also touches the row — e.g. the C6 flag-off row no longer shows the
-undischargeable PHASE blocker, because C9 has no flag. Each flag has a flag-off test. The
-dashboard's ':'-strip for C3b is JavaScript and does not read the flag.
+A completion check that raised, or an unreadable input it needs, never lets the run finalize or
+hold as saturated; the degraded families are rendered and logged.
 
 **Facts vs choices.** The same rule as readiness applies. Code owns the facts and the rules; the
 LLM owns the choice of method.
@@ -381,24 +365,25 @@ comments with these ids:
 
 | Id | Meaning |
 |---|---|
-| C1 `thorough_collects` | A thorough run at/after its pass floor sees the quality gates and climbs the ladder; below the floor they are advisory |
-| C2 `pass_requires_work` | A thorough pass is credited only when the progress mark moved since the last credited pass |
+| C1 | A thorough run at/after its pass floor sees the quality gates and climbs the ladder; below the floor they are advisory |
+| C2 | A thorough pass is credited only when the progress mark moved since the last credited pass |
 | C2b | A finalize whose `lifecycle.complete` was a no-op is not claimed and restores the counters |
 | C3a | The counters live only in the session doc (`sess['completion']`); a force-complete resolution by any process resets them (the epoch) |
-| C3b `hir_emdash` | One `CHOICE — text` HIR option format, stored == displayed, so ACCEPT_PARTIAL is terminal from the dashboard |
-| C3c `signoff_passed` | A sign-off COMPLETE ends as `passed` / `operator_signoff` |
+| C3b | One `CHOICE — text` HIR option format, stored == displayed, so ACCEPT_PARTIAL is terminal from the dashboard |
+| C3c | A sign-off COMPLETE ends as `passed` / `operator_signoff` |
 | C4 | Blocker lines are facts, not tools: rendered from `BLOCKER_SPEC` + fenced evidence |
-| C5 `qa_fresh` | A QA alert blocks only when fresh (age counted from the last resume) and not phantom |
-| C6 `paused_noop` | `complete()` on a paused scan is a no-op (`paused`, zero writes) |
-| C7 `benchmark_terminate` | A benchmark run at the ladder top ends `terminate_partial` instead of waiting on a human |
-| C8 `skip_reason_ok` | A canonical `skip_reason` evidences a skipped cell |
+| C5 | A QA alert blocks only when fresh (age counted from the last resume) and not phantom |
+| C6 | `complete()` on a paused scan is a no-op (`paused`, zero writes) |
+| C7 | A benchmark run at the ladder top ends `terminate_partial` instead of waiting on a human |
+| C8 | A canonical `skip_reason` evidences a skipped cell |
 | C9 | An operator-gated phase blocker is labelled operator-only; a phase blocker with nothing owed is dropped (degraded note) |
 | C10a | Keep-working / readiness wording names the operator's dashboard escape |
-| C10b `idle_escalate` | `IDLE_MAX` progress-less keep-working replies escalate with one operator-discharge `NO PROGRESS` blocker |
-| C11 `deep_pivot_counts` | The deep-pivot wall counts on its own progress-aware budget (`wall_attempts`) |
+| C10b | `IDLE_MAX` progress-less keep-working replies escalate with one operator-discharge `NO PROGRESS` blocker |
+| C11 | The deep-pivot wall counts on its own progress-aware budget (`wall_attempts`) |
 | C12 | The pre-complete cross-cutting autoclose writes cells only on a running scan |
 | C13 | Condensed priorities for the three tags that had none |
 | C14 | Steering mark-all, header and numbering fixes |
+| C16 | An operator-gated run cycles its phase instead of parking on a force-complete HIR |
 | C15 | `session(complete, notes=…)` reaches `lifecycle.complete` |
 | I1–I7 | `Verdict` invariants: I1 a blocking outcome has dischargeable blockers; I2 `over`/`paused` write nothing; I3 the decision never raises (an internal error is keep-working); I4 one phase advance per `run()`; I5 finalize needs an eligible readiness unless `failed`; I6 every blocked streak terminates; I7 blocker text never names a tool and fences untrusted values |
 | H1–H5 | Ordering hazards kept by `completion_run.run`: H1 the terminal short-circuit is first and writes nothing; H2 the deep-pivot wall precedes the thorough branch; H3 gates are restored/reconciled before the ONE advance; H4 the surface record happens only after the wall is clear; H5 counters are flushed before any HIR / lifecycle call |

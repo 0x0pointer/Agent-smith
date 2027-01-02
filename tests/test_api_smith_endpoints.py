@@ -168,17 +168,6 @@ class TestApiInterventionRespond:
         assert r.json().get("completed") is True
         assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
 
-    def test_colon_accept_partial_flag_off_resumes(self, sandbox_session, monkeypatch):
-        """C3b flag off restores S0: 'ACCEPT_PARTIAL:' is not recognised — the scan resumes."""
-        from core.session import completion as C
-        monkeypatch.setitem(C.FIX_FLAGS, "hir_emdash", False)
-        calls = self._spy_complete(monkeypatch)
-        _write_session(sandbox_session, status="intervention_required",
-                       intervention={"code": "HIR_FORCE_COMPLETE", "situation": ""})
-        with patch("core.steering.steering_queue"):
-            r = client.post("/api/intervention/respond", json={"choice": "ACCEPT_PARTIAL:"})
-        assert r.json().get("resumed") is True and calls == []
-
     def test_signoff_complete_is_a_passed_completion(self, sandbox_session, monkeypatch):
         """C3c: COMPLETE on the completion sign-off HIR ends passed / operator_signoff."""
         calls = self._spy_complete(monkeypatch)
@@ -195,16 +184,6 @@ class TestApiInterventionRespond:
                        intervention={"code": "HIR_NO_PROGRESS", "situation": ""})
         client.post("/api/intervention/respond", json={"choice": "COMPLETE:"})
         assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
-
-    def test_signoff_complete_flag_off_is_the_s0_label(self, sandbox_session, monkeypatch):
-        from core.session import completion as C
-        monkeypatch.setitem(C.FIX_FLAGS, "signoff_passed", False)
-        calls = self._spy_complete(monkeypatch)
-        _write_session(sandbox_session, status="intervention_required",
-                       intervention={"code": "HIR_COMPLETION_SIGNOFF", "situation": ""})
-        client.post("/api/intervention/respond", json={"choice": "COMPLETE"})
-        assert calls == [{"stop_reason": "operator_accept_partial", "quality_gate": "failed"}]
-
 
 # ---------------------------------------------------------------------------
 # POST /api/steer

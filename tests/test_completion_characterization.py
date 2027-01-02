@@ -333,37 +333,18 @@ def test_paused_scan_is_a_no_op(env):
     assert o.c_attempts == 0
 
 
-@row("C6")   # flag off restores the S0 row (modulo C9, which has no flag — see below)
-def test_paused_flag_off_reruns_the_whole_flow(env, monkeypatch):
-    """S0: status=intervention_required is NOT short-circuited: attempts count, the advance is a
-    no-op, readiness is EMPTY and the scan blocks. S0 also showed 'PHASE A NOT COMPLETE … nothing
-    blocking is owed'; C9 (S8, unflagged) drops that undischargeable phase blocker on a non-gated
-    run, so only NO DIAGRAM remains."""
-    monkeypatch.setitem(C.FIX_FLAGS, "paused_noop", False)
-    _paused_scan(env)
-    o = env.run()
-    assert o.outcome == "blocked"
-    assert o.tags == ["NO DIAGRAM"]                                  # S0: [PHASE A …, NO DIAGRAM]
-    assert "nothing blocking is owed" not in o.out
-    assert o.doc["completion"]["attempts"] == 1 and o.c_attempts == 1
-    assert o.advances == [2] and o.hirs == []
-
-
 @row("C2b")   # FLIPPED at S8 (C2b): S0 replied SCAN COMPLETE and left the counters reset
-def test_finalize_on_non_running_scan_is_not_claimed(env, monkeypatch):
-    """An unattended scan paused by a pending HIR whose state is saturated: lifecycle.complete is a
-    silent no-op (status != running), so the reply says the completion was NOT recorded and the
-    counters keep their pre-finalize values. (With C6 on such a scan is 'paused' before it can
-    reach finalize; the row needs C6 off to reach it.)"""
-    monkeypatch.setitem(C.FIX_FLAGS, "paused_noop", False)
-    env.session(phase="synthesis", status="intervention_required",
-                intervention={"code": "HIR_STALLED_DEPTH", "options": [], "resolution": None})
+def test_finalize_on_non_running_scan_is_not_claimed(env):
+    """A saturated scan that is not running (a 'starting' seed): lifecycle.complete is a silent
+    no-op (status != running), so the reply says the completion was NOT recorded and the counters
+    keep their pre-finalize values."""
+    env.session(phase="synthesis", status="starting")
     env.counters(attempts=2, passes=1)
     o = env.run()
     assert o.outcome == "finalize_noop" and "SCAN COMPLETE" not in o.out
     assert o.completes == [{"notes": o.completes[0]["notes"], "stop_reason": "autonomous_saturated",
                             "quality_gate": "passed"}]
-    assert o.doc["status"] == "intervention_required"     # the no-op
+    assert o.doc["status"] == "starting"                  # the no-op
     assert o.c_attempts == 2 and o.c_passes == 1          # not reset (S0: 0 / 0)
     assert o.digests == 1                                 # the clean digest; no finalize digest
 
@@ -389,21 +370,6 @@ def test_danger_pending_hosts_deep_pivot_wall(env):
     assert o.doc["completion"]["wall_attempts"] == 1
     assert o.doc["completion"]["attempts"] == 0 and o.c_attempts == 0
     assert "analysis_passes" not in o.doc and o.c_passes == 0
-    assert o.hirs == []
-
-
-@row("C11")   # flag off restores the S0 row
-def test_danger_pending_hosts_deep_pivot_wall_flag_off(env, monkeypatch):
-    from core import pivot
-    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
-    env.session(depth="danger")
-    pivot.promote_internal_hosts(SSRF_TEXT)
-    o = env.run()
-    assert o.outcome == "blocked" and o.tags == ["DEEP-PIVOT"]
-    assert o.out.startswith("complete BLOCKED (attempt 0/4) — fix the following first:\n"
-                            "Thorough analysis passes credited so far: 0/3.")
-    assert o.advances == [] and "skipped_surfaces" not in o.doc
-    assert o.doc["completion"]["attempts"] == 0 and o.c_attempts == 0
     assert o.hirs == []
 
 
@@ -434,19 +400,6 @@ def test_danger_wall_ignores_a_stale_attempt_count(env):
     assert o.doc["completion"]["wall_attempts"] == 1
 
 
-@row("C11")   # flag off restores the S0 row
-def test_danger_wall_stale_count_not_incremented_flag_off(env, monkeypatch):
-    from core import pivot
-    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
-    env.session(depth="danger")
-    pivot.promote_internal_hosts(SSRF_TEXT)
-    env.counters(attempts=C.MAX_ATTEMPTS)
-    o = env.run()
-    assert o.outcome == "escalate" and o.tags == ["DEEP-PIVOT"]
-    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-    assert o.c_attempts == C.MAX_ATTEMPTS        # not incremented
-
-
 def _nudge_scan(env):
     env.session(profile="medium", surface_coverage={"ai-redteam": {
         "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}})
@@ -460,16 +413,6 @@ def test_nudge_on_a_carried_over_count_does_not_escalate(env):
     assert o.outcome == "blocked" and o.tags == ["COVER UNCOVERED SURFACE"]
     assert o.hirs == [] and o.c_attempts == C.MAX_ATTEMPTS
     assert o.doc["completion"]["surface_fingerprint"]
-
-
-@row("C11")   # flag off restores the S0 row: the nudge went through the ladder
-def test_nudge_on_a_carried_over_count_escalates_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "deep_pivot_counts", False)
-    _nudge_scan(env)
-    env.counters(attempts=C.MAX_ATTEMPTS)
-    o = env.run()
-    assert o.outcome == "escalate" and o.tags == ["COVER UNCOVERED SURFACE"]
-    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
 
 
 @row("KEEP")
@@ -536,21 +479,6 @@ def test_thorough_back_to_back_without_tool_calls_is_not_credited(env):
     assert o.out.startswith("THOROUGH PASS 2/3") and o.c_passes == 2
 
 
-@row("C2")   # flag off restores the S0 row. C1 off too: at the floor C1 would collect this
-#              fresh scan's quality gates (PHASE A / NO DIAGRAM) instead of the S0 keep-working.
-#              C10b off for clarity (two idle intervals, below IDLE_MAX, would not change it).
-def test_thorough_back_to_back_without_tool_calls_meets_the_floor_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "pass_requires_work", False)
-    monkeypatch.setitem(C.FIX_FLAGS, "thorough_collects", False)
-    monkeypatch.setitem(C.FIX_FLAGS, "idle_escalate", False)
-    env.session(depth="thorough", tools_called=["kali"])
-    invocations = len(scan_session.get().get("tool_invocations") or [])
-    outs = [env.run() for _ in range(3)]
-    assert [o.outcome for o in outs] == ["thorough_pass", "thorough_pass", "keep_working"]
-    assert outs[-1].doc["completion"]["passes"] == 3
-    assert len(outs[-1].doc.get("tool_invocations") or []) == invocations
-
-
 def _thorough_post_floor_unadjudicated(env):
     env.session(depth="thorough", phase="synthesis", analysis_passes=2)
     env.findings(findings=[high(adjudication=None, poc_files=[], evidence="",
@@ -588,17 +516,6 @@ def test_thorough_post_floor_benchmark_terminates(env):
     assert outs[-1].out.startswith("SCAN ENDED WITH UNRESOLVED BLOCKERS")
     assert outs[-1].completes[0]["quality_gate"] == "failed"
     assert all(o.hirs == [] for o in outs)
-
-
-@row("C1")   # flag off restores the S0 row
-def test_thorough_post_floor_saturated_finalizes_past_quality_gates_flag_off(env, monkeypatch):
-    """S0: an unadjudicated, PoC-less, evidence-less high finding never blocks a thorough run."""
-    monkeypatch.setitem(C.FIX_FLAGS, "thorough_collects", False)
-    _thorough_post_floor_unadjudicated(env)
-    o = env.run()
-    assert o.outcome == "finalize"
-    assert o.completes and o.completes[0]["quality_gate"] == "passed"
-    assert o.doc["status"] == "complete"
 
 
 # ── standard collected walls ────────────────────────────────────────────────────────────
@@ -716,26 +633,6 @@ def test_fourth_attempt_escalates_with_one_emdash_option_format(env):
     assert o.doc["intervention"]["options"] == stored
 
 
-@row("C3b")   # flag off restores the S0 row
-def test_fourth_attempt_escalates_with_colon_stored_options_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "hir_emdash", False)
-    env.session()
-    env.findings(diagrams=())
-    env.counters(attempts=3)
-    o = env.run()
-    assert o.outcome == "escalate" and o.c_attempts == 4
-    assert o.tags == ["NO DIAGRAM"]
-    code, stored = o.hirs[0]
-    assert code == "HIR_FORCE_COMPLETE"
-    assert [s.split(":")[0] for s in stored] == ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE",
-                                                 "ACCEPT_PARTIAL"]
-    assert all(": " in s and " — " not in s for s in stored)
-    shown = hir_json(o.out)["options"]
-    assert all(" — " in s for s in shown)
-    assert o.doc["status"] == "intervention_required"
-    assert o.doc["intervention"]["options"] == stored
-
-
 @row("C3a")   # FLIPPED at S7 (C3a): S0 re-fired HIR_FORCE_COMPLETE at once (attempts 5)
 def test_hir_resolved_by_direct_doc_edit_grants_a_fresh_budget(env):
     """runs_routes resolves by editing the doc (no resolve_intervention, another process). The
@@ -790,18 +687,6 @@ def test_benchmark_terminate_partial_honours_notes(env):
     assert doc.get("notes") == "benchmark budget exhausted"
 
 
-@row("C7")   # flag off restores the S0 row
-def test_benchmark_fourth_attempt_waits_on_a_human_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "benchmark_terminate", False)
-    env.session(scan_mode="benchmark")
-    env.findings(diagrams=())
-    env.counters(attempts=3)
-    o = env.run()
-    assert o.outcome == "escalate"
-    assert o.doc["status"] == "intervention_required"
-    assert [h[0] for h in o.hirs] == ["HIR_FORCE_COMPLETE"]
-
-
 STALE = "2020-01-01T00:00:00+00:00"
 COMPOSITION = {"code": "COMPOSITION_UNATTEMPTED", "message": "chain F-9 -> F-10",
                "blocking": True, "urgency": "high"}
@@ -854,17 +739,6 @@ def test_stale_alert_is_shown_as_advisory_on_a_blocked_reply(env):
     assert "Advisory (not blocking): QA alert(s) BULK_MARKING" in o.out
 
 
-@row("C5")   # flag off restores the S0 row
-def test_stale_qa_and_phantom_composition_block_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "qa_fresh", False)
-    env.session(profile="medium", phase="synthesis")
-    env.qa([dict(COMPOSITION)], updated_at=STALE)
-    o = env.run()
-    assert o.outcome == "blocked" and o.tags == ["QA BLOCKER"]
-    assert o.completes == []
-    assert "Advisory" not in o.out
-
-
 @row("C8")   # FLIPPED at S10 (C8): S0 blocked a skip documented with a canonical skip_reason
 def test_documented_skip_reason_is_evidence(env):
     env.session(phase="coverage", profile="medium")
@@ -879,16 +753,6 @@ def test_skip_without_a_canonical_reason_still_blocks(env):
     env.session(phase="coverage", profile="medium")
     env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="did not bother",
                                         skip_reason="bored")])
-    o = env.run()
-    assert o.outcome == "blocked" and o.tags == ["INTEGRITY"]
-
-
-@row("C8")   # flag off restores the S0 row
-def test_documented_skip_reason_still_blocks_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "skip_reason_ok", False)
-    env.session(phase="coverage", profile="medium")
-    env.matrix(cells=[CLOSED_CELL, cell("c-skip", "sqli", "skipped", notes="needs creds",
-                                        skip_reason="needs_credentials")])
     o = env.run()
     assert o.outcome == "blocked" and o.tags == ["INTEGRITY"]
 
@@ -957,17 +821,6 @@ def test_idle_streak_terminates_a_benchmark_run(env):
     assert "NO PROGRESS" in outs[-1].out
     assert outs[-1].completes[0]["quality_gate"] == "failed"
     assert all(o.hirs == [] for o in outs)
-
-
-@row("C10b")   # flag off restores the S0 row
-def test_idle_keep_working_loop_on_empty_matrix_codebase_only_flag_off(env, monkeypatch):
-    monkeypatch.setitem(C.FIX_FLAGS, "idle_escalate", False)
-    _idle_codebase_scan(env)
-    outs = [env.run() for _ in range(4)]
-    assert [o.outcome for o in outs] == ["keep_working"] * 4
-    assert all(o.hirs == [] for o in outs)
-    assert all(o.out.count("the operator can complete the scan from the dashboard") == 1
-               for o in outs)
 
 
 # ── finalize / hold ─────────────────────────────────────────────────────────────────────

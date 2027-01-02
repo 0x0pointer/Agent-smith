@@ -166,12 +166,8 @@ def _session_is_running() -> bool:
 def _write_empty_state(existing: dict) -> None:
     """C5: a cycle that finds no alerts RECORDS that (alerts=[] + a fresh updated_at) instead of
     leaving the previous cycle's alerts on disk — a cleared blocking alert used to persist forever
-    and hold completion. History is kept. Off with completion.FIX_FLAGS['qa_fresh'] (the legacy
-    no-write). Fail-soft."""
+    and hold completion. History is kept. Fail-soft."""
     try:
-        from core.session.completion import FIX_FLAGS
-        if not FIX_FLAGS.get("qa_fresh"):
-            return
         now = datetime.now(timezone.utc).isoformat()
         hist = existing.get("history", []) if isinstance(existing, dict) else []
         state = {"ts": now, "updated_at": now, "alerts": [],

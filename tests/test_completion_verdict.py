@@ -3,7 +3,7 @@
 Inputs are built directly (``Readiness`` from ``Obligation`` tuples, typed ``Blocker`` s) — no
 engines, no session, no monkeypatching beyond swapping ``completion.collect`` / ``GATES``. Every
 row mirrors a tests/test_completion_characterization.py row (tag in the test name / comment) with
-ALL ``FIX_FLAGS`` off, plus a seeded property sweep: the decision never raises and every verdict
+plus a seeded property sweep: the decision never raises and every verdict
 satisfies the invariants.
 """
 from __future__ import annotations
@@ -61,12 +61,6 @@ def blocks(monkeypatch):
     return _set
 
 
-@pytest.fixture(autouse=True)
-def _flags_off(monkeypatch):
-    for k in list(C.FIX_FLAGS):
-        monkeypatch.setitem(C.FIX_FLAGS, k, False)
-
-
 # ── precheck ────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("status", [None, "complete", "incomplete_with_unresolved_blockers",
@@ -79,29 +73,19 @@ def test_precheck_over_writes_nothing(status):            # S0 test_over_*
 
 def test_precheck_continues_on_a_running_scan():
     assert C.precheck(pre()) is None
-    assert C.precheck(pre(status="intervention_required")) is None   # C6 off: not paused
 
 
 def _hosts(*hs):
     return tuple(Evidence("host", h, True) for h in hs)
 
 
-def test_deep_pivot_wall_blocks_uncounted():              # S0 test_danger_pending_hosts_*
-    v = C.precheck(pre(policy=pol(deep_pivot=True, thorough=True),
+def test_deep_pivot_wall_counts_on_its_own_budget():      # C11
+    v = C.precheck(pre(policy=pol(deep_pivot=True, thorough=True), counters=C.Counters(attempts=4),
                        deep_pivot_pending=_hosts("10.0.0.5", "10.0.0.6")))
     assert v.outcome == "blocked" and [b.kind for b in v.blockers] == ["deep_pivot"]
-    assert v.blockers[0].tag == "DEEP-PIVOT"
-    assert v.blockers[0].count == 2
-    assert v.counters == C.Counters()                               # C11 off: not counted
+    assert v.blockers[0].tag == "DEEP-PIVOT" and v.blockers[0].count == 2
+    assert v.counters.wall_attempts == 1 and v.counters.attempts == 4
     assert "steer" in v.effects
-
-
-def test_deep_pivot_wall_escalates_on_a_stale_count():    # S0 test_danger_wall_fires_hir_*
-    v = C.precheck(pre(policy=pol(deep_pivot=True), counters=C.Counters(attempts=4),
-                       deep_pivot_pending=_hosts("10.0.0.5")))
-    assert v.outcome == "escalate" and v.hir.code == "HIR_FORCE_COMPLETE"
-    assert v.counters.attempts == 4                                  # not incremented
-    assert v.counters.force_pending is True          # remembered for the epoch fallback (C3a)
 
 
 def test_deep_pivot_off_or_nothing_pending_is_no_wall():
@@ -124,11 +108,9 @@ def test_nudge_once_per_fingerprint():                    # S0 test_nudge_once_t
     assert C.nudge(pre()) is None
 
 
-def test_nudge_reads_the_current_attempts_on_the_ladder():
-    # Legacy parity: the nudge goes through the same blocked-response builder, so a stale count
-    # escalates it too (never incremented).
+def test_nudge_never_escalates_on_a_carried_over_count():
     v = C.nudge(pre(surface=GAP, counters=C.Counters(attempts=4)))
-    assert v.outcome == "escalate" and v.counters.attempts == 4
+    assert v.outcome == "blocked" and v.counters.attempts == 4
 
 
 # ── decide: thorough ────────────────────────────────────────────────────────────────────
@@ -155,8 +137,8 @@ def test_thorough_medium_floor(blocks):                   # S0 test_thorough_med
     assert v.directive.thorough_pass == (1, 2) and v.directive.whitebox is True
 
 
-def test_thorough_post_floor_finalizes_without_collecting(monkeypatch):   # S0 row C1
-    monkeypatch.setattr(C, "collect", lambda inp: pytest.fail("thorough must not collect (C1 off)"))
+def test_thorough_post_floor_clean_finalizes(blocks):
+    blocks()
     v = C.decide(inputs(policy=pol(thorough=True, min_passes=3),
                         counters=C.Counters(passes=2, attempts=2, last_blocker_count=3)))
     assert v.outcome == "finalize" and v.finalize == ("passed", "autonomous_saturated")
@@ -164,7 +146,8 @@ def test_thorough_post_floor_finalizes_without_collecting(monkeypatch):   # S0 r
     assert v.effects == frozenset()
 
 
-def test_thorough_post_floor_keeps_working_unsaturated():
+def test_thorough_post_floor_keeps_working_unsaturated(blocks):
+    blocks()
     v = C.decide(inputs(policy=pol(thorough=True, min_passes=1), readiness=R(COV, [ob()])))
     assert v.outcome == "keep_working" and v.directive.thorough_pass is None
     assert v.effects == frozenset()                                  # no steering, no digest
@@ -205,21 +188,21 @@ def test_full_profile_keeps_the_last_count(blocks):
     assert v.counters.last_blocker_count == 7
 
 
-def test_fourth_attempt_escalates_with_colon_options(blocks):   # S0 row C3b
+def test_fourth_attempt_escalates(blocks):
     blocks(B())
     v = C.decide(inputs(counters=C.Counters(attempts=3)))
     assert v.outcome == "escalate" and v.counters.attempts == 4
     assert v.counters.force_pending is True
     assert v.hir.code == "HIR_FORCE_COMPLETE"
-    assert [o.split(":")[0] for o in v.hir.options] == ["CONTINUE", "SKIP_CELLS",
+    assert [o.split(" — ")[0] for o in v.hir.options] == ["CONTINUE", "SKIP_CELLS",
                                                         "REDUCE_SCOPE", "ACCEPT_PARTIAL"]
     assert v.hir.facts == tuple(f"complete() attempt {i}/4" for i in range(1, 5))
 
 
-def test_benchmark_escalates_too(blocks):                 # S0 row C7
+def test_benchmark_terminates_instead_of_escalating(blocks):   # C7
     blocks(B())
     v = C.decide(inputs(policy=pol(benchmark=True), counters=C.Counters(attempts=3)))
-    assert v.outcome == "escalate"
+    assert v.outcome == "terminate_partial"
 
 
 def test_adjudication_blocker_logs_the_directive(blocks):
@@ -392,7 +375,6 @@ def test_property_sweep_never_raises_and_holds_invariants(seed, monkeypatch):
         assert v.blockers and v.counters is not None
     if kw["policy"].thorough:
         passes = kw["counters"].passes + 1
-        assert v.outcome != "escalate"       # the thorough path never escalates (flags off)
         if passes < kw["policy"].min_passes:
             assert v.outcome == "keep_working" and v.directive.thorough_pass is not None
     if v.outcome == "finalize":

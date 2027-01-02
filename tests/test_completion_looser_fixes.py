@@ -47,10 +47,6 @@ def _inputs(**kw) -> C.CompletionInputs:
     return C.CompletionInputs(**base)
 
 
-def _flag(monkeypatch, name, on):
-    monkeypatch.setitem(C.FIX_FLAGS, name, on)
-
-
 def js_choice(opt: str) -> str:
     """A Python port of dashboard/js/common.js's HIR option → choice derivation (post-C3b)."""
     return opt.split("—")[0].strip().split(" ")[0].rstrip(":")
@@ -64,55 +60,35 @@ def test_emdash_options_converts_only_code_shaped_colon_options():
         "ACCEPT_PARTIAL — finish now", "KEEP_GOING — resume", "free text", "lower: x")
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_force_complete_hir_options_follow_the_flag(monkeypatch, on):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_force_complete_hir_options():
     opts = C.force_complete_hir(1, 4).options
-    if on:
-        assert opts == C.FORCE_COMPLETE_OPTIONS
-        assert [js_choice(o) for o in opts] == ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE",
-                                                "ACCEPT_PARTIAL"]
-    else:
-        assert opts == C.FORCE_COMPLETE_OPTIONS_STORED
-        # the S0 bug: the unported JS derivation yields 'ACCEPT_PARTIAL:'
-        assert opts[-1].split("—")[0].strip().split(" ")[0] == "ACCEPT_PARTIAL:"
+    assert opts == C.FORCE_COMPLETE_OPTIONS
+    assert [js_choice(o) for o in opts] == ["CONTINUE", "SKIP_CELLS", "REDUCE_SCOPE",
+                                            "ACCEPT_PARTIAL"]
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_escalate_payload_shows_the_stored_options(monkeypatch, on):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_escalate_payload_shows_the_stored_options():
     v = C.Verdict("escalate", blockers=(C.Blocker("diagram_missing", "d"),),
                   hir=C.force_complete_hir(1, 4), counters=C.Counters(attempts=4))
     shown = json.loads(R.render_text(v))["options"]
-    if on:
-        assert shown == list(v.hir.options)
-    else:
-        assert shown == list(R.FORCE_COMPLETE_OPTIONS_SHOWN) != list(v.hir.options)
+    assert shown == list(v.hir.options)
 
 
-@pytest.mark.parametrize("on, raw, want", [
-    (True, "ACCEPT_PARTIAL:", "ACCEPT_PARTIAL"),
-    (True, " accept partial: ", "ACCEPT_PARTIAL"),
-    (True, "COMPLETE", "COMPLETE"),
-    (False, "ACCEPT_PARTIAL:", "ACCEPT_PARTIAL:"),
-    (False, "accept partial", "ACCEPT_PARTIAL"),
+@pytest.mark.parametrize("raw, want", [
+    ("ACCEPT_PARTIAL:", "ACCEPT_PARTIAL"),
+    (" accept partial: ", "ACCEPT_PARTIAL"),
+    ("COMPLETE", "COMPLETE"),
 ])
-def test_hir_choice_normalisation(monkeypatch, on, raw, want):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_hir_choice_normalisation(raw, want):
     assert C.hir_choice(raw) == want
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_hir_options_for_other_producers(monkeypatch, on):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_hir_options_for_other_producers():
     opts = ["ACCEPT_PARTIAL: finish now", "ABORT: stop"]
-    assert C.hir_options(opts) == (("ACCEPT_PARTIAL — finish now", "ABORT — stop") if on
-                                   else tuple(opts))
+    assert C.hir_options(opts) == ("ACCEPT_PARTIAL — finish now", "ABORT — stop")
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_budget_hir_producer_stores_emdash_options(monkeypatch, on):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_budget_hir_producer_stores_emdash_options(monkeypatch):
     from core.qa_agent import checks_health
     seen = {}
     monkeypatch.setattr(checks_health, "_hir", lambda **kw: seen.update(kw))
@@ -122,15 +98,10 @@ def test_budget_hir_producer_stores_emdash_options(monkeypatch, on):
     accept = [o for o in seen["options"] if o.startswith("ACCEPT_PARTIAL")][0]
     assert js_choice(accept) == "ACCEPT_PARTIAL"
     heads = [o.split(" ")[0] for o in seen["options"]]
-    if on:
-        assert all(" — " in o for o in seen["options"]) and not any(h.endswith(":") for h in heads)
-    else:
-        assert all(h.endswith(":") for h in heads)
+    assert all(" — " in o for o in seen["options"]) and not any(h.endswith(":") for h in heads)
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_no_progress_hir_producer_stores_emdash_options(monkeypatch, on):
-    _flag(monkeypatch, "hir_emdash", on)
+def test_no_progress_hir_producer_stores_emdash_options(monkeypatch):
     import core.api_server.smith as smith
     from core.api_server.smith import progress
     from core import session as scan_session
@@ -143,9 +114,8 @@ def test_no_progress_hir_producer_stores_emdash_options(monkeypatch, on):
     import core.notifiers as nfr
     monkeypatch.setattr(nfr, "notify", lambda **kw: None)
     progress._escalate_no_progress_hir()
-    accept = [o for o in seen["options"] if o.startswith("ACCEPT_PARTIAL")][0]
-    assert (" — " in accept) == on
-    assert all((" — " in o) == on for o in seen["options"])
+    assert any(o.startswith("ACCEPT_PARTIAL") for o in seen["options"])
+    assert all(" — " in o for o in seen["options"])
 
 
 def test_dashboard_js_strips_a_trailing_colon_off_the_choice():
@@ -155,11 +125,9 @@ def test_dashboard_js_strips_a_trailing_colon_off_the_choice():
 
 # ── C3c ─────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("on", [True, False])
-def test_operator_signoff(monkeypatch, on):
-    _flag(monkeypatch, "signoff_passed", on)
-    assert C.operator_signoff("HIR_COMPLETION_SIGNOFF", "COMPLETE") is on
-    assert C.operator_signoff("HIR_COMPLETION_SIGNOFF", "complete") is on
+def test_operator_signoff():
+    assert C.operator_signoff("HIR_COMPLETION_SIGNOFF", "COMPLETE") is True
+    assert C.operator_signoff("HIR_COMPLETION_SIGNOFF", "complete") is True
     assert C.operator_signoff("HIR_FORCE_COMPLETE", "COMPLETE") is False
     assert C.operator_signoff("HIR_COMPLETION_SIGNOFF", "KEEP_GOING") is False
     assert C.FINALIZE_SIGNOFF == ("passed", "operator_signoff")
@@ -175,13 +143,11 @@ def _qa(code="BULK_MARKING", fresh=True, refs=()):
 
 
 def test_qa_gate_drops_a_stale_alert_into_degraded(monkeypatch):
-    _flag(monkeypatch, "qa_fresh", True)
     out = CG.qa_gate([_qa(fresh=False)], _r())
     assert list(out) == [] and out.degraded == ("qa_stale:BULK_MARKING",)
 
 
 def test_qa_gate_keeps_a_fresh_alert(monkeypatch):
-    _flag(monkeypatch, "qa_fresh", True)
     out = CG.qa_gate([_qa()], _r())
     assert [b.kind for b in out] == ["qa_alert"] and out.degraded == ()
 
@@ -196,21 +162,13 @@ def test_qa_gate_keeps_a_fresh_alert(monkeypatch):
     ((), (), False),                                                     # pre-C5 alert, none
 ])
 def test_qa_gate_composition_cross_check(monkeypatch, refs, obs, blocks):
-    _flag(monkeypatch, "qa_fresh", True)
     out = CG.qa_gate([_qa(COMP, refs=refs)], _r(obs))
     assert (len(out) == 1) is blocks
     if not blocks:
         assert out.degraded == (f"qa_phantom:{COMP}",)
 
 
-def test_qa_gate_flag_off_blocks_stale_and_phantom(monkeypatch):
-    _flag(monkeypatch, "qa_fresh", False)
-    out = CG.qa_gate([_qa(fresh=False), _qa(COMP, refs=("x",))], _r())
-    assert [b.kind for b in out] == ["qa_alert", "qa_alert"]
-
-
 def test_collect_carries_the_qa_degraded_notes(monkeypatch):
-    _flag(monkeypatch, "qa_fresh", True)
     got = C.collect(_inputs(qa_alerts=(_qa(fresh=False),),
                             policy=C.Policy(enforce_coverage=False, condensed=True)))
     assert "qa_stale:BULK_MARKING" in got.degraded
@@ -308,25 +266,18 @@ def _ladder(policy, attempts=4):
                      policy=policy, effects=frozenset({"steer"}))
 
 
-@pytest.mark.parametrize("on", [True, False])
-def test_benchmark_ladder_top(monkeypatch, on):
-    _flag(monkeypatch, "benchmark_terminate", on)
+def test_benchmark_ladder_top():
     v = _ladder(C.Policy(benchmark=True))
-    if on:
-        assert v.outcome == "terminate_partial" and v.hir is None
-        assert v.finalize == C.TERMINATE_PARTIAL == ("failed", "benchmark_unresolved_blockers")
-    else:
-        assert v.outcome == "escalate" and v.hir.code == "HIR_FORCE_COMPLETE"
+    assert v.outcome == "terminate_partial" and v.hir is None
+    assert v.finalize == C.TERMINATE_PARTIAL == ("failed", "benchmark_unresolved_blockers")
 
 
 def test_benchmark_below_the_top_and_attended_runs_are_unchanged(monkeypatch):
-    _flag(monkeypatch, "benchmark_terminate", True)
     assert _ladder(C.Policy(benchmark=True), attempts=3).outcome == "blocked"
     assert _ladder(C.Policy(benchmark=False)).outcome == "escalate"
 
 
 def test_benchmark_deep_pivot_wall_at_the_top_terminates(monkeypatch):
-    _flag(monkeypatch, "benchmark_terminate", True)
     hosts = (Evidence("host", "10.0.0.5", True),)
     p = C.PreInputs(status="running", policy=C.Policy(benchmark=True, deep_pivot=True),
                     counters=C.Counters(wall_attempts=3,
@@ -349,16 +300,14 @@ def test_terminate_partial_render_and_noop_variant():
     assert R.log_line(v).startswith("benchmark run terminated after 4")
 
 
-def test_property_terminate_partial_keeps_the_invariants(monkeypatch):
-    """Benchmark × attempts × flag: every ladder verdict satisfies the invariants (built through
+def test_property_terminate_partial_keeps_the_invariants():
+    """Benchmark × attempts: every ladder verdict satisfies the invariants (built through
     Verdict.__post_init__) and a benchmark run never produces an HIR at the top."""
-    for on in (True, False):
-        _flag(monkeypatch, "benchmark_terminate", on)
-        for bench in (True, False):
-            for attempts in range(0, 7):
-                v = _ladder(C.Policy(benchmark=bench), attempts=attempts)
-                if bench and on:
-                    assert v.hir is None
+    for bench in (True, False):
+        for attempts in range(0, 7):
+            v = _ladder(C.Policy(benchmark=bench), attempts=attempts)
+            if bench:
+                assert v.hir is None
 
 
 # ── C8 ──────────────────────────────────────────────────────────────────────────────────
@@ -373,25 +322,15 @@ def _skip(reason=None, notes="n/a"):
 
 @pytest.mark.parametrize("reason", sorted(C.SKIP_REASONS))
 def test_canonical_skip_reasons_are_evidence(monkeypatch, reason):
-    _flag(monkeypatch, "skip_reason_ok", True)
     assert CG.integrity_skipped_rows([_skip(reason)]) == []
     assert CG.integrity_skipped_rows([_skip(reason.upper() + " ")]) == []
 
 
 @pytest.mark.parametrize("reason", [None, "", "bored", "operator"])
 def test_non_canonical_skip_still_blocks(monkeypatch, reason):
-    _flag(monkeypatch, "skip_reason_ok", True)
     rows = CG.integrity_skipped_rows([_skip(reason)])
     assert [b.kind for b in rows] == ["integrity_skipped_unevidenced"]
 
 
-def test_skip_reason_flag_off_blocks(monkeypatch):
-    _flag(monkeypatch, "skip_reason_ok", False)
-    rows = CG.integrity_skipped_rows([_skip("needs_credentials")])
-    assert [b.kind for b in rows] == ["integrity_skipped_unevidenced"]
-
-
-def test_waf_notes_still_evidence_a_skip_either_way(monkeypatch):
-    for on in (True, False):
-        _flag(monkeypatch, "skip_reason_ok", on)
-        assert CG.integrity_skipped_rows([_skip(None, notes="HTTP 429 rate limit")]) == []
+def test_waf_notes_still_evidence_a_skip():
+    assert CG.integrity_skipped_rows([_skip(None, notes="HTTP 429 rate limit")]) == []

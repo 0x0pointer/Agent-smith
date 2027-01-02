@@ -27,7 +27,7 @@ def _read_qa_alerts(qa_path: str, resumed_at: float | None = None) -> tuple:
     """The open blocking, high-urgency QA alerts in ``qa_path`` as typed ``QaAlert``s (read-only,
     fail-soft: a missing / unreadable file is no alerts). ``fresh`` reflects the state's
     ``updated_at`` (then ``ts``, then the file mtime) against ``completion.QA_FRESH_S`` (3 × the
-    120s QA daemon / qa_companion cadence) — consulted under the C5 ``qa_fresh`` flag.
+    120s QA daemon / qa_companion cadence) — used by the C5 freshness rule.
 
     ``resumed_at`` — when the scan last left an operator pause (epoch seconds). The QA daemon
     skips its cycle while the scan is not running, so the state's age only counts from then: an

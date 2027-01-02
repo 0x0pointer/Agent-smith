@@ -10,7 +10,7 @@ plus the blocker's evidence with every untrusted value fenced (``core.prompt_fen
 when an operator can (or must) discharge it, the operator path. It never names a tool, an action
 or a parameter. An open phase's obligations come from the verdict's readiness through
 ``readiness_render`` (the one readiness wording). The HIR_FORCE_COMPLETE payload shows the stored
-em-dash options (C3b — stored == displayed; flag off, the legacy colon/em-dash pair).
+em-dash options (C3b — stored == displayed).
 
 Reads (no writes): the deepen briefs (``_st._deepen_brief*`` — patchable on the facade), the
 uncovered-surface advisory line and the readiness renderer. Steering is passed in as
@@ -77,14 +77,6 @@ TERMINATED_NOOP_TEXT = (
 TERMINATE_NOTES = ("benchmark run ended with unresolved completion blockers after the attempt "
                    "limit or a progress-less keep-working streak (no operator to answer a "
                    "force-complete intervention): {tags}")
-# The legacy (flag-off) displayed options; under C3b ('hir_emdash') the payload shows the stored
-# HirRequest options instead (stored == displayed).
-FORCE_COMPLETE_OPTIONS_SHOWN = (
-    "CONTINUE — human gives specific blocker-fix instructions (recommended)",
-    "SKIP_CELLS — specify cells/endpoint types to skip",
-    "REDUCE_SCOPE — drop specific checks",
-    "ACCEPT_PARTIAL — force-complete with documented gaps",
-)
 
 
 # ── blockers ────────────────────────────────────────────────────────────────────────────
@@ -204,7 +196,7 @@ def hir_log_line(texts: list[str], attempts: int) -> str:
 
 def escalate_payload(texts: list[str], attempts: int, options=None, situation=None) -> str:
     """The HIR_FORCE_COMPLETE JSON shown to the agent. ``options`` — the stored HirRequest options
-    (C3b: stored == displayed); None => the legacy displayed set. ``situation`` — a code-owned
+    (C3b: stored == displayed); None => the force-complete ones. ``situation`` — a code-owned
     override (the C10b idle escalation states its own facts); None => the attempts wording."""
     payload = {
         "status": "HUMAN_INTERVENTION_REQUIRED",
@@ -215,7 +207,7 @@ def escalate_payload(texts: list[str], attempts: int, options=None, situation=No
             "If a pending HUMAN MESSAGE is present, REPLY first via qa_reply."
         ),
         "blockers": list(texts[:5]),
-        "options": list(options if options else FORCE_COMPLETE_OPTIONS_SHOWN),
+        "options": list(options if options else C.FORCE_COMPLETE_OPTIONS),
         "how_to_respond": "Use the dashboard 'Send to Smith' panel, or call session(action='resume', options={choice: '...', message: '...'})",
         "scan_paused": True,
     }
@@ -401,8 +393,7 @@ def shown_attempts(v: C.Verdict) -> int:
     """The attempt count a blocking verdict's ladder read: the deep-pivot wall's own budget
     (``wall_attempts``, C11) for a wall verdict, else the quality-gate ``attempts``."""
     counters = v.counters or C.Counters()
-    if C.FIX_FLAGS.get("deep_pivot_counts") and v.blockers and \
-            all(b.kind == "deep_pivot" for b in v.blockers):
+    if v.blockers and all(b.kind == "deep_pivot" for b in v.blockers):
         return counters.wall_attempts
     return counters.attempts
 
@@ -508,7 +499,7 @@ def render_text(v: C.Verdict, policy: C.Policy | None = None, steering=None) -> 
         return (PAUSED_TEXT if attended else PAUSED_SELF_TEXT).format(code=code)
     if v.outcome == "escalate":
         texts = blocker_texts(v, policy)
-        options = v.hir.options if (v.hir is not None and C.FIX_FLAGS.get("hir_emdash")) else None
+        options = v.hir.options if v.hir is not None else None
         situation = v.hir.situation if (_stalled(v) and v.hir is not None) else None
         return escalate_payload(texts, shown_attempts(v), options,
                                 situation) + steer_block(steering)
