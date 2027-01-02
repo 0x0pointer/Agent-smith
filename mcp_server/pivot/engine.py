@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 from core.netextract import valid_host
 from core.session.host_reach import DEAD_END, REACHED, UNKNOWN
-from mcp_server.pivot.reach import failure_verdict
+from mcp_server.pivot.reach import failure_verdict, page_verdict
 
 # A compact, high-signal internal service port set (scan breadth without a 1000-port
 # sweep through a slow foothold/SSRF channel).
@@ -259,15 +259,15 @@ def classify_ssrf(resp: dict, *, timeout_s: int, baseline: dict | None = None) -
     What an error text means for the host is ``reach.failure_verdict``'s call.
 
     With a ``baseline`` response (a probe to a KNOWN-CLOSED host:port), a reply whose
-    status matches and whose body length is within 10% is treated as ``closed`` — the
-    differential kills a reflecting wrapper that returns 200 for everything."""
+    status matches and whose body length is within 10% is an ``error``: a wrapper that answers
+    everything alike says nothing, neither that the port is open nor that the host exists."""
     err = (resp.get("error") or "").lower()
     body = (resp.get("body") or "")
     status = resp.get("status") or 0
     elapsed = resp.get("elapsed") or 0
-    text = err + " " + body[:2000].lower()
-
-    failure = failure_verdict(text)
+    page = body[:2000].lower()
+    failure = (failure_verdict(err) if err else None) or (
+        failure_verdict(page) if status >= 500 else page_verdict(page))
     if failure == DEAD_END or elapsed >= max(1.0, timeout_s * 0.9):
         return "filtered"
     if failure == REACHED:
@@ -276,7 +276,7 @@ def classify_ssrf(resp: dict, *, timeout_s: int, baseline: dict | None = None) -
         b_status = baseline.get("status") or 0
         b_len = len(baseline.get("body") or "")
         if status and status == b_status and b_len and abs(len(body) - b_len) <= max(1, b_len // 10):
-            return "closed"
+            return "error"
     if failure == UNKNOWN:
         return "error"
     if status and status != 0:

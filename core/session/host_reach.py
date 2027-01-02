@@ -83,8 +83,8 @@ def credit(verdicts: dict[str, str]) -> None:
     """Apply the verdicts of one probe, whichever skill was active.
 
     A reach covers ``network-assess``, and the exploitation skill at work when there is one: a port
-    scan by itself is not a shell, a pivot or a reused credential, so the others stay pending. A dead-end counts for every host skill,
-    and never downgrades a host that was reached. Reaches are applied first, because a new route
+    scan by itself is not a shell, a pivot or a reused credential, so the others stay pending.
+    A dead-end counts for every host skill, and never downgrades a host that was reached. Reaches are applied first, because a new route
     reopens earlier dead-ends and must not reopen one from this same probe."""
     try:
         if not _sess._current:
@@ -101,9 +101,14 @@ def credit(verdicts: dict[str, str]) -> None:
 
 def _reach(host: str) -> bool:
     entries, recon = _entries(_sess._current), _recon(_sess._current)
-    improved = (not route_exists(_sess._current)
-                or any(host in e.get("unreachable", []) for e in entries))
+    # A promoted host reached for the first time: either the first route, or a better one.
+    improved = (host in recon.get("discovered", []) and host not in recon.get("covered", [])
+                and (not route_exists(_sess._current) or host in recon.get("unreachable", [])))
     changed = False
+    for e in entries:
+        if host in e.get("unreachable", []):
+            e["unreachable"].remove(host)
+            changed = True
     for e in (recon, _active(_sess._current)):
         if host in e.get("discovered", []) and host not in e.setdefault("covered", []):
             e["covered"].append(host)
@@ -119,6 +124,8 @@ def _reach(host: str) -> bool:
 
 
 def _dead_end(host: str) -> bool:
+    if host in _recon(_sess._current).get("covered", []):
+        return False                            # one silent port on a host that did answer
     changed = False
     for e in _entries(_sess._current):
         if host in e.get("discovered", []) and host not in e.get("covered", []):

@@ -41,6 +41,11 @@ _LINE_FAIL_RE = re.compile(r"fail|error|unable|cannot|can't|could not|couldn't",
 # A connection that failed for a reason it does not name.
 _CONNECT_FAIL_RE = re.compile(r"could not connect|couldn't connect|failed to connect|could not resolve|"
                               r"couldn't resolve|name or service not known|name resolution", re.IGNORECASE)
+_FETCH_ERROR_RE = re.compile(
+    r"connection (?:was )?refused|econnrefused|connection reset|etimedout|"
+    r"(?:connection|operation|request|read|connect) timed out|timed out after|connect(?:ion)? timeout|"
+    r"no route to host|(?:host|network) is unreachable|could(?:n't| not) (?:connect|resolve)|failed to connect|"
+    r"name or service not known|failure in name resolution", re.IGNORECASE)
 # Port-scanner output lines that list an open port for one host: naabu text "10.0.0.5:80",
 # naabu JSON lines '{"host":"…","port":80}'.
 _LINE_HOSTPORT_RE = re.compile(r'^\s*[\w.\-\[\]:]+:\d{1,5}\s*$|^\s*\{.*"port"\s*:\s*"?\d')
@@ -226,6 +231,13 @@ def failure_verdict(text: str) -> str | None:
     if _LINE_NEG_RE.search(text) or "filtered" in text.lower():
         return DEAD_END
     return UNKNOWN if _CONNECT_FAIL_RE.search(text) else None
+
+
+def page_verdict(body: str) -> str | None:
+    """``failure_verdict`` of a page that was served normally: only a fetcher's own error message
+    counts, not a word like "timeout" or "filtered" that any live page may contain."""
+    hits = _FETCH_ERROR_RE.findall(body)
+    return failure_verdict("\n".join(hits)) if hits else None
 
 
 def probe_verdict(rec: dict) -> str:

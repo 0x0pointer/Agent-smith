@@ -78,3 +78,19 @@ def test_a_reach_covers_the_exploitation_skill_at_work_only():
         assert cov["post-exploit"]["covered"] == ["t.example"] and cov["reverse-shell"]["covered"] == []
     finally:
         session._current = None
+
+
+def test_dead_hosts_are_reopened_by_a_new_route_only_once(hosts):
+    host_reach.credit({"10.0.0.1": "reached", "10.0.0.2": "dead_end"})
+    for _ in range(2):                          # one port of a reached host stays silent, another answers
+        host_reach.credit({"10.0.0.1": "dead_end"})
+        host_reach.credit({"10.0.0.1": "reached"})
+        assert host_reach.pending() == []
+
+
+def test_reaching_the_public_target_reopens_no_internal_host(hosts):
+    host_reach.credit({"10.0.0.1": "dead_end", "10.0.0.2": "dead_end"})
+    host_reach.owe_exploitation(["t.example"])
+    session._current["skill"] = "post-exploit"
+    host_reach.credit({"t.example": "reached"})
+    assert host_reach.pending() == []

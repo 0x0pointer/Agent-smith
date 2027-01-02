@@ -139,11 +139,11 @@ def test_classify_ssrf_elapsed_is_filtered():
 
 def test_classify_ssrf_baseline_differential():
     baseline = {"status": 200, "body": "CANT CONNECT TO HOST"}
-    # same status + near-identical body length as the known-closed baseline ⇒ closed,
-    # defeating a wrapper that returns 200 for everything.
+    # same status + near-identical body length as the known-closed baseline ⇒ no signal: the
+    # wrapper answers the same for a host that does not exist.
     v = engine.classify_ssrf({"status": 200, "body": "CANT CONNECT TO PORT"},
                              timeout_s=15, baseline=baseline)
-    assert v == "closed"
+    assert v == "error"
 
 
 # ── exec_cmd / blind_recon / ssrf_scan (async, stubbed senders) ─────────────────────
@@ -356,3 +356,8 @@ def test_blind_recon_tells_a_refusal_from_no_route():
     res = engine.parse_blind_recon("PIVOTNOROUTE 10.0.0.5:22\nPIVOTERROR nosuch:22\n")
     assert not res["10.0.0.5"]["reached"] and not res["nosuch"]["reached"]
     assert probe_verdict(res["10.0.0.5"]) == "dead_end" and probe_verdict(res["nosuch"]) == "unknown"
+
+
+@pytest.mark.parametrize("body", ["12 filtered results", "Session timeout: 30 minutes", "How name resolution works"])
+def test_a_live_page_is_open_whatever_words_it_uses(body):
+    assert engine.classify_ssrf({"status": 200, "body": body}, timeout_s=15) == "open"
