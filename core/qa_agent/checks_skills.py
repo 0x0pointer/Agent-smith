@@ -227,10 +227,9 @@ def _check_post_exploit_depth(session_data: dict) -> list[dict]:
     shell / container escape / actual pivot — the run_2 gap where RCE never became
     shell access. Non-blocking (the gates themselves enforce at completion on the full
     profile); this surfaces it mid-scan so the model chains it WHILE it still holds the
-    access. Fires per gate only when that gate is pending AND actually requires the
-    skill AND the skill has not run."""
-    gates = session_data.get("gates", [])
-    skills_run = {e.get("skill") for e in session_data.get("skill_history", [])}
+    access. Fires while the gate still owes the skill, by the same rule as completion."""
+    from core.session.readiness import owed_gates
+    owed = {g["gate_id"]: g["missing_skills"] for g in owed_gates(session_data)}
     checks = [
         ("post_exploit_rce", "reverse-shell", "SHELL_ESCALATION",
          "RCE is confirmed but /reverse-shell has NOT run — command execution is not a "
@@ -253,10 +252,7 @@ def _check_post_exploit_depth(session_data: dict) -> list[dict]:
     ]
     alerts: list[dict] = []
     for gid, skill, code, msg in checks:
-        g = next((x for x in gates if x.get("id") == gid), None)
-        if (g and g.get("status") == "pending"
-                and skill in g.get("required_skills", [])
-                and skill not in skills_run):
+        if skill in owed.get(gid, ()):
             alerts.append({"code": f"MISSING_{code}", "urgency": "high", "blocking": False,
                            "message": msg})
     return alerts
@@ -594,7 +590,7 @@ def _check_stuck_retrieval_escalation(
     # escalation stays as the fallback for when no confirmed foothold is open.
     try:
         from core.weaponization import next_recipe
-        _weap = next_recipe({"findings": findings})
+        _weap = next_recipe(findings_data)
     except Exception:
         _weap = None
     _weap_lead = (

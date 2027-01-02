@@ -112,8 +112,8 @@ def _build_recovery_result(
     # the model chains findings without being asked — the "system gets smarter as
     # it learns" behavior. Top 3, fenced. Fail-soft (never break recovery).
     try:
-        from core.graph import build_graph, rank_findings
-        from core.session.phases import proposable_chains
+        from core.graph import build_graph
+        from core.session.phases import findings_to_deepen, proposable_chains
         _g = build_graph()
         chains = proposable_chains(data, _g)
         if chains:
@@ -124,7 +124,7 @@ def _build_recovery_result(
                 for c in chains[:3]
             ]
         # WF-A5: push the single highest-value finding to deepen next.
-        ranked = rank_findings(_g)
+        ranked = findings_to_deepen(data, _g)
         if ranked:
             top = ranked[0]
             result["deepen_next"] = {"finding": _fence(top["label"]),

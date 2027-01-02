@@ -210,6 +210,8 @@ def evaluate_rate_limit(statuses: list[int], headers_list: list[dict]) -> dict:
     """
     if any(s in evidence.AUTH_BLOCKED for s in statuses):
         return _verdict("blocked", "auth blocked the rate-limit burst")
+    if statuses and all(s == 405 for s in statuses):
+        return _verdict("blocked", "the endpoint refused the method, so nothing was throttled or let through")
     if any(s == 429 for s in statuses):
         return _verdict("clean", "429 returned — rate limiting enforced")
     for h in headers_list:

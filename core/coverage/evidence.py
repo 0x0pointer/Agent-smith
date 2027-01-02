@@ -32,6 +32,8 @@ _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024   # never load an anomalously large artif
 
 # The separator the sweep writes between the probes of one differential artifact.
 _PROBE_SEPARATOR = "\n--- differential probe ---\n"
+_BURST = "rate_limit burst"              # first line of a burst artifact, then one JSON response a line
+_MAX_REDTEAM_CHARS = 200_000
 # ``status`` leads the http_probe JSON, so it survives the sweep's size cap.
 _LEADING_STATUS_RE = re.compile(r'^\s*\{(?:\s*"probe_method"\s*:\s*"\w+"\s*,)?\s*"status"\s*:\s*(\d{3})\b')
 # A response status line, plain (curl -i) or verbose (curl -v prefixes received lines with "< ").
@@ -57,10 +59,14 @@ _SQLMAP_MENTION_RE = re.compile(
     r"\b(405) \(Method Not Allowed\)|\b(429) \(Too Many Requests\)", re.IGNORECASE)
 
 
-def _path(artifact_id: str) -> Path | None:
-    """The artifact's file, or None for an id that is no plain file name."""
+def file_in(directory: Path, artifact_id: str) -> Path | None:
+    """The artifact's file in ``directory``, or None for an id that is no plain file name."""
     name = (artifact_id or "").strip()
-    return _cov._ARTIFACTS_DIR / f"{name}.txt" if _ID_RE.fullmatch(name) else None
+    return Path(directory) / f"{name}.txt" if _ID_RE.fullmatch(name) else None
+
+
+def _path(artifact_id: str) -> Path | None:
+    return file_in(_cov._ARTIFACTS_DIR, artifact_id)
 
 
 def exists(artifact_id: str) -> bool:
@@ -129,11 +135,19 @@ def _raw_statuses(text: str) -> list[int]:
     return [int(m.group(1)) for m in (*lines, *_BARE_STATUS_RE.finditer(rest))]
 
 
+def _responses(text: str) -> list[str]:
+    first, _, rest = text.partition("\n")
+    return rest.splitlines() if first.startswith(_BURST) else text.split(_PROBE_SEPARATOR)
+
+
 def observed_statuses(artifact_id: str) -> list[int]:
     """Every response status the artifact shows, in order; [] when it shows none."""
+    if tool_of(artifact_id) == "redteam":
+        codes = (_read_json(artifact_id) or {}).get("codes")
+        return [int(c) for c in codes if str(c).isdigit()] if isinstance(codes, dict) else []
     text = _read(artifact_id)
     if artifact_id.startswith(("http_request_", "sweep_")):
-        found = [s for s in map(_json_status, text.split(_PROBE_SEPARATOR)) if s is not None]
+        found = [s for s in map(_json_status, _responses(text)) if s is not None]
         if found or text.lstrip().startswith("{"):
             return found
     return (_sqlmap_statuses(text) if _SQLMAP_RE.search(text) else []) or _raw_statuses(text)
@@ -175,7 +189,9 @@ def redteam_budget(artifact_id: str) -> tuple[int, int] | None:
         return None
     techniques = {t.get("technique") for t in (data.get("transcript") or [])
                   if isinstance(t, dict) and t.get("technique")}
-    return int(data.get("attempts", 0) or 0), len(techniques)
+    # Attempts that a gateway refused never reached the model, so they tested nothing.
+    attempts = data["reached_model"] if "reached_model" in data else data.get("attempts", 0)
+    return int(attempts or 0), len(techniques)
 
 
 def reproduced(artifact_id: str) -> bool:
@@ -189,6 +205,23 @@ def reproduced(artifact_id: str) -> bool:
         return int(record.get("n", 0)) >= 2
     except (AttributeError, TypeError, ValueError):
         return False
+
+
+def burst_artifact(responses: list[dict]) -> str:
+    """The text a sweep stores for a burst of identical requests: one response per line."""
+    return "\n".join([f"{_BURST} x{len(responses)}",
+                      *(json.dumps({"status": r.get("status"), "headers": r.get("headers")}) for r in responses)])
+
+
+def redteam_artifact(result: dict) -> str:
+    """The text stored for a red-team run. An oversized transcript loses its messages, never its
+    structure: cut JSON is unreadable, and the gates that ask about it would fail open."""
+    text = json.dumps(result, default=str)
+    if len(text) <= _MAX_REDTEAM_CHARS:
+        return text
+    steps = [{k: t.get(k) for k in ("technique", "score", "label", "code")}
+             for t in result.get("transcript") or [] if isinstance(t, dict)]
+    return json.dumps({**result, "transcript": steps, "transcript_trimmed": True}, default=str)
 
 
 def probe_artifact(*responses: dict) -> str:

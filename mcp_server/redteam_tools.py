@@ -48,8 +48,9 @@ def _store_artifact(result: dict, label: str = "redteam") -> None:
         from core import session as _sess
         if (_sess.get() or {}).get("status") != "running":
             return
+        from core.coverage.evidence import redteam_artifact
         from mcp_server.scan_engine.artifacts import store_artifact
-        result["artifact_id"] = store_artifact(label, json.dumps(result, default=str)[:200_000])
+        result["artifact_id"] = store_artifact(label, redteam_artifact(result))
     except Exception:
         pass
 

@@ -86,10 +86,10 @@ def _check_na_abuse(coverage_data: dict) -> dict | None:
     matrix = coverage_data.get("matrix", [])
     if not matrix:
         return None
-    addressed = [c for c in matrix if c.get("status") not in ("pending", None, "")]
+    from core.coverage.health import is_addressed, is_unverified_na
+    addressed = [c for c in matrix if is_addressed(c)]
     if len(addressed) < 10:
         return None
-    from core.coverage.health import is_unverified_na
     na_count = sum(1 for c in addressed if is_unverified_na(c))
     rate = na_count / len(addressed)
     if rate <= 0.35:

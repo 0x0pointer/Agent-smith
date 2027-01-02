@@ -62,6 +62,12 @@ def is_unverified_na(cell: dict) -> bool:
     return cell.get("status") == "not_applicable" and not na_is_evidenced(cell)
 
 
+def explains_na(notes: str, bypasses: str) -> bool:
+    """Does the note say why the class's known bypasses don't apply (or at least say something)?"""
+    notes = str(notes or "")
+    return len(notes) >= 40 or any(b in notes.lower() for b in bypasses.lower().split(", "))
+
+
 def is_documented_skip(cell: dict) -> bool:
     return (cell.get("status") == "skipped"
             and str(cell.get("skip_reason") or "").strip().lower() in DOCUMENTED_SKIP_REASONS)

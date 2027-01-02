@@ -1223,14 +1223,19 @@ async def test_structural_na_closure_is_evidenced_not_untooled(coverage_file):
 # WS-A2 — unverified-N/A reclassified to skipped
 # ---------------------------------------------------------------------------
 
-def test_reclassify_unverified_na_rules():
+def test_reclassify_unverified_na_rules(tmp_path, monkeypatch):
     from core.coverage import reclassify_unverified_na
     # probeable + no basis + no artifact → downgrade
     assert reclassify_unverified_na("not_applicable", "nosqli", "", "") == ("skipped", "unverified_na")
     # probeable + fact basis → exempt (structural, evidenced)
     assert reclassify_unverified_na("not_applicable", "nosqli", "", "fact") is None
     # probeable + probe artifact → exempt
+    import core.coverage as cov
+    monkeypatch.setattr(cov, "_ARTIFACTS_DIR", tmp_path)
+    (tmp_path / "http_request_1_a.txt").write_text("{}")
     assert reclassify_unverified_na("not_applicable", "sqli", "http_request_1_a", "") is None
+    # an artifact id that names nothing is no evidence
+    assert reclassify_unverified_na("not_applicable", "sqli", "made_up", "") == ("skipped", "unverified_na")
     # non-probeable (cross-cutting) → never downgraded
     assert reclassify_unverified_na("not_applicable", "csrf", "", "") is None
     assert reclassify_unverified_na("not_applicable", "jwt", "", "") is None

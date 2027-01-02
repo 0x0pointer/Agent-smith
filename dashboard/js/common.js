@@ -872,7 +872,7 @@
 
     // Pending gates
     const gatesAlert = document.getElementById('cmd-gates-alert');
-    const pending = session.pending_gates || [];
+    const pending = (window._phaseData || {}).gates || [];
     if (pending.length && gatesAlert) {
       document.getElementById('cmd-gates-count').textContent =
         pending.length + ' gate' + (pending.length > 1 ? 's' : '') + ' pending';

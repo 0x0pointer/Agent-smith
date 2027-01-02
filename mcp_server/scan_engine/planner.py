@@ -241,12 +241,14 @@ def _add_graph_steer(recommended: list[str]) -> None:
     deterministic graph query. Fail-soft + fenced (target-derived text); capped at
     _GRAPH_STEER_MAX per turn so a small context window isn't flooded."""
     try:
-        from core.graph import build_graph, next_targets, rank_findings
+        from core.graph import build_graph, next_targets
         g = build_graph()
         steers: list[str] = []
         steers += _graph_bridge_steer(g)        # Fix 2 — ready-made chain (top value)
         steers += _graph_dataflow_steers(g)     # Fix 1 — auth/cred/pivot dataflow
-        ranked = rank_findings(g)
+        from core import findings as _findings
+        from core.session.phases import findings_to_deepen
+        ranked = findings_to_deepen(_findings._load(), g)
         if ranked:
             top = ranked[0]
             steers.append(

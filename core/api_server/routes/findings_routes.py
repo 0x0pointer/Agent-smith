@@ -216,9 +216,9 @@ async def api_graph(request: Request) -> JSONResponse:
              "candidate_chains": [], "ranked_findings": [], "next_targets": []}
     try:
         from core import session as scan_session
-        from core.graph import build_graph, next_targets, rank_findings, render_view
+        from core.graph import build_graph, next_targets, render_view
         from core.graph import model as gm
-        from core.session.phases import proposable_chains
+        from core.session.phases import findings_to_deepen, proposable_chains
         _state = getattr(request, "state", None)
         run_id = getattr(_state, "run_id", None) if _state is not None else None
         if run_id:
@@ -242,13 +242,9 @@ async def api_graph(request: Request) -> JSONResponse:
         # Worklist semantics: "Proposed kill-chains" and "Deepen next" should DRAIN to
         # empty as work is proven — mirroring "next_targets", which empties when 0 cells
         # pend. Subtract chains already proven & filed via report(action='chain').
-        cands = proposable_chains(fnd_snap, g, chained=_fids_from_proven_titles(fnd_snap.get("findings", [])))
-        # "Deepen next" = findings still in UNPROVEN work: source of an open candidate
-        # chain, or carrying a pending escalation lead. Everything worked → empty.
-        open_fids = {fid for c in cands for fid in (c.get("finding_ids") or [])}
-        open_fids |= {f.id.split(":", 1)[1] for f in g.of_kind(gm.FINDING)
-                      if g.out_edges(f.id, gm.ESCALATES_TO)}
-        ranked = [r for r in rank_findings(g) if r["finding_id"] in open_fids]
+        chained = _fids_from_proven_titles(fnd_snap.get("findings", []))
+        cands = proposable_chains(fnd_snap, g, chained=chained)
+        ranked = findings_to_deepen(fnd_snap, g, chained=chained)
 
         # Serialize the graph for the World Model tab via the interest-ranked render
         # projection (#182). The old code took an insertion-order list(g.nodes)[:500]

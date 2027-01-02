@@ -312,21 +312,24 @@ def _phase_readiness(request: Request, cur: dict):
         artifact_exists=lambda aid: f"{aid}.txt" in stored))
 
 
-def _phase_outlook(request: Request, cur: dict) -> tuple[str | None, list[dict]]:
-    """(the phase this scan could advance to, what it still owes). An autonomous run moves the phase
+def _phase_outlook(request: Request, cur: dict) -> tuple[str | None, list[dict], list[dict]]:
+    """(the phase this scan could advance to, what it still owes, the gates with skills still owed). An autonomous run moves the phase
     itself, so only an OPERATOR-GATED one gets the live hint: its persisted ``phase_advice`` is
     refreshed by write paths it is steered away from. Fail-soft: the persisted hint, nothing owed."""
     stored = cur.get("phase_advice")
     if cur.get("status") != "running":
-        return stored, []
+        return stored, [], []
     try:
         from core.session import gates as _gates
+        from core.session import readiness as _readiness
         r = _phase_readiness(request, cur)
         owed = [{"kind": o.kind, "why": o.why, "count": o.count} for o in r.owed(r.phase)]
-        return (r.next_phase if _gates._phases_operator_gated(cur) else stored), owed
+        gates = [{"id": gid, "required_skills": skills}
+                 for gid, skills in _readiness.owed_skills_by_gate(r).items() if skills]
+        return (r.next_phase if _gates._phases_operator_gated(cur) else stored), owed, gates
     except Exception:
         _log.debug("live phase readiness failed", exc_info=True)
-        return stored, []
+        return stored, [], []
 
 
 @router.get("/api/phase")
@@ -336,11 +339,12 @@ async def api_phase(request: Request) -> JSONResponse:
         from core.session import phases as _phases
         cur = _phase_session(request)
         phase = _phases.current_phase(cur)
-        advice, owed = _phase_outlook(request, cur)
+        advice, owed, gates = _phase_outlook(request, cur)
         return JSONResponse({
             "phase": phase,
             "label": _phases.phase_label(phase),
             "advice": advice,                           # phase it COULD advance to (advisory only)
+            "gates": gates,                             # skill-chain gates with the skills still missing
             "owed": owed,                               # what holds the phase, from phase readiness
             "next": _phases.forced_next(phase),         # the next forward phase (for the button)
             "phases": list(_phases.PHASES),

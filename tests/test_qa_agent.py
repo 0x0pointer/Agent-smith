@@ -1075,7 +1075,7 @@ def test_na_abuse_fires_high_na_rate(tmp_path, monkeypatch):
 
     matrix = (
         [{"status": "not_applicable"}] * 8 +
-        [{"status": "tested"}] * 2
+        [{"status": "tested_clean"}] * 2
     )
     alert = _check_na_abuse({"matrix": matrix})
     assert alert is not None
@@ -1092,7 +1092,7 @@ def test_na_abuse_directive_injected(tmp_path, monkeypatch):
 
     matrix = (
         [{"status": "not_applicable"}] * 8 +
-        [{"status": "tested"}] * 2
+        [{"status": "tested_clean"}] * 2
     )
     _check_na_abuse({"matrix": matrix})
     q = st_mod.SteeringQueue()

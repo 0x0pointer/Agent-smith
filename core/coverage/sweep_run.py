@@ -23,7 +23,7 @@ from core import logger as log
 from core import oob
 from core.session import assets
 from . import autoclose, sweep
-from .evidence import AUTH_BLOCKED, probe_artifact
+from .evidence import AUTH_BLOCKED, burst_artifact, probe_artifact
 from .payloads import build_probe, resolve_url
 
 # Bound the sub-probe: one sqlmap cell must not burn the default 600s and stall the whole
@@ -226,8 +226,7 @@ class _Run:
         auth = self.probes.auth_headers() or None
         seen = [await self.probes.http(f"{self.target}{ep.get('path', '')}", method, auth)
                 for _ in range(_RATE_LIMIT_BURST)]
-        lines = [json.dumps({"status": r.get("status"), "headers": r.get("headers")}) for r in seen]
-        artifact_id = self.probes.store("sweep", f"rate_limit burst x{len(seen)}\n" + "\n".join(lines))
+        artifact_id = self.probes.store("sweep", burst_artifact(seen))
         return artifact_id, sweep.evaluate_rate_limit([r.get("status", 0) for r in seen],
                                                       [r.get("headers", {}) for r in seen])
 

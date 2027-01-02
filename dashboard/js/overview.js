@@ -51,7 +51,7 @@ function ovRenderKpis(findings, covMeta, session) {
 function ovRenderAttention(session, findings, usage) {
   const el = document.getElementById('ov-attention'); if (!el) return;
   const items = [];
-  const gates = session.pending_gates || [];
+  const gates = (window._phaseData || {}).gates || [];
   gates.forEach(g => items.push({ icon: '⛔', text: `Gate: ${ovEsc(g.id || g)} — ${ovEsc((g.required_skills || []).join(', '))}`, cls: 'ov-att-gate' }));
   if (session.intervention_required) items.push({ icon: '⏸', text: 'Human intervention required — see the banner above', cls: 'ov-att-hir' });
   // What the last completion attempt was blocked by, as completion itself decided it.

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from core import taxonomy as _tax
 from core.coverage import evidence as _evidence
-from core.coverage.health import NO_AUTOCLOSER_TYPES, SKIP_REASONS, TESTED
+from core.coverage.health import NO_AUTOCLOSER_TYPES, SKIP_REASONS, TESTED, explains_na, is_unverified_na
 
 
 # ---------------------------------------------------------------------------
@@ -40,8 +40,7 @@ def _na_bypass_warning(status: str, inj_type: str, notes: str) -> str:
     if status != "not_applicable" or inj_type not in _BYPASS_REQUIRED_TYPES:
         return ""
     bypass_technique = _BYPASS_REQUIRED_TYPES[inj_type]
-    keywords = bypass_technique.lower().split(", ")
-    if any(kw in notes.lower() for kw in keywords) or len(notes) >= 40:
+    if explains_na(notes, bypass_technique):
         return ""
     return (
         f"INTEGRITY WARNING: marking {inj_type} as N/A without explaining "
@@ -158,7 +157,7 @@ def reclassify_unverified_na(
         return None
     if inj_type not in _tax.PROBEABLE_INJECTION_TYPES:
         return None
-    if (artifact_id and artifact_id.strip()) or (na_basis and na_basis.strip()):
+    if _evidence.exists(artifact_id) or (na_basis and na_basis.strip()):
         return None
     return ("skipped", "unverified_na")
 
@@ -269,8 +268,7 @@ def _validate_na_substance(
     same = sum(
         1 for c in (matrix or [])
         if c.get("id") != target_id
-        and c.get("status") == "not_applicable"
-        and not (c.get("artifact_id") or c.get("na_basis"))
+        and is_unverified_na(c)
         and _normalize_na_note(c.get("notes", "")) == body
     )
     if same >= _NA_NOTE_FANOUT_CAP:

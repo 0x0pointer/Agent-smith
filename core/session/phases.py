@@ -190,9 +190,8 @@ def _pursued(f: dict, chain_fids: set) -> bool:
 
 
 def _artifact_on_disk(artifact_id: str, artifact_exists=None) -> bool:
-    """True if ``artifacts/<artifact_id>.txt`` exists — the same disk-existence convention as
-    mcp_server.scan_engine.artifacts.artifact_exists, replicated here via core.paths so this core
-    predicate never imports mcp_server. ``artifact_exists`` (optional) replaces the disk check —
+    """True if ``artifacts/<artifact_id>.txt`` exists — the rule of
+    core.coverage.evidence, on this process's artifacts. ``artifact_exists`` (optional) replaces the disk check —
     the injection seam a pure snapshot uses. Fail-soft → False (a raising checker counts as
     'not on disk', so the STRICT bar never loosens on an error)."""
     if artifact_exists is not None:
@@ -202,8 +201,9 @@ def _artifact_on_disk(artifact_id: str, artifact_exists=None) -> bool:
             return False
     try:
         from core import paths as _paths
-        aid = (artifact_id or "").strip()
-        return bool(aid) and (_paths.ARTIFACTS_DIR / f"{aid}.txt").exists()
+        from core.coverage.evidence import file_in
+        path = file_in(_paths.ARTIFACTS_DIR, artifact_id)
+        return bool(path and path.exists())
     except Exception:
         return False
 
@@ -436,6 +436,21 @@ def proposable_chains(findings_data: dict, g=None, *, chained=()) -> list[dict]:
         return c.get("kind") not in _BRIDGE_KINDS or id(c) in open_now
 
     return [c for c in cands if _worth(c)]
+
+
+def findings_to_deepen(findings_data: dict, g=None, *, chained=()) -> list[dict]:
+    """The findings still worth deepening, most promising first: in an open chain, with a pending
+    lead, or a high/critical one that was not driven onward. Never a false positive."""
+    import core.graph as _g
+    g = _g.build_graph() if g is None else g
+    done = _chain_fids(findings_data) | set(chained)
+    open_ids = {x for c in proposable_chains(findings_data, g, chained=chained) for x in c.get("finding_ids") or []}
+    for f in findings_data.get("findings", []) or []:
+        if isinstance(f, dict) and f.get("status", "confirmed") != "false_positive" and (
+                any(l.get("status") == "pending" for l in _lead_dicts(f))
+                or (str(f.get("severity") or "").lower() in ("high", "critical") and not _pursued(f, done))):
+            open_ids.add(f.get("id"))
+    return [r for r in _g.rank_findings(g) if r["finding_id"] in open_ids]
 
 
 def open_bridges(findings_data: dict) -> int:

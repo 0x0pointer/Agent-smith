@@ -328,9 +328,7 @@ def suspect_na_cells(cells: Sequence[dict], bypass_types: Mapping) -> list[str]:
     for c in cells:
         if c["status"] != "not_applicable" or c["injection_type"] not in bypass_types:
             continue
-        cell_notes = c.get("notes", "")
-        keywords = bypass_types[c["injection_type"]].lower().split(", ")
-        if not any(kw in cell_notes.lower() for kw in keywords) and len(cell_notes) < 40:
+        if not health.explains_na(c.get("notes", ""), bypass_types[c["injection_type"]]):
             suspect.append(f"{c['id']} ({c['injection_type']})")
     return suspect
 

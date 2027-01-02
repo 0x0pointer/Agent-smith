@@ -128,7 +128,7 @@
     Object.values(epGroups).forEach(({ ep, params }) => {
       const s = epSummary(ep.id);
       const totalCells = s.pending + s.in_progress + s.tested_clean + s.vulnerable + s.not_applicable + s.skipped;
-      const doneCells = s.tested_clean + s.vulnerable + s.not_applicable + s.skipped;
+      const doneCells = s.tested_clean + s.vulnerable + s.not_applicable;   // a skip is a deferral (coverage.health)
       const vulnBadge = s.vulnerable ? `<span style="color:var(--danger);margin-left:.5rem">${s.vulnerable} vuln</span>` : '';
       const progBadge = s.in_progress ? `<span style="color:var(--purple);margin-left:.5rem">${s.in_progress} in progress</span>` : '';
       const isOpen = _openCovEndpoints.has(ep.id);
