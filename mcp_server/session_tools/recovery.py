@@ -96,9 +96,9 @@ def _terminal_recovery_brief(scan_status: str, current: dict) -> str | None:
     if current.get("triage_requested"):
         try:
             from core.findings import _load as _load_findings
-            from core.adjunction import pending_findings
+            from core.adjunction import TRIAGE_SEVERITIES, pending_findings
             from core.adjunction.directive import build_adjudication_directive
-            pending = pending_findings(_load_findings())
+            pending = pending_findings(_load_findings(), severities=TRIAGE_SEVERITIES)
         except Exception:
             pending = []
         return json.dumps({

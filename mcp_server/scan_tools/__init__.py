@@ -6,6 +6,8 @@ the public import surface identical: `import mcp_server.scan_tools` still
 registers the `@mcp.tool()` `scan` dispatcher, and every name previously
 importable from the module is re-exported here.
 """
+import os
+
 from core import cost as cost_tracker
 from core import logger as log
 from core import session as scan_session
@@ -68,7 +70,7 @@ _DISPATCH = {
 }
 
 
-def _ensure_session_for_tool(target: str) -> None:
+def _ensure_session_for_tool(target: str) -> str | None:
     """Auto-start a session when the model skipped session(action='start'), WITHOUT
     clobbering a scan that is still running on disk (IMPROVEMENT-PLAN 1.1).
 
@@ -76,19 +78,29 @@ def _ensure_session_for_tool(target: str) -> None:
     auto-start would re-initialise over the live scan — resetting depth to 'thorough'
     and the target to THIS tool's target (often a promoted pivot host) and wiping
     known_assets + the wishlist. resume_if_running() reconciles with disk and hands
-    back the live scan so we resume it instead of clobbering."""
+    back the live scan so we resume it instead of clobbering.
+
+    An ENDED scan is never re-initialised while a triage pass runs on it, nor by a platform
+    run's agent (its session IS the run): the tool call proceeds or is refused as the scan gate
+    decides. Returns the refusal, or None to go ahead."""
     current = scan_session.get()
     if current and current.get("status") == "running":
-        return
+        return None
     resumed = scan_session.resume_if_running()
     if resumed is not None:
         log.note(
             f"Auto-start skipped — resumed live scan on {resumed.get('target')!r} "
             f"(depth={resumed.get('depth')}); tool target={target!r} not clobbering it"
         )
-        return
+        return None
+    ended = scan_session.get() or {}
+    if ended.get("target") and ended.get("status") != "running" and (
+            ended.get("triage_requested") or os.environ.get("SMITH_RUN_ID")):
+        from mcp_server.scan_engine.envelope.gates import _check_scan_gate
+        return _check_scan_gate("scan")
     scan_session.start(target=target, depth="thorough")
     log.note(f"Auto-started session for target={target} (model skipped session start)")
+    return None
 
 
 @mcp.tool()
@@ -132,7 +144,9 @@ async def scan(tool: str, target: str, flags: str = "", options: dict | str | No
 
     # Auto-start session if model skipped session(action="start") — guarded so a
     # respawned process doesn't re-initialise over a live scan (IMPROVEMENT-PLAN 1.1).
-    _ensure_session_for_tool(target)
+    refused = _ensure_session_for_tool(target)
+    if refused:
+        return refused
 
     handler = _DISPATCH.get(tool)
     if not handler:

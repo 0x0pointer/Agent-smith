@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -986,12 +987,28 @@ def _resume_prompt() -> str:
     )
 
 
+_START_LOCKS: dict[str, threading.RLock] = {}
+_START_LOCKS_GUARD = threading.Lock()
+
+
+def _start_lock(run_id: str) -> threading.RLock:
+    """Serialises "is an agent alive? if not, start one" per run, so two requests close together
+    cannot both start one."""
+    with _START_LOCKS_GUARD:
+        return _START_LOCKS.setdefault(run_id, threading.RLock())
+
+
 def resume_run(run_id: str, prompt: str | None = None) -> dict:
     """Start the run's agent again after it went idle.
 
     No-op when the worker is still running (a second agent on the same run would
     double-write its state) or when the run has ended.
     """
+    with _start_lock(run_id):
+        return _resume_run(run_id, prompt)
+
+
+def _resume_run(run_id: str, prompt: str | None) -> dict:
     repo = _db.get_repository()
     if repo is None:
         raise RuntimeError("database unavailable")
@@ -1041,6 +1058,80 @@ def resume_run(run_id: str, prompt: str | None = None) -> dict:
     except Exception:
         _LOG.debug("resume: could not reset supervisor recovery state for %s", run_id, exc_info=True)
     return {"run_id": run_id, "resumed": True, "pid": pid}
+
+
+# Ended runs whose tool server lets a triage pass through: its terminal-scan gate opens for
+# these while ``triage_requested`` is set, and shuts again afterwards.
+TRIAGEABLE_ENDED_STATUSES = frozenset(
+    {"complete", "incomplete_with_unresolved_blockers", "limit_reached"})
+
+
+# What may still steer an agent on an ended scan.
+_TRIAGE_TRIGGERS = ("TRIAGE_ADJUDICATION", "HUMAN_STEER")
+
+
+def _triage_prompt(run_id: str) -> str:
+    from core.engagement import AUTHORIZED_ENGAGEMENT_PREAMBLE
+    from core.steering import steering_queue
+
+    # Automatic orders to keep testing died with the scan; the envelope must not deliver them.
+    steering_queue.retire_automatic(_TRIAGE_TRIGGERS, "the scan has ended", run_id=run_id)
+    directives = "\n".join(f"- {d.message}" for d in steering_queue.get_active(run_id=run_id)
+                           if d.trigger == "TRIAGE_ADJUDICATION" or d.status == "pending")
+    return (
+        AUTHORIZED_ENGAGEMENT_PREAMBLE +
+        "This agent-smith run has ENDED. The operator asked for a triage pass over its findings. "
+        "Call session(action='recovery') for the list, record a verdict for every finding, then "
+        "stop. Do not resume testing and do not call session(action='start')."
+        + (f"\n\nPending operator instructions:\n{directives}" if directives else ""))
+
+
+def wake_for_triage(run_id: str) -> bool:
+    """Make sure an agent is there to run a requested triage pass. True when one was started.
+
+    A live agent picks the queued directive up on its next tool call. An idle running scan is
+    resumed. An ended scan gets an agent for the pass only: its status stays as it ended.
+    Raises ``WorkerStartError`` when the agent cannot be started."""
+    with _start_lock(run_id):
+        return _wake_for_triage(run_id)
+
+
+def _wake_for_triage(run_id: str) -> bool:
+    repo = _db.get_repository()
+    if repo is None:
+        raise RuntimeError("database unavailable")
+    row = repo.get_run(run_id)
+    if not row:
+        return False
+    run_id = str(row["run_id"])
+    if _worker_alive(_worker_pid(repo, run_id)):
+        return False
+    status = str(row.get("status") or "")
+    if status == "running":
+        return bool(resume_run(run_id).get("resumed"))
+    if status not in TRIAGEABLE_ENDED_STATUSES:
+        return False                      # paused: answering the prompt restarts the agent
+    workdir = _contained_workdir(run_id, row.get("workdir"))
+    try:
+        opts = json.loads((workdir / _RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        opts = {}
+    try:
+        stored = json.loads(row.get("payload_json") or "{}")
+    except (TypeError, ValueError):
+        stored = {}
+    target = str(opts.get("target") or row.get("target") or "")
+    client = str(stored.get("client") or "")
+    pid = _spawn_worker(
+        run_id, workdir, target, str(opts.get("depth") or row.get("depth") or "standard"),
+        list(opts.get("scope") or [target]), list(opts.get("out_of_scope") or []),
+        prompt=_triage_prompt(run_id), client=client, model=str(stored.get("model") or ""))
+    _save_worker(repo, run_id, pid)
+    _mirror_session_worker_pid(repo, run_id, workdir, pid)
+    problem = _worker_startup_problem(run_id, pid, workdir, client)
+    if problem:
+        raise WorkerStartError(problem)
+    return True
 
 
 def _revive_run_status(repo, run_id: str, workdir: Path, row: dict) -> None:

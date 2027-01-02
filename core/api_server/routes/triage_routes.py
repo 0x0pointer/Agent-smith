@@ -1,6 +1,7 @@
 """Scan completion + triage lifecycle routes."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import Request
@@ -101,6 +102,8 @@ def _cancel_triage_directives(run_id: str | None = None) -> int:
 
 
 def _run_scoped_triage(run_id: str) -> JSONResponse:
+    """Blocking (it may start the run's agent): call it off the event loop."""
+    from control_plane import orchestrator
     from core import db as _db
 
     from . import _run_session
@@ -115,14 +118,27 @@ def _run_scoped_triage(run_id: str) -> JSONResponse:
         return JSONResponse({"ok": True, "status": "nothing_to_triage", "pending_adjudication": 0})
     if not sess.get("target"):
         return JSONResponse({"ok": False, "error": "no scan to triage"}, status_code=409)
+    if sess.get("status") in ("stopped", "failed"):
+        # No agent is there to run the pass and none may be started on it as it stands.
+        return JSONResponse({"ok": False, "error": "this scan is stopped; resume it to triage its findings"},
+                            status_code=409)
     sess["triage_requested"] = True
     _run_session.write_run_session(run_id, sess, path)
     _enqueue_triage_directive(pending, terminal=_terminal_scan(sess), run_id=run_id)
+    try:
+        woken = orchestrator.wake_for_triage(run_id)
+    except Exception as exc:
+        # Without an agent the run would show "triaging" forever: undo the request and say why.
+        _log.exception("triage: could not start an agent")
+        _run_scoped_triage_cancel(run_id)
+        reason = exc.public if isinstance(exc, orchestrator.WorkerStartError) else \
+            "the agent could not be started"
+        return JSONResponse({"ok": False, "error": reason}, status_code=503)
     return JSONResponse({
         "ok": True,
         "status": "triaging",
         "pending_adjudication": len(pending),
-        "smith_spawned": False,
+        "smith_spawned": woken,
     })
 
 
@@ -186,8 +202,6 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
     orchestrator, which stops that agent and records how the run ended. Runs off
     the event loop: it waits for the agent to exit and stops the run's containers.
     """
-    import asyncio
-
     from control_plane import orchestrator
 
     try:
@@ -274,7 +288,7 @@ async def api_triage(request: Request) -> JSONResponse:
     try:
         run_id = getattr(request.state, "run_id", None) or None
         if run_id:
-            return _run_scoped_triage(run_id)
+            return await asyncio.to_thread(_run_scoped_triage, run_id)
         return await _single_run_triage()
     except Exception:
         _log.exception("api_triage failed")

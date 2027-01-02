@@ -9,6 +9,8 @@ danger run's ``target``/``depth`` and wiped ``known_assets`` + the wishlist.
 The guard: ``resume_if_running()`` reconciles with disk and, when a scan is still running,
 callers resume it in place instead of re-initialising.
 """
+import pytest
+
 import core.session as scan_session
 import core.wishlist as wl
 from mcp_server.scan_tools import _ensure_session_for_tool
@@ -121,3 +123,59 @@ def test_do_start_force_restart_replaces_running(tmp_path, monkeypatch):
     cur = scan_session.get()
     assert cur["target"] == "http://other.test" and cur["depth"] == "standard"
     assert cur["known_assets"]["ips"] == []                  # genuine fresh start
+
+
+# ── an ENDED scan under triage / owned by a platform run ────────────────────────────────
+
+@pytest.fixture
+def ended(tmp_path, monkeypatch):
+    import json
+    import core.session as s
+    path = tmp_path / "session.json"
+    monkeypatch.setattr(s, "_SESSION_FILE", path)
+    monkeypatch.delenv("SMITH_RUN_ID", raising=False)
+
+    def make(**over):
+        path.write_text(json.dumps({"id": "s", "target": "http://t.test", "status": "complete",
+                                    "depth": "standard", "known_assets": {"auth_tokens": ["t"]}, **over}))
+        s._current = None
+        return s
+    yield make
+    s._current = None
+
+
+def test_triage_tool_calls_never_restart_the_ended_scan(ended):
+    s = ended(triage_requested=True)
+    for _ in range(2):                       # the second call used to get past the flush guard
+        assert _ensure_session_for_tool("/src/app") is None
+    cur = s.get()
+    assert (cur["status"], cur["target"], cur["depth"]) == ("complete", "http://t.test", "standard")
+    assert cur["triage_requested"] and cur["known_assets"]["auth_tokens"] == ["t"]
+
+
+def test_run_agent_is_refused_on_its_ended_scan(ended, monkeypatch):
+    s = ended()
+    monkeypatch.setenv("SMITH_RUN_ID", "run-x")
+    assert "SCAN_COMPLETED" in _ensure_session_for_tool("/src/app")
+    assert s.get()["status"] == "complete"
+
+
+def test_open_prompt_does_not_block_triage_of_an_ended_scan(ended):
+    from mcp_server.scan_engine.envelope.gates import _check_scan_gate
+    prompt = {"code": "HIR_STUCK_ON_TARGET", "options": [], "resolution": None}
+    s = ended(triage_requested=True, intervention=prompt)
+    s.load_from_disk()
+    assert _check_scan_gate("http_request") is None
+    s = ended(status="intervention_required", intervention=prompt)
+    s.load_from_disk()
+    assert "HUMAN_INTERVENTION_REQUIRED" in _check_scan_gate("http_request")
+
+
+def test_triage_recovery_lists_medium_findings(monkeypatch):
+    import json
+    import core.findings as f
+    from mcp_server.session_tools.recovery import _terminal_recovery_brief
+    monkeypatch.setattr(f, "_load", lambda: {"findings": [
+        {"id": "M1", "title": "x", "severity": "medium", "target": "t", "status": "confirmed"}]})
+    brief = json.loads(_terminal_recovery_brief("complete", {"triage_requested": True}))
+    assert brief["pending_adjudication"] == 1 and "M1" in brief["EXECUTE_NOW"]

@@ -7,6 +7,7 @@ session must write all three, keep the runs row's workdir, and stay contained.
 import json
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from control_plane import orchestrator
@@ -14,6 +15,19 @@ from core import dashboard_auth
 from core import db as db_store
 from core import paths as core_paths
 from core.api_server import app
+
+
+@pytest.fixture(autouse=True)
+def spawned(monkeypatch):
+    """Never start a real agent; records the (run_id, prompt) of each start."""
+    calls = []
+
+    def _spawn(run_id, *args, prompt=None, **kw):
+        calls.append((run_id, prompt))
+        return 4242
+    monkeypatch.setattr(orchestrator, "_spawn_worker", _spawn)
+    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: False)
+    return calls
 
 
 def _headers(token: str) -> dict[str, str]:
@@ -267,3 +281,80 @@ def test_F9_rejected_advance_writes_no_log(monkeypatch, tmp_path):
     assert not (workdir / "logs" / "pentest.log").exists()
     on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
     assert on_disk["scan_phase"] == "coverage" and "phase_advice" not in on_disk
+
+
+@pytest.mark.parametrize("status", ["complete", "limit_reached", "incomplete_with_unresolved_blockers"])
+def test_triage_on_an_ended_run_starts_an_agent_and_leaves_it_ended(monkeypatch, tmp_path, spawned, status):
+    """The flag alone did nothing: the run's agent is gone, so it stayed 'triaging' forever."""
+    workdir = _setup_run(monkeypatch, tmp_path, "run-wake",
+                         {"id": "s", "target": "https://t.example", "status": status})
+    r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-wake")))
+    assert r.json()["smith_spawned"] is True
+    (run_id, prompt), = spawned
+    assert run_id == "run-wake" and "triage" in prompt and "Do not resume testing" in prompt
+    assert json.loads((workdir / "session.json").read_text())["status"] == status
+    assert db_store.get_repository().get_run("run-wake")["status"] == status
+
+
+def test_triage_with_a_live_agent_starts_no_second_one(monkeypatch, tmp_path, spawned):
+    _setup_run(monkeypatch, tmp_path, "run-live",
+               {"id": "s", "target": "https://t.example", "status": "complete"})
+    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: True)
+    r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-live")))
+    assert r.json()["status"] == "triaging" and r.json()["smith_spawned"] is False
+    assert spawned == []
+
+
+def test_triage_is_undone_when_the_agent_cannot_start(monkeypatch, tmp_path):
+    workdir = _setup_run(monkeypatch, tmp_path, "run-fail",
+                         {"id": "s", "target": "https://t.example", "status": "complete"})
+
+    def _boom(*a, **k):
+        raise orchestrator.WorkerStartError("not signed in")
+    monkeypatch.setattr(orchestrator, "_spawn_worker", _boom)
+    r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-fail")))
+    assert r.status_code == 503 and r.json()["error"] == "not signed in"
+    assert json.loads((workdir / "session.json").read_text())["triage_requested"] is False
+
+
+def test_triage_on_a_stopped_run_asks_to_resume_first(monkeypatch, tmp_path, spawned):
+    workdir = _setup_run(monkeypatch, tmp_path, "run-stop",
+                         {"id": "s", "target": "https://t.example", "status": "stopped"})
+    r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-stop")))
+    assert r.status_code == 409 and "resume" in r.json()["error"]
+    assert spawned == []
+    assert "triage_requested" not in json.loads((workdir / "session.json").read_text())
+
+
+def test_two_triage_requests_start_one_agent(monkeypatch, tmp_path):
+    import threading
+    import time
+    _setup_run(monkeypatch, tmp_path, "run-two",
+               {"id": "s", "target": "https://t.example", "status": "complete"})
+    started = []
+
+    def _slow_spawn(*a, **k):
+        time.sleep(0.2)
+        started.append(1)
+        return 4242
+    monkeypatch.setattr(orchestrator, "_spawn_worker", _slow_spawn)
+    monkeypatch.setattr(orchestrator, "_worker_startup_problem", lambda *a: "")
+    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: pid == 4242)
+    threads = [threading.Thread(target=orchestrator.wake_for_triage, args=("run-two",)) for _ in range(3)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert started == [1]
+
+
+def test_triage_retires_automatic_orders_to_resume_testing(monkeypatch, tmp_path, spawned):
+    from core.steering import steering_queue
+    _setup_run(monkeypatch, tmp_path, "run-auto",
+               {"id": "s", "target": "https://t.example", "status": "complete"})
+    for trigger, msg in (("STUCK", "RESUME TESTING NOW: run sqlmap"), ("HUMAN_STEER", "check F1 twice")):
+        steering_queue.add_directive(code="X", message=msg, priority="high", skill=None,
+                                     trigger=trigger, force=True, run_id="run-auto")
+    TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-auto")))
+    (_, prompt), = spawned
+    assert "RESUME TESTING NOW" not in prompt and "check F1 twice" in prompt
+    assert {d.trigger for d in steering_queue.get_active(run_id="run-auto")} == {
+        "TRIAGE_ADJUDICATION", "HUMAN_STEER"}

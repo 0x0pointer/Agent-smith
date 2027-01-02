@@ -293,6 +293,11 @@ class SteeringQueue:
             self._save(directives, run_id=run_id)
         return n
 
+    def retire_automatic(self, keep: tuple[str, ...], message: str, run_id: str | None = None) -> int:
+        """Acknowledge every active directive whose trigger is not in ``keep``. Returns count."""
+        triggers = {d.trigger for d in self.get_active(run_id=run_id)} - set(keep)
+        return sum(self.cancel_by_trigger(t, message, run_id=run_id) for t in sorted(triggers))
+
     def acknowledge_latest_injected(
         self,
         message: str | None = None,
