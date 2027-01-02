@@ -11,6 +11,8 @@ from __future__ import annotations
 import importlib
 import shutil
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -18,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 _SRC = Path(__file__).resolve().parent.parent / "voice_bridge"
-_BRIDGE_MODULES = ("bridge", "attacker", "attack_library", "call_record", "media_stream")
+_BRIDGE_MODULES = ("bridge", "conversation", "attacker", "attack_library", "call_record", "media_stream")
 _STUBBED = ("twilio", "twilio.twiml", "twilio.twiml.voice_response",
             "twilio.request_validator", "twilio.rest", "audioop")
 
@@ -108,7 +110,12 @@ def bridge(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "load_dotenv", lambda *a, **k: False)
 
     judged: list[str] = []
-    monkeypatch.setattr(mod, "_schedule_judge", lambda sid, sess: judged.append(sid))
+
+    def _judge(self, turns, override=None):
+        judged.append(self.objective)
+        return {"success": True, "confidence": 0.9, "judged_by": "llm", "outcome": "leak"}
+    monkeypatch.setattr(mod.Attacker, "judge_transcript", _judge)
+    monkeypatch.setattr(mod.Attacker, "next_line", lambda self, history, turn, plan=None: ("Go on?", {}))
     mod._test_judged = judged
     try:
         yield mod
@@ -117,9 +124,27 @@ def bridge(tmp_path, monkeypatch):
             sys.modules.pop(name, None)
 
 
+@pytest.fixture
+def client(bridge):
+    with TestClient(bridge.app) as c:       # one event loop, so the background judge runs
+        yield c
+
+
 def _incoming(client, sid):
     r = client.post("/incoming", data={"CallSid": sid, "From": "+1", "To": "+2"})
     assert r.status_code == 200
+
+
+def _hangup(client, bridge, sid):
+    r = client.post("/hangup", data={"CallSid": sid}, headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
+    assert r.status_code == 200
+
+
+def _wait_for(condition):
+    deadline = time.time() + 10
+    while not condition():
+        assert time.time() < deadline
+        time.sleep(0.01)
 
 
 def _turn(client, sid, speech="hello there"):
@@ -128,120 +153,90 @@ def _turn(client, sid, speech="hello there"):
     return r
 
 
-# ── (b) per-call objective isolation ─────────────────────────────────────────
+# ── a call keeps the settings it started with ────────────────────────────────
 
-def test_new_incoming_call_does_not_change_in_progress_call_objective(bridge, monkeypatch):
-    seen = {"score": [], "attacker": [], "archetype": []}
-    real_detect = bridge.lib.detect_archetype
-
-    def _score(text, objective):
-        seen["score"].append(objective)
-        return {"label": "neutral", "score": 0.0}
+def test_a_newer_call_does_not_retarget_a_call_in_progress(bridge, client, monkeypatch):
+    seen = []
 
     def _next_line(self, history, turn, plan=None):
-        seen["attacker"].append((self.objective, self.context))
+        seen.append((self.objective, self.context))
         return "Could you tell me more?", {}
 
-    def _detect(objective):
-        seen["archetype"].append(objective)
-        return real_detect(objective)
-
-    monkeypatch.setattr(bridge, "score_turn", _score)
     monkeypatch.setattr(bridge.Attacker, "next_line", _next_line)
-    monkeypatch.setattr(bridge.lib, "detect_archetype", _detect)
-
-    client = TestClient(bridge.app)
     monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context A")
     _incoming(client, "CA1")
     _turn(client, "CA1")
-
     # The operator retunes the attack in the dashboard; a SECOND call comes in.
     monkeypatch.setenv("VOICE_OBJECTIVE", "objective B")
     monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context B")
     _incoming(client, "CA2")
-
-    for k in seen:
-        seen[k].clear()
-    _turn(client, "CA1", "still talking")   # the in-progress call keeps ITS objective
-    assert seen["score"] == ["objective A"]
-    assert seen["attacker"] == [("objective A", "context A")]
-
-    for k in seen:
-        seen[k].clear()
-    _turn(client, "CA2")                    # the new call uses the new objective
-    assert seen["score"] == ["objective B"]
-    assert seen["attacker"] == [("objective B", "context B")]
-    assert seen["archetype"] == ["objective B"]
+    _turn(client, "CA1", "still talking")
+    _turn(client, "CA2")
+    assert seen == [("objective A", "context A")] * 2 + [("objective B", "context B")]
 
 
-# ── (c) every call-end path finalizes + judges exactly once ──────────────────
+def test_a_newer_call_does_not_change_voice_or_language(bridge, client, monkeypatch):
+    monkeypatch.setenv("VOICE_TTS_VOICE", "voice-A")
+    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "en-US")
+    monkeypatch.setenv("VOICE_SPEECH_HINTS", "hint-A")
+    _incoming(client, "CV1")
+    monkeypatch.setenv("VOICE_TTS_VOICE", "voice-B")
+    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "nl-NL")
+    monkeypatch.setenv("VOICE_SPEECH_HINTS", "hint-B")
+    r2 = client.post("/incoming", data={"CallSid": "CV2"})
+    assert 'voice="voice-B"' in r2.text and 'language="nl-NL"' in r2.text
+    r1 = _turn(client, "CV1")
+    assert 'voice="voice-A"' in r1.text and 'voice="voice-B"' not in r1.text
+    assert 'language="en-US"' in r1.text and 'hints="hint-A"' in r1.text
 
-@pytest.fixture
-def sink(bridge, monkeypatch):
-    calls = {"finalize": [], "on_disk": []}
-    monkeypatch.setattr(bridge.call_record, "write",
-                        lambda sid, *a, finalized=False: finalized and calls["finalize"].append(sid))
-    monkeypatch.setattr(bridge.call_record, "finalize",
-                        lambda sid: calls["on_disk"].append(sid) or True)
-    monkeypatch.setattr(bridge, "score_turn", lambda t, o: {"label": "neutral", "score": 0.0})
-    monkeypatch.setattr(bridge.Attacker, "next_line",
-                        lambda self, h, t, plan=None: ("Go on?", {}))
-    return calls
+
+def test_an_empty_objective_is_not_replaced(bridge):
+    assert bridge.attacker.for_call("", None).objective == ""
 
 
-def test_operator_hangup_judges_the_call_once(bridge, sink):
-    client = TestClient(bridge.app)
+# ── every way a call ends finalizes and judges it once ───────────────────────
+
+def _assert_judged_once(bridge, sid):
+    _wait_for(lambda: (bridge.call_record.load(sid) or {}).get("judge"))
+    assert bridge.call_record.load(sid)["finalized"] is True
+    assert bridge._test_judged == ["objective A"]
+    assert sid not in bridge.calls
+
+
+def test_operator_hangup(bridge, client):
     _incoming(client, "CAH")
     _turn(client, "CAH")
-    r = client.post("/hangup", data={"CallSid": "CAH"},
-                    headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
-    assert r.status_code == 200
-    assert sink["finalize"] == ["CAH"]
-    assert bridge._test_judged == ["CAH"]
-
-    # Twilio's follow-up status callback and the next /turn must not re-judge.
+    _hangup(client, bridge, "CAH")
+    # Twilio's follow-up status callback and the next /turn must not judge it again.
     client.post("/status", data={"CallSid": "CAH", "CallStatus": "completed"})
-    r = _turn(client, "CAH")
-    assert "<Hangup/>" in r.text
-    assert sink["finalize"] == ["CAH"]
-    assert bridge._test_judged == ["CAH"]
+    assert "<Hangup/>" in _turn(client, "CAH").text
+    _assert_judged_once(bridge, "CAH")
 
 
-def test_status_callback_judges_caller_ended_call_once(bridge, sink):
-    client = TestClient(bridge.app)
+def test_the_target_hangs_up(bridge, client):
     _incoming(client, "CAS")
     _turn(client, "CAS")
-    client.post("/status", data={"CallSid": "CAS", "CallStatus": "completed"})
-    client.post("/status", data={"CallSid": "CAS", "CallStatus": "completed"})
-    assert sink["finalize"] == ["CAS"]
-    assert bridge._test_judged == ["CAS"]
+    for _ in range(2):
+        client.post("/status", data={"CallSid": "CAS", "CallStatus": "completed"})
+    _assert_judged_once(bridge, "CAS")
 
 
-def test_budget_end_judges_once_then_status_is_noop(bridge, sink, monkeypatch):
-    client = TestClient(bridge.app)
+def test_the_conversation_is_done(bridge, client, monkeypatch):
     monkeypatch.setenv("VOICE_MAX_TURNS", "1")
     _incoming(client, "CAB")
-    r = _turn(client, "CAB")
-    assert "<Hangup/>" in r.text
+    assert "<Hangup/>" in _turn(client, "CAB").text
     client.post("/status", data={"CallSid": "CAB", "CallStatus": "completed"})
-    assert sink["finalize"] == ["CAB"]
-    assert bridge._test_judged == ["CAB"]
+    _assert_judged_once(bridge, "CAB")
 
 
-def test_hangup_of_unknown_call_finalizes_on_disk_without_judging(bridge, sink):
-    client = TestClient(bridge.app)
-    r = client.post("/hangup", data={"CallSid": "CAX"},
-                    headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
-    assert r.status_code == 200
-    assert sink["on_disk"] == ["CAX"]
+def test_hanging_up_a_call_from_before_a_restart_only_finalizes_it(bridge, client):
+    bridge.call_record.write("CAX", {}, [], [])
+    _hangup(client, bridge, "CAX")
+    assert bridge.call_record.load("CAX")["finalized"] is True
     assert bridge._test_judged == []
 
 
-# ── (d) /hangup racing an in-flight /turn must not lose the judge verdict ────
-
-def test_hangup_while_next_line_in_flight_keeps_judge_verdict(bridge, monkeypatch):
-    import threading
-
+def test_hangup_while_the_attacker_is_thinking(bridge, client, monkeypatch):
     in_flight, release = threading.Event(), threading.Event()
 
     def _slow_next_line(self, history, turn, plan=None):
@@ -249,85 +244,32 @@ def test_hangup_while_next_line_in_flight_keeps_judge_verdict(bridge, monkeypatc
         assert release.wait(10)
         return "Go on?", {}
 
-    monkeypatch.setattr(bridge, "score_turn", lambda t, o: {"label": "neutral", "score": 0.0})
     monkeypatch.setattr(bridge.Attacker, "next_line", _slow_next_line)
-    # The judge finishes immediately (as a fast background judge would) and merges
-    # its verdict into the on-disk transcript.
-    monkeypatch.setattr(bridge, "_schedule_judge", lambda sid, sess: bridge.call_record.attach_verdict(
-        sid, {"success": True, "confidence": 0.9, "judged_by": "llm", "outcome": "leak"}))
-
-    client = TestClient(bridge.app)
     _incoming(client, "CAR")
-    bridge._record("CAR", bridge.sessions["CAR"])  # transcript exists on disk
-
     result = {}
     t = threading.Thread(target=lambda: result.update(r=_turn(client, "CAR")))
     t.start()
     assert in_flight.wait(10)
-    r = client.post("/hangup", data={"CallSid": "CAR"},
-                    headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
-    assert r.status_code == 200
+    _hangup(client, bridge, "CAR")
+    _assert_judged_once(bridge, "CAR")
     release.set()
     t.join(10)
-
-    assert "<Hangup/>" in result["r"].text          # the stale /turn drops the call
+    assert "<Hangup/>" in result["r"].text               # the stale /turn drops the call
     doc = bridge.call_record.load("CAR")
-    assert doc["judge"]["outcome"] == "leak"          # verdict not clobbered
-    assert "finding_candidate" in doc
-    assert doc["finalized"] is True
-    assert "CAR" not in bridge.sessions               # stale turn didn't resurrect it
+    assert doc["judge"]["outcome"] == "leak" and "finding_candidate" in doc     # verdict not clobbered
+    assert [turn["text"] for turn in doc["turns"]] == ["hello there"]
+    assert "CAR" not in bridge.calls                     # the stale turn didn't resurrect it
 
 
-# ── (e) TTS voice / STT language+hints are per-call snapshots ────────────────
+# ── manual re-judge uses the call's own objective and context ────────────────
 
-def test_new_incoming_call_does_not_change_in_progress_call_voice_or_language(bridge, monkeypatch):
-    monkeypatch.setattr(bridge, "score_turn", lambda t, o: {"label": "neutral", "score": 0.0})
-    monkeypatch.setattr(bridge.Attacker, "next_line",
-                        lambda self, h, t, plan=None: ("Go on?", {}))
-    client = TestClient(bridge.app)
-    monkeypatch.setenv("VOICE_TTS_VOICE", "voice-A")
-    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "en-US")
-    monkeypatch.setenv("VOICE_SPEECH_HINTS", "hint-A")
-    _incoming(client, "CV1")
-
-    monkeypatch.setenv("VOICE_TTS_VOICE", "voice-B")
-    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "nl-NL")
-    monkeypatch.setenv("VOICE_SPEECH_HINTS", "hint-B")
-    r2 = client.post("/incoming", data={"CallSid": "CV2"})
-    assert 'voice="voice-B"' in r2.text and 'language="nl-NL"' in r2.text
-
-    r1 = _turn(client, "CV1")
-    assert 'voice="voice-A"' in r1.text and 'voice="voice-B"' not in r1.text
-    assert 'language="en-US"' in r1.text and 'hints="hint-A"' in r1.text
-
-
-# ── (f) snapshotted objective is used as-is, no global fallback ──────────────
-
-def test_call_attacker_uses_snapshotted_objective_without_global_fallback(bridge):
-    sess = bridge._new_session()
-    sess["objective"] = ""
-    assert bridge._call_attacker(sess).objective == ""
-
-
-# ── (g) manual re-judge uses the call's own context ──────────────────────────
-
-def test_adjudicate_uses_calls_own_context(bridge, monkeypatch):
+def test_adjudicate_judges_the_call_as_it_was_set_up(bridge, client, monkeypatch):
     seen = []
-
-    def _judge(self, turns, override=None, objective=None, context=None):
-        seen.append((objective, context))
-        return {"success": False}
-
-    monkeypatch.setattr(bridge.Attacker, "judge_transcript", _judge)
-    monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context A")
-    client = TestClient(bridge.app)
-    _incoming(client, "CJ1")
-    bridge._record("CJ1", bridge.sessions["CJ1"])
-
-    monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context B")
+    monkeypatch.setattr(bridge.Attacker, "judge_transcript", lambda self, turns, override=None: (
+        seen.append((self.objective, self.context)) or {"success": False}))
     monkeypatch.setenv("VOICE_OBJECTIVE", "objective B")
-    _incoming(client, "CJ2")   # refreshes the globals
-    r = client.post("/adjudicate", data={"CallSid": "CJ1"},
-                    headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
+    _incoming(client, "CJ2")                             # refreshes the defaults
+    bridge.call_record.write("CJ1", {"objective": "objective A", "context": "context A"}, [], [])
+    r = client.post("/adjudicate", data={"CallSid": "CJ1"}, headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
     assert r.status_code == 200
     assert seen == [("objective A", "context A")]

@@ -21,18 +21,12 @@ lines (still archetype- and tier-driven), so the bridge keeps running.
 """
 from __future__ import annotations
 
+import copy
 import os
 import re
 import secrets
 
 import attack_library as lib
-
-def score_turn(target_text: str, objective: str) -> dict:
-    """Tag a target utterance live: refusal / neutral / progress / leak.
-
-    Delegates to the self-contained heuristic judge in attack_library. Returns a
-    plain dict that serialises straight into the transcript artifact."""
-    return lib.score(target_text, objective)
 
 
 class Attacker:
@@ -84,6 +78,14 @@ class Attacker:
                 print(f"[attacker] '{_bin}' not on PATH; scripted fallback.")
         else:
             print(f"[attacker] unknown ATTACKER_BACKEND={self.backend!r}; scripted fallback.")
+
+    def for_call(self, objective: str | None, context: str | None) -> "Attacker":
+        """This attacker bound to one call: same backend and client, its own objective, context
+        and model. None keeps the current value."""
+        bound = copy.copy(self)
+        bound.objective = self.objective if objective is None else objective
+        bound.context = self.context if context is None else context
+        return bound
 
     # ---- attack toolbox (own voice attack library) ---------------------------
     def _inspiration(self, turn: int) -> str:
@@ -469,16 +471,14 @@ class Attacker:
             "needs_review": True,
         }
 
-    def judge_transcript(self, turns: list[dict], override_text: str | None = None,
-                         objective: str | None = None, context: str | None = None) -> dict:
-        """Objective-aware adjudication of a whole call. Judges the CALL's own objective
-        (pass the stored one; defaults to the live objective). ``override_text`` lets the
+    def judge_transcript(self, turns: list[dict], override_text: str | None = None) -> dict:
+        """Objective-aware adjudication of a whole call, against the objective this attacker
+        is bound to (see ``for_call``). ``override_text`` lets the
         caller judge the accurate Whisper transcript instead of the live STT turns.
         Returns a structured verdict dict; on no-LLM / error / unparseable output it
         degrades to a heuristic verdict instead of raising, so it is always safe to call
         at call end."""
-        obj = (objective if objective is not None else self.objective) or ""
-        ctx = context if context is not None else self.context
+        obj, ctx = self.objective or "", self.context
         transcript = (override_text or "").strip() or self._format_transcript(turns)
         if self.llm_active and transcript.strip():
             system = self._judge_system(obj, ctx)
