@@ -8,7 +8,8 @@ Response shape (per skill):
         "unit":        "<str>",        # the surface unit this skill covers (or "instance")
         "discovered":  [<instance_key>...],
         "covered":     [<instance_key>...],
-        "pending":     [<instance_key>...]   # discovered − covered
+        "pending":     [<instance_key>...],  # neither covered nor unreachable
+        "unreachable": [<instance_key>...]   # hosts that are a documented dead-end
       },
       ...
     }
@@ -27,6 +28,7 @@ import core.api_server as _api
 from core.session.surface_ledger import SKILL_UNITS, still_owed
 
 from ._common import router
+from .findings_routes import _scoped_data
 
 
 def _skill_invocation_counts(session: dict) -> dict[str, int]:
@@ -41,8 +43,8 @@ def _skill_invocation_counts(session: dict) -> dict[str, int]:
 
 
 @router.get("/api/skill-usage")
-async def api_skill_usage() -> JSONResponse:
-    session = _api._read_json(_api._SESSION_FILE)
+async def api_skill_usage(request: Request) -> JSONResponse:
+    session = _scoped_data(request, "session", _api._SESSION_FILE)
     invocations = _skill_invocation_counts(session)
     coverage = session.get("surface_coverage", {}) or {}
 
@@ -60,6 +62,7 @@ async def api_skill_usage() -> JSONResponse:
             "unit": entry.get("unit") or SKILL_UNITS.get(skill, "instance"),
             "discovered": discovered,
             "covered": covered,
+            "unreachable": list(entry.get("unreachable", []) or []),
             "pending": still_owed(entry),
         }
     return JSONResponse(out)

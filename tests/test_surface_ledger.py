@@ -336,6 +336,7 @@ def test_api_skill_usage_shape(tmp_path, monkeypatch):
         "unit": "ai_endpoint",
         "discovered": ["/a", "/b"],
         "covered": ["/a"],
+        "unreachable": [],
         "pending": ["/b"],
     }
     # A non-re-triggerable skill still reports its invocation count, with empty surface.
