@@ -450,6 +450,7 @@ _LOOP_OUT = "10.9.0.5 open\n10.9.0.6 timeout\n"
      "curl: (28) Failed to connect to 10.9.0.6 port 80: Connection timed out\n"),
     ("curl -s 'http://perimeter.test/rce?c=for+i+in+5+6;do+(echo>%2Fdev%2Ftcp%2F10.9.0.$i%2F80);done'", _LOOP_OUT),
     ("curl -s http://perimeter.test/rce --data-urlencode 'cmd=sh /tmp/sweep.sh'", _LOOP_OUT),
+    ("curl -s http://perimeter.test/rce --data-urlencode 'cmd=python3 /tmp/scan.py 10.9.0.0/24'", _LOOP_OUT),
 ])
 def test_real_probe_output_is_credited_per_host(danger_session, command, out):
     assert _kali(command, out) == ({"10.9.0.5"}, {"10.9.0.6"})
@@ -467,6 +468,12 @@ def test_real_probe_output_is_credited_per_host(danger_session, command, out):
     "curl -s http://perimeter.test/.env | grep -i redis | head -5",
     "curl -s http://perimeter.test/x | python3 -m json.tool",
     "echo '== env =='; curl -s http://perimeter.test/.env",
+    "curl -s http://perimeter.test/fetch \\\n -H 'X: 1' \\\n -d '{\"url\":\"http://10.9.0.5/\"}'",
+    "# look for leaks\ncurl -s http://perimeter.test/.env",
+    "cat > /tmp/b <<'EOF'\nnc -zv\nEOF\ncurl -s -d @/tmp/b http://perimeter.test/x",
+    'for p in .env debug; do echo "== $p"; curl -s http://perimeter.test/$p; done',
+    'curl -s http://perimeter.test/debug; echo "rc=$?"; ls /tmp',
+    'for u in http://10.9.0.5:80 http://10.9.0.5:6379; do curl -s "http://perimeter.test/fetch?u=$u"; done',
 ])
 @pytest.mark.parametrize("body", ["connect ECONNREFUSED 10.9.0.5:80", "dial tcp 10.9.0.5:80: i/o timeout"])
 def test_response_body_of_a_fetch_proves_nothing(danger_session, command, body):
@@ -495,3 +502,26 @@ def test_http_request_carrying_a_probe_to_a_foothold(danger_session):
 def test_chisel_server_option_does_not_proxy_the_probe(danger_session):
     assert _kali("chisel server -p 8000 --reverse --socks5 & nc -zv 10.9.0.5 80",
                  "nc: connect to 10.9.0.5 port 80 (tcp) failed: Connection refused\n")[0] == {"10.9.0.5"}
+
+
+@pytest.mark.parametrize("sent", [{"body": "cmd=curl -sv http://10.9.0.5/ 2>&1"},
+                                  {"url": "http://perimeter.test/rce?cmd=curl+-v+http://10.9.0.5/"}])
+def test_http_request_carrying_a_curl_to_a_foothold(danger_session, sent):
+    import mcp_server.scan_engine.envelope as env
+    pivot.promote_internal_hosts("pods 10.9.0.5 10.9.0.6")
+    raw = json.dumps({"status": 200, "headers": {}, "body":
+                      "* Connected to 10.9.0.5 (10.9.0.5) port 80\nconnect ECONNREFUSED 10.9.0.6:80\n"})
+    env._deep_pivot_host_tracking("http_request", _R(), {"url": "http://perimeter.test/rce", **sent}, raw)
+    assert _na()["covered"] == ["10.9.0.5"]
+
+
+@pytest.mark.parametrize("command", ["echo " + "4f" * 100_000 + " | xxd -r -p > /tmp/x",
+                                     "echo " + "a/" * 50_000, "echo " + "'\"" * 20_000,
+                                     "cat <<A\n" * 2_000, "a.b-" * 40_000],
+                         ids=["hex", "path", "quotes", "heredocs", "dotted"])
+def test_long_commands_are_analysed_quickly(command):
+    import time
+    from mcp_server.pivot.command import describe
+    start = time.process_time()
+    describe("kali", {"command": command}, "x")
+    assert time.process_time() - start < 1

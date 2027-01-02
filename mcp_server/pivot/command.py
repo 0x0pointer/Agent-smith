@@ -20,7 +20,7 @@ class Contact(NamedTuple):
     proxied: bool       # a proxy answers for the host: "refused" / "closed" prove nothing
 
 
-_URL_RE = re.compile(r"\w+://[^\s'\"|;]*")
+_URL_RE = re.compile(r"\b[A-Za-z][\w+.-]{0,15}://[^\s'\"|;]*")
 _QUOTED_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 _SEPARATOR_RE = re.compile(r"\|\||&&|[;|&\n`()]")
 _ASSIGNMENT_RE = re.compile(r"\w+=\S*$")
@@ -30,19 +30,27 @@ _FETCHERS = frozenset({"curl", "wget"})
 _INERT = _FETCHERS | {
     "", "}", "done", "fi", "for", "true", "false", "sleep", "cd", "mkdir", "rm", "export", "set", "wait",
     "echo", "printf", "cat", "grep", "egrep", "head", "tail", "jq", "sed", "awk", "tr", "cut", "sort",
-    "uniq", "wc", "tee", "base64", "xxd", "strings", "column", "proxychains", "proxychains4", "-q"}
+    "uniq", "wc", "tee", "ls", "date", "touch", "test", "[", "[[", "pwd", "cp", "mv", "chmod", "stat",
+    "file", "diff", "read", "rev", "nl", "base64", "xxd", "strings", "column", "proxychains", "proxychains4", "-q"}
 _INLINE_PYTHON_RE = re.compile(r"\|\s*python3?\s+-(?:c\b|m\s+json\.tool\b)")
-# The command reports a result per host itself: echo "$h open", echo "10.9.0.5 timeout", curl -w.
-_OWN_MARKER_RE = re.compile(r"\b(?:echo|printf)\b[^;|&\n]*(?:\$|\d+\.\d+\.\d+\.\d+)")
+# The command reports a verdict itself: curl ... && echo "$h open" || echo "$h timeout".
+_OWN_MARKER_RE = re.compile(
+    r"\b(?:echo|printf)\b[^;|&\n]*\b(?:open|closed|up|down|alive|dead|reachable|timeout|refused|ok|fail\w*)\b",
+    re.IGNORECASE)
+# Parts of a script that are not commands: line continuations, comments, here-documents.
+_CONTINUATION_RE = re.compile(r"\\\n\s*")
+_COMMENT_RE = re.compile(r"^\s*#.*$", re.MULTILINE)
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1([^\n]*)\n.*?^\s*\2\s*$", re.DOTALL | re.MULTILINE)
 # The fetch client's OWN error, also behind an echoed prefix or the progress meter.
 _CLIENT_LINE_RE = re.compile(r"curl: \(\d+\)|^\s*(?:\*\s|wget:|Connecting to )", re.IGNORECASE)
 # A probe run on a foothold: the command travels inside the request that is sent to it.
 _SENT_PROBE_RE = re.compile(
     r"(?:^|[\s;|&(=:'\"`]|/bin/)(?:nc|ncat|netcat|nmap|naabu|masscan|telnet|ping|fping|sh|bash)\s+[-\w./$]"
-    r"|/dev/tcp/", re.IGNORECASE)
+    r"|\b(?:python3?|perl|php|ruby)\s+(?:-\w|\S+\.\w)|/dev/tcp/", re.IGNORECASE)
+_SENT_FETCH_RE = re.compile(r"\b(?:curl|wget)\s+\S", re.IGNORECASE)
 _PROXY_RE = re.compile(r"(?:^|[\s;|&(])(?:\S*/)?proxychains|--socks[45]|--proxy\b|\ball_proxy=", re.IGNORECASE)
 _CHISEL_RE = re.compile(r"\bchisel\b[^;&|\n]*")       # its --socks5 offers a proxy, it uses none
-_FOR_WORDS_RE = re.compile(r"\bfor\s+\w+\s+in\s+([^;\n]*)")
+_LOOP_RE = re.compile(r"\bfor\s+(\w+)\s+in\s+([^;\n]*)")
 
 _CURL_VALUE_SHORT = frozenset("AbcCdDeEFhHKmoPQrtTuUwxXyYzZ")
 _WGET_VALUE_SHORT = frozenset("aABDeiIloOPQRtTUwX")
@@ -88,7 +96,7 @@ def _fetched(command: str) -> str:
         tokens = list(lexer)
     except ValueError:            # unbalanced quotes: nothing can be attributed
         return ""
-    found, tool, pending = _FOR_WORDS_RE.findall(command), "", ""
+    found, tool, pending = [], "", ""
     for token in tokens:
         name = token.rsplit("/", 1)[-1]
         if token and not token.strip(";|&()"):
@@ -113,14 +121,23 @@ def _fetched(command: str) -> str:
             pending = "-" if at == len(token) - 1 else ""
         else:
             found.append(_host(token))
+    # A loop variable in the HOST part stands for the loop's words; in a query string it does not.
+    for name, words in _LOOP_RE.findall(command):
+        if re.search(rf"\$(?:{name}\b|\{{{name}\}})", " ".join(found)):
+            found.append(words)
     return " ".join(found)
 
 
 def _host(url: str) -> str:
     try:
-        return urlsplit(url if "://" in url else f"//{url}").hostname or ""
+        netloc = urlsplit(url if "://" in url else f"//{url}").netloc
     except ValueError:
         return ""
+    return netloc.rpartition("@")[2]
+
+
+def _client_lines(output: str) -> str:
+    return "\n".join(ln for ln in output.splitlines() if _CLIENT_LINE_RE.search(ln))
 
 
 def _response_body(output: str) -> str:
@@ -133,13 +150,16 @@ def _response_body(output: str) -> str:
 
 
 def describe(tool: str, ctx: dict, output: str) -> Contact:
-    command = str(ctx.get("command") or "")
+    command = _CONTINUATION_RE.sub(" ", str(ctx.get("command") or ""))
+    command = _COMMENT_RE.sub("", _HEREDOC_RE.sub(r"\3", command))
     proxied = bool(ctx.get("proxy")) or bool(_PROXY_RE.search(_CHISEL_RE.sub(" ", command)))
     if tool == "http_request":
         url = str(ctx.get("url") or ctx.get("target") or "")
         sent = unquote_plus(f"{urlsplit(url).query if '?' in url else ''} {ctx.get('body') or ''}")
-        probe = _response_body(output) if _SENT_PROBE_RE.search(sent) else ""
-        return Contact(_host(url), probe, proxied)
+        if _SENT_PROBE_RE.search(sent):
+            return Contact(_host(url), _response_body(output), proxied)
+        return Contact(_host(url), _client_lines(_response_body(output)) if _SENT_FETCH_RE.search(sent) else "",
+                       proxied)
     pointed_at = " ".join(str(ctx.get(k) or "") for k in ("url", "target", "host"))
     if tool in ("nmap", "naabu"):
         return Contact(f"{pointed_at} {command}", output, proxied)
@@ -148,7 +168,7 @@ def describe(tool: str, ctx: dict, output: str) -> Contact:
     if not fetch_only(command):
         return Contact(f"{pointed_at} {command}", output, proxied)
     if not _SENT_PROBE_RE.search(unquote_plus(" ".join(_payloads(command)))):
-        output = "\n".join(ln for ln in output.splitlines() if _CLIENT_LINE_RE.search(ln))
+        output = _client_lines(output)
     return Contact(f"{pointed_at} {_fetched(command)}", output, proxied)
 
 
