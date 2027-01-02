@@ -52,6 +52,8 @@ def _outcome(run_status: str) -> str | None:
 # 'skipped (missed window)'; the floor keeps a tiny grace from racing a live launch.
 _CLAIM_STALE_SECONDS = 120
 _CLAIM_STALE_FLOOR_SECONDS = 15
+# A run still "starting" this long after its launch was claimed lost the process that started it.
+_LAUNCH_ABANDONED_SECONDS = 600
 
 
 def _int_env(name: str, default: int) -> int:
@@ -138,6 +140,20 @@ def refresh_next_fire(repo, sch: dict, now: datetime) -> dict:
     return {**sch, "next_fire_at": nxt_iso}
 
 
+def _older_than(stamp: str | None, now: datetime, seconds: int) -> bool:
+    at = recurrence.parse_dt(stamp or "")
+    return at is None or at < now - timedelta(seconds=seconds)
+
+
+def _abandon(repo, occ: dict, now_iso: str) -> None:
+    """The process that launched this run died halfway. Whether its agent ever started is unknown, so
+    stop it and say that the scan failed: launching again could scan the target twice."""
+    from control_plane import run_record, worker
+    worker.stop(occ["run_id"])
+    run_record.end(occ["run_id"], "failed", "start_interrupted")
+    repo.set_occurrence(occ["id"], status="failed", skip_reason="launch interrupted", finished_at=now_iso)
+
+
 def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
     now_iso = now.isoformat()
     # a) finalise running occurrences whose run has terminated.
@@ -164,6 +180,8 @@ def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
             run = repo.get_run(occ["run_id"])
             if run is None or run.get("status") != "starting":
                 repo.set_occurrence(occ["id"], status="running")
+            elif _older_than(occ.get("started_at"), now, _LAUNCH_ABANDONED_SECONDS):
+                _abandon(repo, occ, now_iso)
             continue
         claimed_at = recurrence.parse_dt(occ.get("started_at") or "")
         if claimed_at is not None:

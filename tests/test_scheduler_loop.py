@@ -180,7 +180,7 @@ def test_capacity_defer_clears_the_claim_stamp(repo, monkeypatch):
 def test_an_occurrence_whose_run_exists_never_launches_again(repo, fired):
     sch = _once(repo)
     now = dt("2026-03-02T02:00:00+00:00")
-    occ = repo.upsert_occurrence(sch["id"], now.isoformat(), status="queued", started_at="2026-03-01T00:00:00+00:00")
+    occ = repo.upsert_occurrence(sch["id"], now.isoformat(), status="queued", started_at=now.isoformat())
     repo.upsert_run("run-x", {"run_id": "run-x", "status": "starting"}, "/tmp/run-x")
     repo.set_occurrence(occ, run_id="run-x")            # then the dashboard died
     S.tick(now)
@@ -188,3 +188,17 @@ def test_an_occurrence_whose_run_exists_never_launches_again(repo, fired):
     repo.upsert_run("run-x", {"run_id": "run-x", "status": "running"}, "/tmp/run-x")
     S.tick(now)
     assert repo.get_occurrence(occ)["status"] == "running"
+
+
+def test_a_launch_that_died_halfway_is_reported_as_failed(repo, fired, tmp_path, monkeypatch):
+    from core import paths
+    monkeypatch.setattr(paths, "RUNTIME_ROOT", tmp_path)
+    sch = _once(repo)
+    occ = repo.upsert_occurrence(sch["id"], "2026-03-02T02:00:00+00:00", status="queued",
+                                 started_at="2026-03-02T02:00:00+00:00")
+    repo.upsert_run("run-x", {"run_id": "run-x", "target": "https://a.test", "status": "starting"}, "")
+    repo.set_occurrence(occ, run_id="run-x")
+    S.tick(dt("2026-03-02T02:11:00+00:00"))
+    row = repo.get_occurrence(occ)
+    assert row["status"] == "failed" and row["skip_reason"] == "launch interrupted"
+    assert repo.get_run("run-x")["status"] == "failed" and fired == []
