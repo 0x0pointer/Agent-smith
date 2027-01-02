@@ -120,3 +120,32 @@ def test_what_opens_the_gate_also_discharges_it():
     f = {"title": "Insecure deserialization in cookie", "description": "RCE confirmed, uid=0"}
     assert fc.confirms_rce(f["title"], f["description"]) and fc.is_terminal(f)
     assert not fc.is_terminal({"title": "Path traversal", "description": "RCE was not achieved"})
+
+
+@pytest.mark.parametrize("title, description", [
+    ("SQL injection in id", "Tested for RCE via INTO OUTFILE: denied by the server"),
+    ("SQL injection in id", "Next step: escalate to RCE via xp_cmdshell"),
+    ("SQL injection in id", "Checked for RCE and file read; neither worked"),
+    ("SQL injection in id", "Escalation to RCE requires admin credentials we do not have"),
+    ("SQL injection in id", "RCE requires file write permission, which www-data lacks"),
+    ("SQL injection in id", "Code execution needs command separators that the filter strips"),
+    ("RCE requires file write, denied", "")])
+def test_a_planned_or_blocked_rce_finishes_nothing(title, description):
+    assert not fc.claims_code_exec(title, description) and not fc.is_terminal({"title": title, "description": description})
+
+
+@pytest.mark.parametrize("description, second", [
+    ("The field allows strings such as command injection (;id) and SSTI ({{7*7}}) to be stored", False),
+    ("Confirmed stored: <script>, command injection ;id, ssti {{7*7}} all saved verbatim", False),
+    ("Also confirmed command injection in host with payload ;id, uid=33", True)])
+def test_an_xss_report_opens_the_gate_only_with_a_second_vulnerability(description, second):
+    assert fc.confirms_rce("Stored XSS in comments", description) is second
+    assert fc.is_code_exec_primitive("Stored XSS in comments", description) is second
+
+
+@pytest.mark.parametrize("result, severity", [
+    ("read a source file, no impact", None), ("checked the validator", None), ("RCEs on two hosts", "critical"),
+    ("remote_code_execution: RCE", "critical")])
+def test_the_severity_of_a_proven_chain(result, severity):
+    from core.adjunction.rubric import chain_terminal_severity
+    assert chain_terminal_severity({"escalation_leads": [{"lead": "x", "status": "done", "result": result}]}) == severity

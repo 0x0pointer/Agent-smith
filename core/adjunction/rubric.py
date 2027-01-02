@@ -148,10 +148,12 @@ _TERMINAL_HIGH_TERMS = (
 )
 
 
+# Short enough to sit inside unrelated words: "source" is no "rce" and "validator" no "ato".
+_ABBREVIATIONS = ("rce", "ato")
+
+
 def _mentions(text: str, terms: tuple[str, ...]) -> bool:
-    """Is a term in the text as a word? "source" is no "rce" and "validator" no "ato". Longer terms
-    match as a prefix, so plurals count."""
-    return any(re.search(rf"(?<![a-z0-9]){re.escape(t)}" + ("(?![a-z0-9])" if len(t) <= 4 else ""), text)
+    return any(re.search(rf"(?<![a-z0-9]){t}s?(?![a-z0-9])", text) if t in _ABBREVIATIONS else t in text
                for t in terms)
 
 

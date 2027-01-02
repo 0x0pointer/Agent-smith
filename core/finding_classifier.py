@@ -39,9 +39,9 @@ _UNPROVEN_AFTER = re.compile(
     r"reach|verif|demonstrat|attempt|exploitab|feasib|successful)\w*"
     r"|(?:is|was|were|be|been|remains?)\s+(?:blocked|untested|unproven|unconfirmed|suspected|possible|prevented)"
     r"|failed|untested|unproven|unconfirmed)\b"
-    r"|^\s*[(,:\[]?\s*(?:blocked|suspected|possible|needs?|requires?|attempt\w*)\b"
+    r"|^\s*[(,:\[]?\s*(?:(?:needs?|requires?)\b(?!\s+no\b)|(?:blocked|suspected|possible|attempt\w*)\b"
     # "SQL injection (possible RCE)": the doubt is about the next goal, not this one
-    r"(?!\s+(?:no|rce|remote|code|command|os|shell|escalation|takeover|file|lateral)\b)")
+    r"(?!\s+(?:no|rce|remote|code|command|os|shell|escalation|takeover|file|lateral)\b))")
 # Preconditions an attack does NOT have: these negate the login, not the goal.
 _NO_PRECONDITION = re.compile(
     r"\b(?:no|without(?: any)?|not requir\w+(?: any)?)\s+(?:(?:prior|valid|user|admin|special)\s+)*"
@@ -49,7 +49,9 @@ _NO_PRECONDITION = re.compile(
 # Preconditions an attack DOES have: "RCE (needs admin login)" is still an RCE.
 _PRECONDITION = re.compile(
     r"\b(?:needs?|requires?|requiring|needing)\s+(?:[\w-]+\s+){0,3}?"
-    r"(?:auth\w*|login|log-in|credentials?|interaction|privileges?|password|account|session|user|admin|access)\b")
+    r"(?:auth\w*|login|log-in|credentials?|interaction|privileges?|password|account|session|user|admin|access)\b"
+    # ... unless the attacker does not meet it
+    r"(?![^.;]*\b(?:(?:do|does|did)(?: not|n't) have|not (?:available|obtained)|lacks?|lacked|denied|unavailable|missing)\b)")
 # End goals other than code execution.
 _TAKEOVER_PHRASES = ("full account takeover", "container escape", "cluster-admin", "domain admin")
 
@@ -178,11 +180,15 @@ def _any_of(*phrases: str) -> re.Pattern:
     return re.compile("|".join(map(re.escape, phrases)))
 
 
-_ASSERTS = re.compile(r"\b(?:confirmed|allows?|exploited|vulnerable to|leads? to|led to|results? in)\b|\buid=\d", re.I)
-_LISTS_PAYLOADS = re.compile(r"\b(?:payloads?|tested|tried|attempt\w*|clean)\b", re.I)
+_SENTENCE = re.compile(r"[.;]+(?=\s|$)|\n+")      # a payload such as ";id" ends no sentence
+_ASSERTS = re.compile(r"\b(?:confirmed|allows?|exploited|vulnerable to|leads? to|led to|results? in)\b", re.I)
+_UID = re.compile(r"\buid=\d", re.I)           # command output: proof, whatever else the sentence says
+_LISTS_PAYLOADS = re.compile(r"\b(?:payloads?|tested|tried|attempt\w*|clean|strings?|such as|stored|saved|reflected|verbatim)\b", re.I)
 _EXEC = _any_of(*_EXEC_PHRASES)
 _EXEC_NAMED = re.compile(rf"{_RCE_WORD.pattern}|{_any_of(*_EXEC_PHRASES, *_EXEC_TITLE_PHRASES).pattern}")
-_EXEC_WRITTEN = re.compile(rf"{_RCE_WORD.pattern}|{_EXEC.pattern}")
+# The bare abbreviation in a description is often a plan ("escalate to RCE"): it needs a result.
+_RESULT = re.compile(r"\b(?:confirmed|achieved|obtained|gained|got|gave|gives|yields?|yielded|led to|leads to|"
+                     r"result(?:s|ed) in|as root)\b|\buid=\d", re.I)
 _RCE_NAMED = re.compile(rf"{_RCE_WORD.pattern}|code execution")
 _TAKEOVER = _any_of(*_TAKEOVER_PHRASES)
 _RCE_CLASS = _any_of(*RCE_KEYWORDS)
@@ -195,8 +201,12 @@ def _named_exec(title: str) -> bool:
     return _states(title, _EXEC_NAMED) and not any(m in title.lower() for m in RCE_EQUIVALENT_MARKERS)
 
 
+def _rce_in_description(description: str) -> bool:
+    return any(_RESULT.search(s) and _states(s, _RCE_WORD) for s in _SENTENCE.split(description))
+
+
 def claims_code_exec(title: str, description: str = "") -> bool:
-    return (_states(title, _EXEC) or _states(description, _EXEC_WRITTEN)
+    return (_states(title, _EXEC) or _states(description, _EXEC) or _rce_in_description(description)
             or (_named_exec(title) and not is_benign(description)))
 
 
@@ -225,8 +235,8 @@ def _own_text(title: str, description: str) -> str:
     already name another class: an XSS write-up lists the command injection payloads it stored.
     Under such a title only a sentence that asserts a second vulnerability counts."""
     if any(mk in title.lower() for mk in _NONFOOTHOLD_TITLE_MARKERS):
-        asserted = [s for s in re.split(r"[.;\n]+", description)
-                    if _ASSERTS.search(s) and not _LISTS_PAYLOADS.search(s)]
+        asserted = [s for s in _SENTENCE.split(description)
+                    if _UID.search(s) or (_ASSERTS.search(s) and not _LISTS_PAYLOADS.search(s))]
         return " . ".join([title, *asserted])
     return f"{title} . {description}"
 
