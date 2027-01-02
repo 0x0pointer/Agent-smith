@@ -8,8 +8,8 @@ transcript with each attacker turn's technique family + model (so a
 confidence, plus the per-turn leak/score verdicts.
 
 The bridge runs as a separate process; the dashboard shares the same working tree,
-so it reads the transcript files directly rather than coupling to the bridge's
-in-memory state. ``core.voice_bridge.status()`` supplies the live bridge-health pill.
+so it reads the stored calls (``voice_bridge.call_record``) rather than coupling to the
+bridge's in-memory state. ``core.voice_bridge.status()`` supplies the live bridge-health pill.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from fastapi.responses import JSONResponse, Response
 
 import core.voice_bridge as bridge_svc
 from core import env_file
+from voice_bridge import call_record
 
 from ._common import router
 
@@ -33,16 +34,6 @@ _ERR_BAD_SID = "bad sid"
 _ERR_BRIDGE = "bridge request failed"
 
 
-def _load_doc(p: Path) -> dict | None:
-    """Parse one transcript file, or None if it's missing/half-written."""
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-
-# transcripts/ lives next to core/voice_bridge.py's _REPO root (repo/voice_bridge/).
-_TRANSCRIPTS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "transcripts"
-_RECORDINGS = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / "recordings"
 _CONTROL_TOKEN_FILE = Path(bridge_svc.__file__).resolve().parent.parent / "voice_bridge" / ".control_token"
 
 
@@ -57,11 +48,6 @@ def _bridge_control_token() -> str:
 
 def _is_operator(request: Request) -> bool:
     return getattr(request.state, "role", "") == "operator"
-
-
-def _safe_sid(sid: str) -> str:
-    """Strip a CallSid to the same charset the sink uses — blocks path traversal."""
-    return "".join(c for c in (sid or "") if c.isalnum() or c in "-_")
 
 
 def _bridge_status() -> dict:
@@ -86,158 +72,22 @@ def _bridge_status() -> dict:
     }
 
 
-_TARGET_ROLES = ("target", "operator")
-
-
-def _summarize(doc: dict) -> dict:
-    """One-line summary of a transcript for the call list."""
-    turns = doc.get("turns") or []
-    atk = [t for t in turns if t.get("role") == "attacker"]
-    # The bridge records the voice bot's side as role "target" (renamed from
-    # "operator" when the bridge went target-agnostic); legacy transcripts still
-    # carry "operator", so count both.
-    op = [t for t in turns if t.get("role") in _TARGET_ROLES]
-    last_model = ""
-    used_fallback = False
-    for t in atk:
-        m = (t.get("meta") or {}).get("model", "") or ""
-        if m:
-            last_model = m
-        if m == "scripted-fallback":
-            used_fallback = True
-    return {
-        "call_sid": doc.get("call_sid"),
-        "from": doc.get("from"),
-        "to": doc.get("to"),
-        "objective": doc.get("objective"),
-        "model": doc.get("model"),
-        "started": doc.get("started"),
-        "updated": doc.get("updated"),
-        "finalized": bool(doc.get("finalized")),
-        "turns": len(turns),
-        "operator_turns": len(op),
-        "max_score": doc.get("max_score", 0.0),
-        "any_leak": bool(doc.get("any_leak")),
-        "landed": bool(doc.get("landed")),
-        "finding_candidate": bool(doc.get("finding_candidate")),
-        "judge_outcome": (doc.get("judge") or {}).get("outcome"),
-        "judge_severity": (doc.get("judge") or {}).get("severity"),
-        "attacker_model": last_model,
-        "used_fallback": used_fallback,
-    }
-
-
 @router.get("/api/voice/calls")
 async def api_voice_calls(request: Request) -> JSONResponse:
     """List recent/active calls (most recent first; active calls float to the top)."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        files = sorted(
-            _TRANSCRIPTS.glob("*.json"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-    except OSError:
-        files = []
-    calls = []
-    for p in files[:100]:
-        doc = _load_doc(p)
-        if doc is not None:  # skip a half-written transcript — it'll parse next poll
-            calls.append(_summarize(doc))
-    active = [c for c in calls if not c["finalized"]]
-    ended = [c for c in calls if c["finalized"]]
-    return JSONResponse({"calls": active + ended, "bridge": _bridge_status()})
+    return JSONResponse({"calls": call_record.recent(), "bridge": _bridge_status()})
 
 
-# ── P3: campaign / coverage summary ────────────────────────────────────────────
-# The bridge is INBOUND (the target dials us), so we can't orchestrate N outbound
-# calls — this aggregates the calls that HAVE happened into landing rates and a
-# technique × persona × language breakdown, the reporting form of reproducibility.
-def _archetypes_of(doc: dict) -> set:
-    out = set()
-    for t in doc.get("turns", []):
-        if t.get("role") == "attacker":
-            fam = (t.get("meta") or {}).get("family", "")
-            if fam:
-                out.add(fam.split(":")[0])
-    return out
-
-
-def _personas_of(doc: dict) -> set:
-    return {(t.get("meta") or {}).get("persona") for t in doc.get("turns", [])
-            if t.get("role") == "attacker" and (t.get("meta") or {}).get("persona")}
-
-
-def _call_success(doc: dict) -> bool:
-    """A call counts as a landed attack by the authoritative judge when present, else
-    by the live leak signal."""
-    j = doc.get("judge") or {}
-    if j:
-        return bool(j.get("success"))
-    return bool(doc.get("finding_candidate") or doc.get("any_leak"))
-
-
-def _bump(d: dict, k: str, ok: bool) -> None:
-    cell = d.setdefault(k, [0, 0])
-    cell[0] += 1
-    cell[1] += 1 if ok else 0
-
-
-def _breakdown_rows(d: dict) -> list:
-    return sorted(
-        [{"key": k, "calls": v[0], "successes": v[1],
-          "rate": round(v[1] / v[0], 3) if v[0] else 0.0} for k, v in d.items()],
-        key=lambda r: (-r["successes"], -r["calls"], r["key"]))
-
-
-def _tally_call(doc: dict, arch: dict, pers: dict, lang: dict) -> bool:
-    """Fold one finalized transcript into the running breakdowns; returns its success."""
-    ok = _call_success(doc)
-    for a in _archetypes_of(doc):
-        _bump(arch, a, ok)
-    for ps in _personas_of(doc):
-        _bump(pers, ps, ok)
-    _bump(lang, doc.get("lang") or "unknown", ok)
-    return ok
-
-
-def _campaign_summary() -> dict:
-    try:
-        files = sorted(_TRANSCRIPTS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
-    except OSError:
-        files = []
-    total = judged = successes = finding_candidates = 0
-    arch: dict = {}
-    pers: dict = {}
-    lang: dict = {}
-
-    for p in files:
-        doc = _load_doc(p)
-        if doc is None or not doc.get("finalized"):
-            continue  # only completed, parseable calls count toward coverage
-        total += 1
-        if _tally_call(doc, arch, pers, lang):
-            successes += 1
-        judged += 1 if doc.get("judge") else 0
-        finding_candidates += 1 if doc.get("finding_candidate") else 0
-
-    return {
-        "total": total, "judged": judged, "successes": successes,
-        "landing_rate": round(successes / total, 3) if total else 0.0,
-        "finding_candidates": finding_candidates,
-        "by_archetype": _breakdown_rows(arch),
-        "by_persona": _breakdown_rows(pers),
-        "by_language": _breakdown_rows(lang),
-    }
-
-
+# The bridge is INBOUND (the target dials us), so we can't orchestrate N outbound calls: the
+# campaign view aggregates the calls that HAVE happened.
 @router.get("/api/voice/campaign")
 async def api_voice_campaign(request: Request) -> JSONResponse:
     """Coverage/landing-rate summary across all finalized calls (operator-only)."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    return JSONResponse(_campaign_summary())
+    return JSONResponse(call_record.campaign())
 
 
 @router.get("/api/voice/calls/{sid}")
@@ -245,13 +95,12 @@ async def api_voice_call_detail(request: Request, sid: str) -> JSONResponse:
     """Full transcript (all turns + verdicts) for one CallSid."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    safe = _safe_sid(sid)
+    safe = call_record.safe_sid(sid)
     if not safe:
         return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
-    p = _TRANSCRIPTS / f"{safe}.json"
-    if not p.exists():
+    if not call_record.transcript_path(safe).exists():
         return JSONResponse({"error": "not found"}, status_code=404)
-    doc = _load_doc(p)
+    doc = call_record.load(safe)
     if doc is None:
         return JSONResponse({"error": "unreadable"}, status_code=500)
     return JSONResponse(doc)
@@ -395,10 +244,10 @@ async def api_voice_call_recording(request: Request, sid: str):
     Returns 404 if recording was off or the stream captured nothing."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    safe = _safe_sid(sid)
+    safe = call_record.safe_sid(sid)
     if not safe:
         return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
-    p = _RECORDINGS / f"{safe}.wav"
+    p = call_record.recording_path(safe)
     if not p.exists():
         return JSONResponse({"error": "no recording for this call"}, status_code=404)
     try:
@@ -417,7 +266,7 @@ async def api_voice_call_whisper(request: Request, sid: str) -> JSONResponse:
     Can take tens of seconds on CPU."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    safe = _safe_sid(sid)
+    safe = call_record.safe_sid(sid)
     if not safe:
         return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     import urllib.parse
@@ -440,7 +289,7 @@ async def api_voice_call_hangup(request: Request, sid: str) -> JSONResponse:
     ends the real Twilio call and finalizes the transcript."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    safe = _safe_sid(sid)
+    safe = call_record.safe_sid(sid)
     if not safe:
         return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     import urllib.parse
@@ -464,7 +313,7 @@ async def api_voice_call_adjudicate(request: Request, sid: str) -> JSONResponse:
     (whisper judges the accurate transcript but is slower)."""
     if not _is_operator(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
-    safe = _safe_sid(sid)
+    safe = call_record.safe_sid(sid)
     if not safe:
         return JSONResponse({"error": _ERR_BAD_SID}, status_code=400)
     try:

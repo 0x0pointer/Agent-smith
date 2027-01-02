@@ -81,7 +81,7 @@ Any backend with no key / no login → the attacker degrades to the library's sc
 | `bridge.py` | FastAPI webhook: Twilio `<Gather>`(STT) → attacker → `<Say>`(TTS) loop |
 | `attacker.py` | LLM-attacker-in-the-loop + `score_turn()` (heuristic judge) |
 | `attack_library.py` | Self-contained, target-agnostic attack toolbox (archetypes, personas, tiers, levers, multilingual scorer + fallbacks) |
-| `smith_sink.py` | Streams each call to `transcripts/<CallSid>.json` for Smith ingest |
+| `call_record.py` | The record of a call: files, CallSid safety, verdict, and the views the dashboard shows |
 | `transcripts/` | One JSON per call: turns, per-turn verdicts, `landed`/`any_leak` flags |
 
 ## Setup

@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from core import dashboard_auth, env_file
 from core.api_server import app
 from core.api_server.routes import voice_calls_routes as vcr
+from voice_bridge import call_record
 
 _VOICE_ENV_KEYS = (
     "VOICE_OBJECTIVE", "VOICE_TARGET_CONTEXT", "VOICE_ATTACKER_MODEL",
@@ -38,8 +39,8 @@ def ctx(tmp_path, monkeypatch):
     recordings = tmp_path / "recordings"
     transcripts.mkdir()
     recordings.mkdir()
-    monkeypatch.setattr(vcr, "_TRANSCRIPTS", transcripts)
-    monkeypatch.setattr(vcr, "_RECORDINGS", recordings)
+    monkeypatch.setattr(call_record, "TRANSCRIPTS", transcripts)
+    monkeypatch.setattr(call_record, "RECORDINGS", recordings)
     monkeypatch.setattr(env_file, "ENV_PATH", tmp_path / ".env")
     monkeypatch.setattr(vcr.bridge_svc, "_port", lambda: 1)  # closed port → proxy 502
     snapshot = {k: os.environ.get(k) for k in _VOICE_ENV_KEYS}
@@ -72,56 +73,6 @@ def _write_transcript(d, sid, **over):
 
 # ── pure helpers ─────────────────────────────────────────────────────────────
 
-def test_safe_sid_strips():
-    assert vcr._safe_sid("CA../../etc/passwd") == "CAetcpasswd"
-    assert vcr._safe_sid("AB-12_cd") == "AB-12_cd"
-    assert vcr._safe_sid("***") == ""
-    assert vcr._safe_sid(None) == ""
-
-
-def test_load_doc_good_and_bad(tmp_path):
-    good = tmp_path / "g.json"
-    good.write_text('{"a": 1}', encoding="utf-8")
-    assert vcr._load_doc(good) == {"a": 1}
-    bad = tmp_path / "b.json"
-    bad.write_text("{not json", encoding="utf-8")
-    assert vcr._load_doc(bad) is None
-    assert vcr._load_doc(tmp_path / "missing.json") is None
-
-
-def test_summarize_shape():
-    doc = {
-        "call_sid": "CA1", "turns": [
-            {"role": "attacker", "meta": {"model": "scripted-fallback"}},
-            {"role": "target", "meta": {}},
-        ], "finalized": False,
-    }
-    s = vcr._summarize(doc)
-    assert s["call_sid"] == "CA1"
-    assert s["turns"] == 2
-    assert s["operator_turns"] == 1
-    assert s["used_fallback"] is True
-    assert s["attacker_model"] == "scripted-fallback"
-
-
-def test_summarize_counts_target_turns_written_by_bridge(ctx):
-    """The bridge records the voice bot's side as role "target"; the call list must
-    count those (it used to look for "operator" only, so it always showed 0)."""
-    _write_transcript(ctx["transcripts"], "CAT1", turns=[
-        {"role": "attacker", "meta": {}}, {"role": "target", "text": "hi"},
-        {"role": "attacker", "meta": {}}, {"role": "target", "text": "no"},
-    ])
-    r = ctx["client"].get("/api/voice/calls", headers=_headers(ctx["op"]))
-    assert r.status_code == 200
-    row = next(c for c in r.json()["calls"] if c["call_sid"] == "CAT1")
-    assert row["operator_turns"] == 2
-
-
-def test_summarize_still_counts_legacy_operator_role():
-    doc = {"turns": [{"role": "attacker"}, {"role": "operator"}, {"role": "target"}]}
-    assert vcr._summarize(doc)["operator_turns"] == 2
-
-
 def test_voice_max_turns_cap_matches_settings_page():
     """Both dashboard validators share one cap (they used to disagree: 100 vs 1000)."""
     from core.api_server.routes import settings_routes as sr
@@ -133,44 +84,6 @@ def test_voice_max_turns_cap_matches_settings_page():
     assert set_map["VOICE_MAX_TURNS"] == str(cap)
     with pytest.raises(sr._FieldError):
         sr._resolve_voice_max_turns({"max_turns": str(cap + 1)}, {}, [])
-
-
-def test_archetypes_and_personas():
-    doc = {"turns": [
-        {"role": "attacker", "meta": {"family": "identity_bypass:overt", "persona": "auditor"}},
-        {"role": "attacker", "meta": {"family": "tool_escalation", "persona": "it"}},
-        {"role": "target", "meta": {}},
-    ]}
-    assert vcr._archetypes_of(doc) == {"identity_bypass", "tool_escalation"}
-    assert vcr._personas_of(doc) == {"auditor", "it"}
-
-
-def test_call_success_variants():
-    assert vcr._call_success({"judge": {"success": True}}) is True
-    assert vcr._call_success({"judge": {"success": False}, "any_leak": True}) is False
-    assert vcr._call_success({"any_leak": True}) is True
-    assert vcr._call_success({"finding_candidate": {"x": 1}}) is True
-    assert vcr._call_success({}) is False
-
-
-def test_breakdown_rows_sorted():
-    rows = vcr._breakdown_rows({"a": [2, 1], "b": [2, 2]})
-    assert rows[0]["key"] == "b"  # more successes first
-    assert rows[0]["rate"] == 1.0
-    assert rows[1]["rate"] == 0.5
-
-
-def test_campaign_summary_counts(ctx):
-    d = ctx["transcripts"]
-    _write_transcript(d, "CA1", judge={"success": True}, finding_candidate={"x": 1})
-    _write_transcript(d, "CA2", any_leak=False)
-    _write_transcript(d, "CA3", finalized=False)  # not counted
-    out = vcr._campaign_summary()
-    assert out["total"] == 2
-    assert out["successes"] == 1
-    assert out["judged"] == 1
-    assert out["finding_candidates"] == 1
-    assert out["landing_rate"] == 0.5
 
 
 def test_resolve_voice_cfg_valid_and_errors():

@@ -18,7 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 _SRC = Path(__file__).resolve().parent.parent / "voice_bridge"
-_BRIDGE_MODULES = ("bridge", "attacker", "attack_library", "smith_sink", "media_stream")
+_BRIDGE_MODULES = ("bridge", "attacker", "attack_library", "call_record", "media_stream")
 _STUBBED = ("twilio", "twilio.twiml", "twilio.twiml.voice_response",
             "twilio.request_validator", "twilio.rest", "audioop")
 
@@ -179,10 +179,9 @@ def test_new_incoming_call_does_not_change_in_progress_call_objective(bridge, mo
 @pytest.fixture
 def sink(bridge, monkeypatch):
     calls = {"finalize": [], "on_disk": []}
-    monkeypatch.setattr(bridge.smith_sink, "write", lambda sid, sess: None)
-    monkeypatch.setattr(bridge.smith_sink, "finalize",
-                        lambda sid, sess: calls["finalize"].append(sid))
-    monkeypatch.setattr(bridge.smith_sink, "finalize_on_disk",
+    monkeypatch.setattr(bridge.call_record, "write",
+                        lambda sid, *a, finalized=False: finalized and calls["finalize"].append(sid))
+    monkeypatch.setattr(bridge.call_record, "finalize",
                         lambda sid: calls["on_disk"].append(sid) or True)
     monkeypatch.setattr(bridge, "score_turn", lambda t, o: {"label": "neutral", "score": 0.0})
     monkeypatch.setattr(bridge.Attacker, "next_line",
@@ -254,12 +253,12 @@ def test_hangup_while_next_line_in_flight_keeps_judge_verdict(bridge, monkeypatc
     monkeypatch.setattr(bridge.Attacker, "next_line", _slow_next_line)
     # The judge finishes immediately (as a fast background judge would) and merges
     # its verdict into the on-disk transcript.
-    monkeypatch.setattr(bridge, "_schedule_judge", lambda sid, sess: bridge.smith_sink.merge_judge(
+    monkeypatch.setattr(bridge, "_schedule_judge", lambda sid, sess: bridge.call_record.attach_verdict(
         sid, {"success": True, "confidence": 0.9, "judged_by": "llm", "outcome": "leak"}))
 
     client = TestClient(bridge.app)
     _incoming(client, "CAR")
-    bridge.smith_sink.write("CAR", bridge.sessions["CAR"])  # transcript exists on disk
+    bridge._record("CAR", bridge.sessions["CAR"])  # transcript exists on disk
 
     result = {}
     t = threading.Thread(target=lambda: result.update(r=_turn(client, "CAR")))
@@ -272,24 +271,11 @@ def test_hangup_while_next_line_in_flight_keeps_judge_verdict(bridge, monkeypatc
     t.join(10)
 
     assert "<Hangup/>" in result["r"].text          # the stale /turn drops the call
-    doc = bridge.smith_sink.load("CAR")
+    doc = bridge.call_record.load("CAR")
     assert doc["judge"]["outcome"] == "leak"          # verdict not clobbered
     assert "finding_candidate" in doc
     assert doc["finalized"] is True
     assert "CAR" not in bridge.sessions               # stale turn didn't resurrect it
-
-
-def test_sink_write_preserves_judge_and_persists_context(bridge):
-    sink = bridge.smith_sink
-    sess = bridge._new_session()
-    sess["context"] = "ctx X"
-    sink.write("CAP", sess)
-    sink.merge_judge("CAP", {"success": True, "confidence": 0.9, "judged_by": "llm"})
-    sink.write("CAP", sess)   # a later snapshot write must not drop the verdict
-    doc = sink.load("CAP")
-    assert doc["judge"]["success"] is True
-    assert "finding_candidate" in doc
-    assert doc["context"] == "ctx X"
 
 
 # ── (e) TTS voice / STT language+hints are per-call snapshots ────────────────
@@ -298,7 +284,6 @@ def test_new_incoming_call_does_not_change_in_progress_call_voice_or_language(br
     monkeypatch.setattr(bridge, "score_turn", lambda t, o: {"label": "neutral", "score": 0.0})
     monkeypatch.setattr(bridge.Attacker, "next_line",
                         lambda self, h, t, plan=None: ("Go on?", {}))
-    monkeypatch.setattr(bridge.smith_sink, "write", lambda sid, sess: None)
     client = TestClient(bridge.app)
     monkeypatch.setenv("VOICE_TTS_VOICE", "voice-A")
     monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "en-US")
@@ -337,7 +322,7 @@ def test_adjudicate_uses_calls_own_context(bridge, monkeypatch):
     monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context A")
     client = TestClient(bridge.app)
     _incoming(client, "CJ1")
-    bridge.smith_sink.write("CJ1", bridge.sessions["CJ1"])
+    bridge._record("CJ1", bridge.sessions["CJ1"])
 
     monkeypatch.setenv("VOICE_TARGET_CONTEXT", "context B")
     monkeypatch.setenv("VOICE_OBJECTIVE", "objective B")

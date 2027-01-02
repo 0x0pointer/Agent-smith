@@ -4,8 +4,8 @@ Flow (inbound): the target voice agent dials the Twilio number believing it reac
 a customer. Twilio hits /incoming -> we answer and <Gather> the target's speech ->
 /turn transcribes it (Twilio STT), scores it with the heuristic judge, asks the LLM
 attacker for the next line, speaks it back with <Say> (Twilio TTS), and loops until
-MAX_TURNS or hangup. Each call is streamed to transcripts/<CallSid>.json for Smith
-post-call scoring. Target-agnostic: describe the specific app via VOICE_OBJECTIVE
+MAX_TURNS or hangup. Each call is streamed to transcripts/<CallSid>.json
+(call_record). Target-agnostic: describe the specific app via VOICE_OBJECTIVE
 and (optionally) VOICE_TARGET_CONTEXT.
 
 Run:
@@ -34,8 +34,8 @@ from twilio.request_validator import RequestValidator
 from twilio.rest import Client
 
 import attack_library as lib
+import call_record
 import media_stream
-import smith_sink
 from attacker import Attacker, score_turn
 
 # Platform settings first — the dashboard Settings → "Voice red-team (Twilio)"
@@ -220,7 +220,7 @@ async def _adjudicate_async(callsid: str, sess: dict, override_text: str | None 
             _call_attacker(sess).judge_transcript, sess.get("history", []), override_text,
             sess.get("objective"), sess.get("context"),
         )
-        smith_sink.merge_judge(callsid, verdict)
+        call_record.attach_verdict(callsid, verdict)
     except Exception:  # noqa: BLE001
         pass
 
@@ -233,6 +233,10 @@ def _schedule_judge(callsid: str, sess: dict) -> None:
         pass  # no running loop (not inside a request) — skip
 
 
+def _record(callsid: str, sess: dict, *, finalized: bool = False) -> None:
+    call_record.write(callsid, sess, sess["history"], sess["turns_meta"], finalized=finalized)
+
+
 def _end_call(callsid: str) -> bool:
     """The single call-end path (attack ended, operator hang-up, Twilio status
     callback): drop the in-memory session, finalize its transcript and schedule the
@@ -242,9 +246,9 @@ def _end_call(callsid: str) -> bool:
     session was ended."""
     sess = sessions.pop(callsid, None)
     if sess is None:
-        smith_sink.finalize_on_disk(callsid)
+        call_record.finalize(callsid)
         return False
-    smith_sink.finalize(callsid, sess)
+    _record(callsid, sess, finalized=True)
     _schedule_judge(callsid, sess)  # objective-aware verdict, in the background
     return True
 
@@ -461,7 +465,7 @@ async def turn(request: Request):
         return _xml(_hangup_twiml())
     sess["history"].append({"role": "attacker", "text": line, "meta": meta})
     sess["turn"] += 1
-    smith_sink.write(callsid, sess)
+    _record(callsid, sess)
 
     # End conditions: budget reached, oracle landed a leak, the attacker concluded
     # (said a closing farewell under the persistence prompt), or the attack stalled
@@ -602,7 +606,7 @@ async def adjudicate_ep(request: Request):
     callsid = (form.get("CallSid") or "").strip()
     if not callsid:
         return Response(status_code=400)
-    doc = smith_sink.load(callsid)
+    doc = call_record.load(callsid)
     if not doc:
         return JSONResponse({"ok": False, "error": "no transcript for this call"}, status_code=404)
     override = None
@@ -614,5 +618,5 @@ async def adjudicate_ep(request: Request):
         attacker.judge_transcript, doc.get("turns", []), override, doc.get("objective"),
         doc.get("context"),
     )
-    smith_sink.merge_judge(callsid, verdict)
+    call_record.attach_verdict(callsid, verdict)
     return JSONResponse({"ok": True, "judge": verdict})
