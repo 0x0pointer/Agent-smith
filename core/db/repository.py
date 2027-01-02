@@ -383,6 +383,14 @@ class DatabaseRepository:
             ).mappings().first()
         return self._occ_row(row) if row else None
 
+    def drop_scheduled_occurrences(self, schedule_id: str) -> None:
+        """Forget a schedule's fires that have not been claimed yet: its timing changed, and the next
+        tick materialises the new ones. Claimed, running and ended occurrences are history and stay."""
+        with self._engine.begin() as conn:
+            conn.execute(scheduled_occurrences.delete().where(
+                (scheduled_occurrences.c.schedule_id == schedule_id)
+                & (scheduled_occurrences.c.status == "scheduled")))
+
     def list_occurrences(self, status: str | None = None, schedule_id: str | None = None,
                          limit: int = 500) -> list[dict]:
         query = select(scheduled_occurrences)

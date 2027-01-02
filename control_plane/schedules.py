@@ -124,29 +124,17 @@ def _check_day_cap(repo, sched: dict, exclude_id: str = "") -> None:
                 f"“Max parallel scans” in Settings.").replace("  ", " "))
 
 
-def _set_next_fire(repo, sched: dict) -> dict:
-    """Compute + persist next_fire_at for a freshly created/updated schedule."""
-    try:
-        nxt = recurrence.next_fire_at(sched, datetime.now(UTC))
-    except recurrence.RecurrenceError:
-        nxt = None
-    nxt_iso = nxt.isoformat() if nxt else ""
-    repo.update_schedule(sched["id"], next_fire_at=nxt_iso)
-    sched["next_fire_at"] = nxt_iso
-    return sched
-
-
 def create(repo, sched: dict, *, day_cap: bool = False) -> dict:
     """Store a built schedule. ``day_cap`` refuses one that lands on a full day."""
     if day_cap:
         _check_day_cap(repo, sched)
-    return _set_next_fire(repo, repo.create_schedule(sched))
+    return scheduler.refresh_next_fire(repo, repo.create_schedule(sched), datetime.now(UTC))
 
 
 def accept(repo, sched_id: str) -> None:
     """Put a producer's proposal on the plan."""
     repo.update_schedule(sched_id, status="active")
-    _set_next_fire(repo, repo.get_schedule(sched_id))
+    scheduler.refresh_next_fire(repo, repo.get_schedule(sched_id), datetime.now(UTC))
 
 
 def edits_plan(body: dict) -> bool:
@@ -178,7 +166,9 @@ def edit(repo, sched: dict, body: dict) -> None:
                     status=sched.get("status", "active"))
     repo.update_schedule(sched["id"], **{k: rebuilt[k] for k in (
         "payload", "recurrence", "run_at", "schedule_kind", "label", "grace_seconds")})
-    _set_next_fire(repo, repo.get_schedule(sched["id"]))
+    if any(rebuilt[k] != (sched.get(k) or type(rebuilt[k])()) for k in ("schedule_kind", "run_at", "recurrence")):
+        repo.drop_scheduled_occurrences(sched["id"])       # or the scan would also run at its old time
+    scheduler.refresh_next_fire(repo, repo.get_schedule(sched["id"]), datetime.now(UTC))
 
 
 # ── projections ──────────────────────────────────────────────────────────────────

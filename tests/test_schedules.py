@@ -51,3 +51,15 @@ def test_the_planner_uses_the_grace_the_tick_uses(repo, monkeypatch):
     assert [o["status"] for o in schedules.planner(repo, 2031, later)] == ["skipped"]
     monkeypatch.setenv("SMITH_SCHEDULER_GRACE_SECONDS", str(6 * 3600))
     assert [o["status"] for o in schedules.planner(repo, 2031, later)] == ["scheduled"]
+
+
+def test_moving_a_scan_forgets_its_old_time(repo):
+    """The tick materialises fires ahead of time; a moved scan must not also run at the old one."""
+    sched = schedules.create(repo, _once(DAY))
+    repo.upsert_occurrence(sched["id"], DAY.isoformat())
+    ran = repo.upsert_occurrence(sched["id"], (DAY - timedelta(days=9)).isoformat(), status="completed")
+    schedules.edit(repo, sched, {"label": "renamed", "target": "https://u.example"})
+    assert len(repo.list_occurrences(schedule_id=sched["id"])) == 2        # the timing did not change
+    schedules.edit(repo, repo.get_schedule(sched["id"]), {"run_at": (DAY + timedelta(days=3)).isoformat()})
+    assert [o["id"] for o in repo.list_occurrences(schedule_id=sched["id"])] == [ran]
+    assert repo.get_schedule(sched["id"])["run_at"].startswith("2031-05-08")

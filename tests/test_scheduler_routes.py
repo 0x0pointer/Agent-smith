@@ -403,3 +403,12 @@ def test_schedule_rejects_overlong_notes(api):
     client, token = api["client"], api["token"]
     assert client.post("/api/schedules", headers=_h(token),
                        json=_once_body(notes="x" * 100000)).status_code == 400
+
+
+def test_an_edit_with_an_invalid_status_stores_nothing(api):
+    client, token = api["client"], api["token"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()["id"]
+    r = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"target": "https://b.test", "status": "bogus"})
+    assert r.status_code == 400
+    sched = client.get(f"/api/schedules/{sid}", headers=_h(token)).json()["schedule"]
+    assert sched["payload"]["target"] != "https://b.test"

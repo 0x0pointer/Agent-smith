@@ -15,7 +15,7 @@ All state lives in the DB, so a restart mid-run is safe: the occurrence stays
 control plane, so with no DB this is a no-op.
 
 Config (env):
-  SMITH_SCHEDULER_MAX_CONCURRENT  default 2   — capacity cap
+  SMITH_MAX_PARALLEL_SCANS        default 3   — capacity cap, shared with New Scan
   SMITH_SCHEDULER_GRACE_SECONDS   default 7200 — fallback grace (per-schedule wins)
   SMITH_SCHEDULER_HORIZON_DAYS    default 120  — how far ahead to materialise
 Cadence is the loop's own SMITH_WORK_POLL_SECONDS (default 30s).
@@ -26,18 +26,22 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
-from core.run_status import FINISHED, RESUMABLE
+from core.run_status import ENDED
+from core.run_status import normalize as run_status_of
 from core.scheduling import recurrence
 
 _log = logging.getLogger(__name__)
 UTC = timezone.utc
 
-# A run status that means the scheduled occurrence is finished, mapped to the
-# occurrence's terminal status. 'stopped' (operator) still counts as "it ran".
-_TERMINAL = {
-    **dict.fromkeys(FINISHED | RESUMABLE | {"completed", "ended"}, "completed"),
-    **dict.fromkeys(("failed", "error", "canceled", "cancelled"), "failed"),
-}
+
+
+def _outcome(run_status: str) -> str | None:
+    """The occurrence status for a run's status, or None while the run is open. A run that the
+    operator stopped still counts as "it ran"."""
+    status = run_status_of(run_status)
+    if status not in ENDED:
+        return None
+    return "failed" if status == "failed" else "completed"
 
 
 # A 'queued' occurrence with no run whose claim is younger than this is a launch in
@@ -119,14 +123,19 @@ def _materialise(repo, now: datetime, grace_default: int, horizon_days: int) -> 
             continue
         for t in times:
             repo.upsert_occurrence(sch["id"], t.isoformat())
-        # Keep next_fire_at fresh for the queue's "what's next".
-        try:
-            nxt = recurrence.next_fire_at(sch, now)
-        except recurrence.RecurrenceError:
-            nxt = None
-        nxt_iso = nxt.isoformat() if nxt else ""
-        if nxt_iso != (sch.get("next_fire_at") or ""):
-            repo.update_schedule(sch["id"], next_fire_at=nxt_iso)
+        refresh_next_fire(repo, sch, now)
+
+
+def refresh_next_fire(repo, sch: dict, now: datetime) -> dict:
+    """Keep the schedule's stored ``next_fire_at`` (the queue's "what's next") true."""
+    try:
+        nxt = recurrence.next_fire_at(sch, now)
+    except recurrence.RecurrenceError:
+        nxt = None
+    nxt_iso = nxt.isoformat() if nxt else ""
+    if nxt_iso != (sch.get("next_fire_at") or ""):
+        repo.update_schedule(sch["id"], next_fire_at=nxt_iso)
+    return {**sch, "next_fire_at": nxt_iso}
 
 
 def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
@@ -140,7 +149,7 @@ def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
         if run is None:
             repo.set_occurrence(occ["id"], status="failed", skip_reason="run not found", finished_at=now_iso)
             continue
-        term = _TERMINAL.get(str(run.get("status") or "").lower())
+        term = _outcome(run.get("status"))
         if term:
             repo.set_occurrence(occ["id"], status=term, finished_at=now_iso)
     # b) crash recovery: an occurrence left 'queued' with no run (claimed, then the

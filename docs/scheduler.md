@@ -37,7 +37,7 @@ one-click **Reschedule** in the day view.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SMITH_SCHEDULER_MAX_CONCURRENT` | `2` | How many scheduled runs may be live at once. Over the cap, due items wait (then skip once past grace). |
+| `SMITH_MAX_PARALLEL_SCANS` | `3` | How many scans, manual and scheduled together, may be live at once (`SMITH_SCHEDULER_MAX_CONCURRENT` is the older name). Over the cap, due items wait (then skip once past grace). |
 | `SMITH_SCHEDULER_GRACE_SECONDS` | `7200` | Fallback grace window (a schedule's own `grace_seconds` wins). Miss by more than this → skipped. |
 | `SMITH_SCHEDULER_HORIZON_DAYS` | `120` | How far ahead occurrences are materialised for firing. The planner projects a full year on top of this. |
 | `SMITH_WORK_POLL_SECONDS` | `30` | The loop cadence the tick shares. |

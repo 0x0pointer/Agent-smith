@@ -153,6 +153,9 @@ async def api_patch_schedule(sched_id: str, request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"error": "request body must be an object"}, status_code=400)
 
+    status = str(body.get("status") or "").strip()
+    if status and status not in ("active", "paused", "archived"):
+        return JSONResponse({"error": "invalid status"}, status_code=400)   # before anything is stored
     rebuilt = schedules.edits_plan(body)
     if rebuilt:
         try:
@@ -164,10 +167,7 @@ async def api_patch_schedule(sched_id: str, request: Request) -> JSONResponse:
             return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
 
     fields: dict = {}
-    status = str(body.get("status") or "").strip()
     if status:
-        if status not in ("active", "paused", "archived"):
-            return JSONResponse({"error": "invalid status"}, status_code=400)
         fields["status"] = status
     if not rebuilt:
         if "label" in body:
