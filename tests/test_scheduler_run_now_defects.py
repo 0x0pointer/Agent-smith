@@ -130,3 +130,15 @@ def test_capacity_error_message_is_surfaced_on_reschedule(api, monkeypatch):
     r = api["client"].post(f"/api/occurrences/{occ_id}/reschedule", headers=_h(api["token"]))
     assert r.status_code == 503
     assert r.json()["error"] == "max parallel scans (2) reached"
+
+
+@pytest.mark.parametrize("status", ["limit_reached", "incomplete_with_unresolved_blockers"])
+def test_occurrence_ends_when_its_run_ends_short_of_complete(api, monkeypatch, status):
+    """These two end states were unmapped, so the occurrence stayed 'running' forever."""
+    sid = _new_schedule(api)
+    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda p: {"run_id": "run-end"})
+    occ_id = _run_now(api, sid).json()["occurrence_id"]
+    repo = api["repo"]
+    repo.upsert_run("run-end", {"run_id": "run-end", "status": status}, "")
+    S._reconcile(repo, S.datetime.now(S.UTC))
+    assert repo.get_occurrence(occ_id)["status"] == "completed"

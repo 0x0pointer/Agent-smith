@@ -36,6 +36,8 @@ UTC = timezone.utc
 _TERMINAL = {
     "completed": "completed", "complete": "completed", "ended": "completed", "stopped": "completed",
     "failed": "failed", "error": "failed", "canceled": "failed", "cancelled": "failed",
+    # The run finished, but on a budget limit / with open blockers: the occurrence still ran.
+    "limit_reached": "completed", "incomplete_with_unresolved_blockers": "completed",
 }
 
 
