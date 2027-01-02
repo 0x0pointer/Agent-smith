@@ -321,10 +321,10 @@ def _deep_pivot_next_call() -> str | None:
     unscanned (they hard-block completion). None when not deep-pivot / nothing pending."""
     try:
         from core import session as _sess
-        from core.session import surface_ledger as _ledger
+        from core.session import host_reach
         if not _sess.deep_pivot_enabled(_sess.get()):
             return None
-        pend = _ledger.host_scan_pending()
+        pend = host_reach.pending()
         if not pend:
             return None
         # EVERY pending host is fenced (target-derived), not only the first one shown.

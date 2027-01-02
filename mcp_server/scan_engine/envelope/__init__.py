@@ -11,7 +11,6 @@ tests that patch attributes on this module.
 """
 from __future__ import annotations
 
-
 from mcp_server.scan_engine.artifacts import store_artifact
 from mcp_server.scan_engine.budget import enforce_budget, get_tool_budget, get_profile
 from mcp_server.scan_engine.planner import compute_next
@@ -153,16 +152,9 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
         from core import pivot as _pivot
         text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
         _pivot.handle_internal_host_discovery(text, source=tool)
-        from core.session import surface_ledger as _ledger
-        from mcp_server.pivot.reach import observe, REACHED, DEAD_END
-        na = (_sess.get().get("surface_coverage") or {}).get("network-assess") or {}
-        verdicts = observe(tool, ctx, result, raw_output, na.get("discovered", []))
-        # Reached first: a NEW reach re-opens earlier dead-ends, so recording a dead-end from
-        # this same output before a reach would undo it.
-        for h in (h for h, v in verdicts.items() if v == REACHED):
-            _ledger.record_host_scanned(h, True)
-        for h in (h for h, v in verdicts.items() if v == DEAD_END):
-            _ledger.record_host_scanned(h, False)
+        from core.session import host_reach
+        from mcp_server.pivot.reach import observe
+        host_reach.credit(observe(tool, ctx, result, raw_output, host_reach.promoted()))
     except Exception:
         pass
 

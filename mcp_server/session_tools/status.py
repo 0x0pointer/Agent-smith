@@ -198,12 +198,12 @@ def _add_status_uncovered_surface(result: dict) -> None:
     completion and never blocks. Fail-soft."""
     try:
         from core.session import surface_ledger as _ledger
-        from core.session import deep_pivot_enabled, get as _get
+        from core.session import deep_pivot_enabled, get as _get, host_reach
         overview = _ledger.pending_overview()
         if overview:
             # Under deep-pivot (danger/benchmark) the network-assess host instances are NOT
             # advisory — they HARD-BLOCK completion (the DEEP-PIVOT wall). Label honestly.
-            host_blocks = bool(deep_pivot_enabled(_get()) and _ledger.host_scan_pending())
+            host_blocks = bool(deep_pivot_enabled(_get()) and host_reach.pending())
             note = ("ADVISORY only — cover in priority order; skipping is allowed, "
                     "completion is never blocked by uncovered surface.")
             if host_blocks:

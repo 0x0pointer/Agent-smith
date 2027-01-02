@@ -12,6 +12,7 @@ import json
 
 import pytest
 
+from core.session import host_reach
 import core.session as scan_session
 import core.wishlist as wl
 from core.session import surface_ledger as ledger
@@ -319,7 +320,6 @@ async def test_pivot_validation_error_is_returned_not_raised(danger_session):
 
 
 async def test_pivot_ssrf_scan_credits_reach(danger_session, monkeypatch):
-    from core import pivot as _corepivot
 
     async def stub_probe(url, method="GET", headers=None, body=None, timeout_s=20):
         if "10.150.0.158" in url:
@@ -335,8 +335,8 @@ async def test_pivot_ssrf_scan_credits_reach(danger_session, monkeypatch):
     assert "10.150.0.158" in out["credited"]["reached"]
     assert "10.150.0.99" in out["credited"]["dead_end"]
     # the reached host flips pivot_reachable → the deep-pivot completion blocker can drain
-    assert _corepivot.pivot_reachable(scan_session.get()) is True
-    assert "10.150.0.158" not in ledger.host_scan_pending()  # covered, no longer owed a scan
+    assert host_reach.route_exists(scan_session.get()) is True
+    assert "10.150.0.158" not in host_reach.pending()  # covered, no longer owed a scan
 
 
 async def test_pivot_status_reports_reachability(danger_session, monkeypatch):

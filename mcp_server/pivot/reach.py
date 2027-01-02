@@ -18,11 +18,8 @@ from __future__ import annotations
 
 import re
 
+from core.session.host_reach import DEAD_END, REACHED, UNKNOWN
 from mcp_server.pivot.command import describe
-
-REACHED = "reached"
-DEAD_END = "dead_end"
-UNKNOWN = "unknown"
 
 _NMAP_REPORT_RE = re.compile(r"^\s*Nmap scan report for (.+)$", re.IGNORECASE)
 _NMAP_END_RE = re.compile(r"^\s*Nmap done\b", re.IGNORECASE)

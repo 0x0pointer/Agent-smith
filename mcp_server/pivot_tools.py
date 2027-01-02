@@ -12,8 +12,8 @@ the pure engine in ``mcp_server.pivot``. Three foothold classes:
   pivot(action="tunnel_down", ...)  — tear the tunnel down
   pivot(action="status",      ...)  — active proxy, reachability, pending internal hosts
 
-Every class probes THROUGH the target/foothold, so reach is credited to the surface ledger
-directly here (``record_host_scanned``) — the deep-pivot completion blocker drains as hosts
+Every class probes THROUGH the target/foothold, so reach is credited directly here
+(``host_reach.credit``) — the deep-pivot completion blocker drains as hosts
 are actually reached, exactly the gap the investigation found. depth=danger / benchmark only.
 """
 from __future__ import annotations
@@ -24,10 +24,11 @@ import re
 from core import cost as cost_tracker
 from core import logger as log
 from core import session as scan_session
+from core.session import host_reach
 from mcp_server._app import mcp, _ensure_dict, _record
 from mcp_server import pivot as _engine
 from mcp_server.http_tools import http_probe
-from mcp_server.pivot.reach import DEAD_END, REACHED, probe_verdict, reach_verdicts
+from mcp_server.pivot.reach import probe_verdict, reach_verdicts
 
 _GATE_MSG = ("pivot() is deep-pivot only (depth=danger or scan_mode=benchmark). A normal scan "
              "raises a non-blocking wishlist 'scope' item for the operator to approve pivoting "
@@ -60,21 +61,10 @@ def _store(result: dict, label: str = "pivot") -> None:
 
 
 def _credit_reach(verdicts: dict[str, str]) -> dict:
-    """Credit every probed host to the surface ledger: reached ⇒ network-assess covered
-    (flips ``pivot_reachable``, drains the blocker); dead-end ⇒ documented unreachable."""
-    credited = {"reached": [h for h, v in verdicts.items() if v == REACHED],
-                "dead_end": [h for h, v in verdicts.items() if v == DEAD_END]}
-    try:
-        from core.session import surface_ledger as _ledger
-        # Reached first: a NEW reach re-opens earlier dead-ends (record_host_scanned), so a
-        # dead-end from this same probe must be recorded after it or it would be undone.
-        for host in credited["reached"]:
-            _ledger.record_host_scanned(host, True)
-        for host in credited["dead_end"]:
-            _ledger.record_host_scanned(host, False)
-    except Exception:
-        pass
-    return credited
+    """Credit every probed host, and report what was credited."""
+    host_reach.credit(verdicts)
+    return {"reached": [h for h, v in verdicts.items() if v == host_reach.REACHED],
+            "dead_end": [h for h, v in verdicts.items() if v == host_reach.DEAD_END]}
 
 
 def _promote(blob: str) -> None:
@@ -178,12 +168,7 @@ def _hosts_opt(opts: dict) -> list:
     if isinstance(hosts, str):
         hosts = [h.strip() for h in hosts.replace(",", " ").split() if h.strip()]
     if not hosts:
-        # Default to the internal hosts already promoted into the ledger (host_scan_pending).
-        try:
-            from core.session import surface_ledger as _ledger
-            hosts = list(_ledger.host_scan_pending())
-        except Exception:
-            hosts = []
+        hosts = host_reach.pending()     # default: the promoted hosts still owed a scan
     if not hosts:
         raise ValueError("no hosts given and none pending in the surface ledger — pass hosts=[...]")
     return hosts
@@ -278,13 +263,11 @@ def _last_pivot_proxy() -> str | None:
 
 def _do_status() -> dict:
     try:
-        from core import pivot as _pivot
-        from core.session import surface_ledger as _ledger
         cur = scan_session.get() or {}
-        pending = list(_ledger.host_scan_pending())
+        pending = host_reach.pending()
         return {
             "deep_pivot_enabled": True,
-            "pivot_reachable": _pivot.pivot_reachable(cur),
+            "pivot_reachable": host_reach.route_exists(cur),
             "active_proxy": _last_pivot_proxy(),
             "internal_hosts_pending": pending,
             "pending_count": len(pending),

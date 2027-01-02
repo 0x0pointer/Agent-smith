@@ -13,6 +13,7 @@ All entry points are fail-soft: they never raise into the finding/HTTP hot path.
 from __future__ import annotations
 
 import core.session as scan_session
+from core.session import host_reach
 from core import netextract
 
 
@@ -72,19 +73,6 @@ def _new_internal_hosts(text: str, cur: dict) -> list[str]:
     return new
 
 
-def pivot_reachable(cur: dict) -> bool:
-    """True once ANY promoted internal host has actually been REACHED — i.e. a working pivot path
-    (a tunnel through the foothold, or a direct route) exists. Until then, cluster-internal hosts
-    are reachable ONLY from the compromised pod and a direct scan from Kali just times out — so the
-    blocker/recovery steer must be TUNNEL-FIRST rather than 'scan each host' (which caused the
-    multi-hour unreachable-retry churn). Fail-soft → False."""
-    try:
-        na = ((cur or {}).get("surface_coverage") or {}).get("network-assess") or {}
-        return bool(na.get("covered"))
-    except Exception:
-        return False
-
-
 def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
     """Shared deep-pivot action text (plan WS-B1) — used BOTH as the in-flight steer
     fired the moment a host is promoted AND as the completion blocker, so the agent
@@ -128,7 +116,7 @@ def _steer_deep_pivot(new: list[str]) -> None:
         from core.steering import RESUME_TESTING, steering_queue
         steering_queue.add_directive(
             code=RESUME_TESTING,
-            message=deep_pivot_guidance(new, reachable=pivot_reachable(scan_session.get())),
+            message=deep_pivot_guidance(new, reachable=host_reach.route_exists(scan_session.get())),
             priority="high", skill="network-assess", trigger="DEEP_PIVOT")
     except Exception:
         pass
@@ -152,10 +140,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
             scan_session.update_known_assets("ips", ips)
         if names:
             scan_session.update_known_assets("domains", names)
-        from core.session import surface_ledger as _ledger
-        for h in new:
-            for sk in _ledger.HOST_UNIT_SKILLS:
-                _ledger.record_discovered(sk, h, "host")
+        host_reach.promote(new)
         _register_pivot_matrix_stubs(new)
         scan_session.trigger_gate(
             "internal_network",

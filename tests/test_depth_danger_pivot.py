@@ -6,6 +6,7 @@ completion until they're scanned; a normal scan raises a wishlist scope-approval
 """
 import pytest
 
+from core.session import host_reach
 import core.session as scan_session
 import core.wishlist as wl
 from core import pivot, netextract
@@ -231,7 +232,7 @@ def test_deep_pivot_blocker_fires_then_clears(danger_session):
     assert b and b.startswith("DEEP-PIVOT: ") and "<<UNTRUSTED>>10.150.0.158<<END>>" in b
     assert "pivot reachable: no" in b and "chisel" not in b
     for h in ("10.110.32.1", "10.150.0.158"):
-        ledger.record_covered("network-assess", h)            # scanned each
+        host_reach.credit({h: "reached"})            # scanned each
     assert _deep_pivot_host_blocker() is None                  # discharged
 
 
@@ -243,7 +244,7 @@ def test_blocker_states_reachability_until_a_host_is_reached(danger_session):
     b1 = _deep_pivot_host_blocker()
     assert b1 and "pivot reachable: no" in b1 and "Outstanding: 3." in b1
     assert "chisel" not in b1 and "ssh -D" not in b1
-    ledger.record_host_scanned("10.30.30.1", reached=True)     # a route now exists
+    host_reach.credit({"10.30.30.1": "reached"})     # a route now exists
     b2 = _deep_pivot_host_blocker()
     assert b2 and "pivot reachable: yes" in b2 and "Outstanding: 2." in b2
     assert "10.30.30.1<<END>>" not in b2
@@ -255,13 +256,13 @@ def test_unreachable_hosts_reopen_when_a_new_vuln_reaches_one(danger_session):
     dead-ended. The reached host flips to covered; the others return to pending."""
     pivot.promote_internal_hosts("hosts 10.9.9.1 and 10.9.9.2 and 10.9.9.3")
     for h in ("10.9.9.1", "10.9.9.2", "10.9.9.3"):
-        ledger.record_host_scanned(h, reached=False)        # vuln A reaches none of them
-    assert ledger.host_scan_pending() == []                 # all discharged (scan could finish here)
+        host_reach.credit({h: "dead_end"})        # vuln A reaches none of them
+    assert host_reach.pending() == []                 # all discharged (scan could finish here)
 
-    ledger.record_host_scanned("10.9.9.1", reached=True)     # vuln B (new primitive) reaches one
+    host_reach.credit({"10.9.9.1": "reached"})     # vuln B (new primitive) reaches one
     na = scan_session.get()["surface_coverage"]["network-assess"]
     assert "10.9.9.1" in na["covered"] and "10.9.9.1" not in na["unreachable"]
-    assert set(ledger.host_scan_pending()) == {"10.9.9.2", "10.9.9.3"}   # others re-opened to re-probe
+    assert set(host_reach.pending()) == {"10.9.9.2", "10.9.9.3"}   # others re-opened to re-probe
     b = _deep_pivot_host_blocker()
     assert b and "pivot reachable: yes" in b                 # the reach fact for the re-probe
 
@@ -270,12 +271,12 @@ def test_reopen_is_bounded_no_improvement_no_reopen(danger_session):
     """The re-open fires only on a PROVEN reachability improvement — a plain unreachable mark does
     not resurrect already-dead-ended hosts (so it can't loop on genuinely dead hosts)."""
     pivot.promote_internal_hosts("hosts 10.8.8.1 and 10.8.8.2")
-    ledger.record_host_scanned("10.8.8.1", reached=True)     # first route (improvement → reopen, nothing to reopen yet)
-    ledger.record_host_scanned("10.8.8.2", reached=False)    # 10.8.8.2 dead-ends
-    assert ledger.host_scan_pending() == []
+    host_reach.credit({"10.8.8.1": "reached"})     # first route (improvement → reopen, nothing to reopen yet)
+    host_reach.credit({"10.8.8.2": "dead_end"})    # 10.8.8.2 dead-ends
+    assert host_reach.pending() == []
     # a SECOND reach on the already-covered host is NOT an improvement → 10.8.8.2 stays dead-ended
-    ledger.record_host_scanned("10.8.8.1", reached=True)
-    assert ledger.host_scan_pending() == []
+    host_reach.credit({"10.8.8.1": "reached"})
+    assert host_reach.pending() == []
 
 
 def test_scanner_infra_never_promoted(danger_session):
@@ -383,7 +384,7 @@ def test_dismiss_internal_network_refused_while_hosts_pending(danger_session):
     pivot.promote_internal_hosts("pod 10.6.6.6")
     msg = _internal_network_dismiss_refusal("internal_network")
     assert msg and "REFUSED" in msg and "10.6.6.6" in msg
-    ledger.record_host_scanned("10.6.6.6", reached=True)        # scanned → dischargeable
+    host_reach.credit({"10.6.6.6": "reached"})        # scanned → dischargeable
     assert _internal_network_dismiss_refusal("internal_network") is None
     assert _internal_network_dismiss_refusal("some_other_gate") is None   # guard is scoped
 
@@ -402,7 +403,7 @@ def test_recovery_next_call_fences_every_pending_host(danger_session):
     from mcp_server.session_tools.recovery_build import _deep_pivot_next_call
     pivot.promote_internal_hosts("pod 10.8.8.8 and 10.9.9.9")
     call = _deep_pivot_next_call()
-    pend = ledger.host_scan_pending()
+    pend = host_reach.pending()
     assert len(pend) == 2
     for h in pend:
         assert fence(h) in call
@@ -417,12 +418,12 @@ def test_resume_restores_surface_coverage(danger_session):
         "covered": ["10.20.20.1"], "unreachable": []}}}
     n = _restore_prior_surface_coverage(prior, [])
     assert n == 3                                               # 2 discovered + 1 covered merged
-    assert ledger.host_scan_pending() == ["10.20.20.2"]        # obligation restored (1 still owed)
+    assert host_reach.pending() == ["10.20.20.2"]        # obligation restored (1 still owed)
 
 
 def test_context_mode_keeps_prior_hosts_pending_not_skipped(danger_session):
     """import_prior mode='context' promises 'nothing skipped'. A prior host's 'covered'/'unreachable'
-    must NOT be restored for a HOST unit — host_scan_pending() subtracts them, so restoring them
+    must NOT be restored for a HOST unit — host_reach.pending() subtracts them, so restoring them
     would silently discharge the deep-pivot obligation and skip re-scanning that host. Only
     'discovered' is carried, keeping every prior internal host PENDING (resume mode still trust-skips)."""
     from mcp_server.report_tools.coverage import _restore_prior_surface_coverage
@@ -431,28 +432,28 @@ def test_context_mode_keeps_prior_hosts_pending_not_skipped(danger_session):
         "covered": ["10.20.20.1"], "unreachable": []}}}
     n = _restore_prior_surface_coverage(prior, [], mode="context")
     assert n == 2                                               # only the 2 discovered carried
-    assert set(ledger.host_scan_pending()) == {"10.20.20.1", "10.20.20.2"}  # nothing skipped
+    assert set(host_reach.pending()) == {"10.20.20.1", "10.20.20.2"}  # nothing skipped
 
 
 def test_host_scanned_reached_covers_network_assess_only(danger_session):
     """Host-coverage honesty gate: a bare port-scan REACH credits network-assess (recon done) but
     NOT post-exploit / lateral-movement / reverse-shell — a port-scan is not a shell/pivot/cred-reuse,
     so those stay pending for real exploitation. The completion blocker keys on network-assess only,
-    so crediting only it never stalls (host_scan_pending still drains)."""
+    so crediting only it never stalls (host_reach.pending still drains)."""
     pivot.promote_internal_hosts("pod 10.1.1.1 and pod 10.2.2.2")
-    assert set(ledger.host_scan_pending()) == {"10.1.1.1", "10.2.2.2"}
-    ledger.record_host_scanned("10.1.1.1", reached=True)
+    assert set(host_reach.pending()) == {"10.1.1.1", "10.2.2.2"}
+    host_reach.credit({"10.1.1.1": "reached"})
     assert "10.1.1.1" not in ledger.pending("network-assess")        # recon credited on reach
     for sk in ("post-exploit", "lateral-movement", "reverse-shell"):
         assert "10.1.1.1" in ledger.pending(sk)                      # NOT auto-covered by a port-scan
-    assert ledger.host_scan_pending() == ["10.2.2.2"]
+    assert host_reach.pending() == ["10.2.2.2"]
 
 
 def test_host_scanned_unreachable_is_dead_end_not_covered(danger_session):
     pivot.promote_internal_hosts("pod 10.3.3.3")
-    ledger.record_host_scanned("10.3.3.3", reached=False)
+    host_reach.credit({"10.3.3.3": "dead_end"})
     na = scan_session.get()["surface_coverage"]["network-assess"]
-    assert ledger.host_scan_pending() == []                 # dead-end → no longer blocks
+    assert host_reach.pending() == []                 # dead-end → no longer blocks
     assert "10.3.3.3" not in na.get("covered", [])          # but NOT falsely "covered"
     assert "10.3.3.3" in na.get("unreachable", [])          # recorded honestly as unreachable
 
@@ -460,8 +461,8 @@ def test_host_scanned_unreachable_is_dead_end_not_covered(danger_session):
 def test_blocker_clears_on_reached_or_unreachable(danger_session):
     pivot.promote_internal_hosts("hosts 10.4.4.4 and 10.5.5.5")
     assert _deep_pivot_host_blocker()                        # blocked (2 pending)
-    ledger.record_host_scanned("10.4.4.4", reached=True)     # reached
-    ledger.record_host_scanned("10.5.5.5", reached=False)    # documented unreachable
+    host_reach.credit({"10.4.4.4": "reached"})     # reached
+    host_reach.credit({"10.5.5.5": "dead_end"})    # documented unreachable
     assert _deep_pivot_host_blocker() is None                # both resolved
 
 
@@ -475,7 +476,7 @@ def test_envelope_promotes_and_covers_from_scan_output(danger_session):
     env._deep_pivot_host_tracking("naabu", R(), {"host": "10.7.7.7", "command": "naabu -host 10.7.7.7"}, R.summary)
     assert "10.7.7.7" in scan_session.get()["known_assets"]["ips"]
     # ...and because the scan REACHED it (open port), it's credited as covered, not pending
-    assert "10.7.7.7" not in ledger.host_scan_pending()
+    assert "10.7.7.7" not in host_reach.pending()
 
 
 def test_do_complete_blocks_danger_on_unscanned_hosts(danger_session):
@@ -486,7 +487,7 @@ def test_do_complete_blocks_danger_on_unscanned_hosts(danger_session):
     resp = _do_complete()
     assert "DEEP-PIVOT: " in resp and "pivot reachable: no" in resp   # blocked, nothing reached
     for h in ("10.110.32.1", "10.150.0.158"):
-        ledger.record_covered("network-assess", h)                # scan each host
+        host_reach.credit({h: "reached"})                # scan each host
     # The deep-pivot host BLOCKER clears once hosts are scanned. (The WS-B1 in-flight
     # steer fired at promotion persists as a pending directive, so assert the blocker
     # function itself — not a raw string match on the whole completion output.)
@@ -529,8 +530,8 @@ def test_blocker_states_facts_while_the_steer_carries_the_guidance(danger_sessio
     pivot.promote_internal_hosts("SSRF reached pod 10.88.0.9:5000", source="ssrf")
     blocker = _deep_pivot_host_blocker()
     assert blocker is not None
-    guidance = pivot.deep_pivot_guidance(ledger.host_scan_pending(),
-                                         reachable=pivot.pivot_reachable(scan_session.get()))
+    guidance = pivot.deep_pivot_guidance(host_reach.pending(),
+                                         reachable=host_reach.route_exists(scan_session.get()))
     assert "chisel" in guidance and "chisel" not in blocker
-    for h in ledger.host_scan_pending():
+    for h in host_reach.pending():
         assert f"<<UNTRUSTED>>{h}<<END>>" in blocker

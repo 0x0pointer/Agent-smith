@@ -106,11 +106,10 @@ def _deep_pivot(cur: dict, policy: C.Policy) -> tuple[tuple, bool]:
     if not policy.deep_pivot:
         return (), False
     try:
-        from core import pivot as _pivot
-        from core.session import surface_ledger as _ledger
+        from core.session import host_reach
         from core.session.readiness import Evidence
-        pend = tuple(Evidence("host", str(h), True) for h in _ledger.host_scan_pending())
-        return pend, bool(pend and _pivot.pivot_reachable(cur))
+        pend = tuple(Evidence("host", str(h), True) for h in host_reach.pending())
+        return pend, bool(pend and host_reach.route_exists(cur))
     except Exception:
         return (), False
 

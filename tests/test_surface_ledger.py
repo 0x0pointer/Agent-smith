@@ -17,6 +17,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from core.session import host_reach
 import core.session as session
 from core.session import surface_ledger as ledger
 
@@ -70,17 +71,17 @@ def test_untracked_skill_is_ignored(monkeypatch):
 def test_attribute_covered_skips_deep_pivot_host_unit(monkeypatch):
     """A promoted internal host must NOT be credited covered just because a tool fired against it
     while a host-unit skill (network-assess) was active — deep-pivot host coverage is gated on a
-    GENUINE reach (record_host_scanned). Without this, Phase A false-saturates with hosts that
+    GENUINE reach (host_reach.credit). Without this, Phase A false-saturates with hosts that
     were only NAMED by a (direct, timed-out) scan, draining the deep-pivot obligation unscanned."""
     host = "postgres-svc.vuln-bank-db.svc.cluster.local"
     monkeypatch.setattr(session, "_current", _running(skill="network-assess"))
     ledger.record_discovered("network-assess", host)
     # a tool firing against the host while network-assess is active must NOT cover it
     ledger.attribute_covered("nmap", host)
-    assert host in ledger.host_scan_pending()
-    # only a genuine reach (record_host_scanned) clears the deep-pivot obligation
-    ledger.record_host_scanned(host, True)
-    assert host not in ledger.host_scan_pending()
+    assert host in host_reach.pending()
+    # only a genuine reach (host_reach.credit) clears the deep-pivot obligation
+    host_reach.credit({host: "reached"})
+    assert host not in host_reach.pending()
 
 
 def test_no_session_is_safe(monkeypatch):
@@ -163,7 +164,7 @@ def test_covered_attribution_exact_match(monkeypatch):
 
 def test_host_unit_tool_firing_is_reach_gated(monkeypatch):
     """A HOST-unit (deep-pivot) skill is NOT covered by a tool merely firing against the host —
-    host coverage is reach-gated (record_host_scanned), so Phase A can't false-saturate."""
+    host coverage is reach-gated (host_reach.credit), so Phase A can't false-saturate."""
     monkeypatch.setattr(session, "_current", _running(
         skill="post-exploit",
         skill_history=[{"skill": "post-exploit", "worked": False}],
@@ -416,11 +417,11 @@ def test_host_covered_and_unreachable_are_mutually_exclusive(monkeypatch):
         ledger.record_discovered(sk, "10.1.1.1", "host")
     sc = session._current["surface_coverage"]
 
-    ledger.record_host_scanned("10.1.1.1", reached=False)          # unreachable first…
+    host_reach.credit({"10.1.1.1": "dead_end"})          # unreachable first…
     for sk in ("network-assess", "post-exploit"):
         assert "10.1.1.1" in sc[sk]["unreachable"] and "10.1.1.1" not in sc[sk].get("covered", [])
 
-    ledger.record_host_scanned("10.1.1.1", reached=True)           # …then a route appears
+    host_reach.credit({"10.1.1.1": "reached"})           # …then a route appears
     # network-assess: recon reached it → covered, not unreachable
     assert "10.1.1.1" in sc["network-assess"]["covered"]
     assert "10.1.1.1" not in sc["network-assess"]["unreachable"]
@@ -428,7 +429,7 @@ def test_host_covered_and_unreachable_are_mutually_exclusive(monkeypatch):
     assert "10.1.1.1" not in sc["post-exploit"].get("covered", [])
     assert "10.1.1.1" not in sc["post-exploit"].get("unreachable", [])
 
-    ledger.record_host_scanned("10.1.1.1", reached=False)          # a later timeout must NOT downgrade
+    host_reach.credit({"10.1.1.1": "dead_end"})          # a later timeout must NOT downgrade
     assert "10.1.1.1" in sc["network-assess"]["covered"]
     assert "10.1.1.1" not in sc["network-assess"]["unreachable"]
-    assert ledger.host_scan_pending() == []                        # stays discharged
+    assert host_reach.pending() == []                        # stays discharged

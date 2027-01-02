@@ -449,3 +449,4 @@ from .setup_gates import (  # noqa: E402
 # submodule so callers use ``core.session.surface_ledger.<fn>``; it reads/writes
 # ``_current`` at call time exactly like the other submodules (no import cycle).
 from . import surface_ledger  # noqa: E402,F401
+from . import host_reach  # noqa: E402,F401

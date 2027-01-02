@@ -11,6 +11,7 @@ import json
 
 import pytest
 
+from core.session import host_reach
 import core.session as scan_session
 import core.wishlist as wl
 from core import pivot
@@ -64,7 +65,7 @@ def test_envelope_nc_loop_credits_each_host_individually(danger_session):
     assert "10.9.0.3" not in na.get("covered", [])
     # no line about .4 → unknown → NOT marked unreachable, still owed a scan
     assert "10.9.0.4" not in na.get("unreachable", [])
-    assert "10.9.0.4" in ledger.host_scan_pending()
+    assert "10.9.0.4" in host_reach.pending()
 
 
 def test_envelope_host_match_is_word_bounded(danger_session):
@@ -75,7 +76,7 @@ def test_envelope_host_match_is_word_bounded(danger_session):
     na = _na()
     assert "10.0.0.12" in na.get("unreachable", [])
     assert "10.0.0.1" not in na.get("unreachable", [])       # not matched via '10.0.0.1' ⊂ '10.0.0.12'
-    assert "10.0.0.1" in ledger.host_scan_pending()
+    assert "10.0.0.1" in host_reach.pending()
 
 
 def test_envelope_single_host_refused_is_reached(danger_session):
@@ -199,7 +200,7 @@ def test_single_host_port_scan_with_error_stays_unknown(danger_session):
     env._deep_pivot_host_tracking("naabu", r, {"host": "10.6.0.10"},
                                   "[FTL] Could not run enumeration: permission denied\n")
     assert "10.6.0.10" not in _na().get("unreachable", [])
-    assert "10.6.0.10" in ledger.host_scan_pending()
+    assert "10.6.0.10" in host_reach.pending()
 
 
 def test_multi_host_port_scan_no_output_stays_unknown():
@@ -241,7 +242,7 @@ def test_envelope_nmap_ping_sweep_without_pn_credits_up_hosts(danger_session):
            "Nmap done: 2 IP addresses (1 host up) scanned in 1.2 seconds\n")
     env._deep_pivot_host_tracking("kali", _R(), {"command": "nmap -sn 10.8.2.1 10.8.2.2"}, out)
     assert "10.8.2.1" in _na().get("covered", [])
-    assert "10.8.2.2" in ledger.host_scan_pending()
+    assert "10.8.2.2" in host_reach.pending()
     # the same output under -Pn is no evidence
     pivot.promote_internal_hosts("pods 10.8.3.1")
     out_pn = "Nmap scan report for 10.8.3.1\nHost is up.\n"
@@ -298,7 +299,7 @@ def test_timed_out_single_host_scan_is_not_a_dead_end(danger_session):
            "Starting Nmap 7.94 ( https://nmap.org )\n[partial — command timed out]\n")
     env._deep_pivot_host_tracking("kali", _R(), {"command": "nmap -Pn -sT 10.6.1.5"}, out)
     assert "10.6.1.5" not in _na().get("unreachable", [])
-    assert "10.6.1.5" in ledger.host_scan_pending()
+    assert "10.6.1.5" in host_reach.pending()
 
 
 def test_scan_nmap_greppable_status_up_is_reach_not_dead_end(danger_session):
@@ -360,7 +361,7 @@ def test_response_that_mentions_an_internal_host_proves_nothing(danger_session, 
     assert "10.9.0.5" in _na()["discovered"]
     assert "10.9.0.5" not in _na().get("covered", [])
     assert "10.9.0.5" not in _na().get("unreachable", [])
-    assert ledger.host_scan_pending() == ["10.9.0.5"]
+    assert host_reach.pending() == ["10.9.0.5"]
 
 
 def test_http_request_to_the_internal_host_itself_is_reach(danger_session):
@@ -416,10 +417,10 @@ def test_status_agrees_with_completion_when_every_host_is_a_dead_end(danger_sess
     result = {}
     _add_status_uncovered_surface(result)
     assert result["uncovered_surface"]["blocks_completion"] is True
-    ledger.record_host_scanned("10.9.0.5", False)
+    host_reach.credit({"10.9.0.5": "dead_end"})
     result = {}
     _add_status_uncovered_surface(result)
-    assert ledger.host_scan_pending() == []
+    assert host_reach.pending() == []
     assert not result.get("uncovered_surface", {}).get("blocks_completion")
 
 

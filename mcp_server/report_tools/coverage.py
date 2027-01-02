@@ -327,20 +327,13 @@ def _restore_prior_surface_coverage(prior: dict, notes: list, mode: str = "resum
     """Restore the prior store's per-instance surface ledger (deep-pivot network-assess host
     coverage, AI endpoints, etc.) into the live session, set-union per skill, so a resumed
     scan CONTINUES the pivot obligation instead of silently dropping every prior-discovered
-    internal host (the blocker reads host_scan_pending() off this). Fail-soft.
-
-    Mode-aware for HOST units: host_scan_pending() subtracts covered|unreachable from
-    discovered, so restoring a prior host's 'covered'/'unreachable' DRAINS the deep-pivot
-    obligation for that host. In ``mode='resume'`` that is the intended trust-skip of an
-    unchanged target. In ``mode='context'`` the contract is "nothing skipped" — so for host
-    units we carry only 'discovered', keeping every prior internal host PENDING (obligation
-    loaded as context, re-scanned this run) instead of silently skipping it."""
+    internal host. ``host_reach.carried_over`` decides what a host entry keeps. Fail-soft."""
     sc = prior.get("surface_coverage") or {}
     if not sc:
         return 0
     try:
         import core.session as _sess
-        from core.session.surface_ledger import HOST_UNIT_SKILLS, SKILL_UNITS
+        from core.session import host_reach
         if not _sess._current:
             return 0
         live = _sess._current.setdefault("surface_coverage", {})
@@ -351,11 +344,7 @@ def _restore_prior_surface_coverage(prior: dict, notes: list, mode: str = "resum
             le = live.setdefault(skill, {"unit": e.get("unit"), "discovered": [], "covered": []})
             if e.get("unit") and not le.get("unit"):
                 le["unit"] = e["unit"]
-            host_unit = (e.get("unit") == "host" or skill in HOST_UNIT_SKILLS
-                         or SKILL_UNITS.get(skill) == "host")
-            keys = ("discovered",) if (host_unit and mode != "resume") \
-                else ("discovered", "covered", "unreachable")
-            for key in keys:
+            for key in host_reach.carried_over(skill, e.get("unit"), resuming=mode == "resume"):
                 cur = le.setdefault(key, [])
                 for v in (e.get(key) or []):
                     if v not in cur:

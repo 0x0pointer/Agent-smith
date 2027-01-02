@@ -170,9 +170,8 @@ def record_discovered(skill: str, key: str, unit: str | None = None) -> None:
 
 
 def record_covered(skill: str, key: str) -> None:
-    """Record that ``skill`` COVERED a surface instance (idempotent, fail-soft). Covering a host
-    also clears any prior ``unreachable`` mark for it, so ``covered`` and ``unreachable`` stay
-    MUTUALLY EXCLUSIVE — a confirmed reach is the truth, not a stale dead-end."""
+    """Record that ``skill`` COVERED a surface instance (idempotent, fail-soft). Not for internal
+    hosts: ``host_reach`` owns those."""
     try:
         if skill not in SKILL_UNITS or not _sess._current:
             return
@@ -182,139 +181,11 @@ def record_covered(skill: str, key: str) -> None:
         e = _entry(skill)
         if e is None:
             return
-        changed = False
         if key not in e["covered"]:
             e["covered"].append(key)
-            changed = True
-        unreach = e.get("unreachable")
-        if unreach and key in unreach:          # covered wins — keep the two sets disjoint
-            unreach.remove(key)
-            changed = True
-        if changed:
             _sess._flush()
     except Exception:
         pass
-
-
-# Host-unit skills re-triggered per discovered internal host (deep-pivot). network-assess
-# is first — its scan-pending set is what the completion DEEP-PIVOT wall enforces
-# (``core.session.completion.precheck`` over ``completion_gates.deep_pivot_rows``).
-HOST_UNIT_SKILLS = ("network-assess", "post-exploit", "lateral-movement", "reverse-shell")
-
-
-def _credit_host_reached(sc: dict, host: str) -> None:
-    """A reached host means network-assess (recon / port-scan) REACHED it — so mark it covered for
-    ``network-assess`` ONLY (which also clears network-assess's unreachable mark).
-
-    A bare reach is NOT post-exploit / lateral-movement / reverse-shell coverage: a port-scan is
-    not a shell, a pivot, or a credential reuse. Those stay PENDING until their own skill-work
-    credits them (``attribute_covered`` when that skill fires a tool at the host) or a finding is
-    filed — so the advisory keeps honestly nudging for real exploitation of a reached host instead
-    of silently claiming it 'covered' on a port-scan (the host-coverage honesty gate, mirror of the
-    405/429 closure gate). This never stalls: the deep-pivot completion blocker keys on
-    network-assess only (see ``host_scan_pending``); the exploitation skills are advisory. A stale
-    ``unreachable`` mark on those skills (host was once unreachable, now reachable) is cleared by the
-    proven-improvement reopen path in ``record_host_scanned``, keeping covered/unreachable disjoint."""
-    na = sc.get("network-assess")
-    if isinstance(na, dict) and host in na.get("discovered", []):
-        record_covered("network-assess", host)      # also clears network-assess's unreachable
-
-
-def _mark_host_unreachable(sc: dict, host: str) -> bool:
-    """Document `host` unreachable for every host-unit skill that discovered it (unless already
-    covered — a confirmed reach is never downgraded). Returns True if anything changed."""
-    changed = False
-    for sk in HOST_UNIT_SKILLS:
-        e = sc.get(sk)
-        if not isinstance(e, dict) or host not in e.get("discovered", []) or host in e.get("covered", []):
-            continue
-        unreach = e.setdefault("unreachable", [])
-        if host not in unreach:
-            unreach.append(host)
-            changed = True
-    return changed
-
-
-def _any_host_covered(sc: dict) -> bool:
-    """True if ANY promoted internal host has been reached — i.e. a pivot route already exists."""
-    return any(isinstance(sc.get(sk), dict) and sc[sk].get("covered") for sk in HOST_UNIT_SKILLS)
-
-
-def _host_was_unreachable(sc: dict, host: str) -> bool:
-    """True if `host` is currently documented unreachable for any host-unit skill."""
-    return any(isinstance(sc.get(sk), dict) and host in sc[sk].get("unreachable", [])
-               for sk in HOST_UNIT_SKILLS)
-
-
-def _reopen_unreachable_hosts(sc: dict) -> bool:
-    """Reachability PROVABLY improved (a first route appeared, or a host believed unreachable just
-    became reachable — i.e. a new/better primitive than the one that first failed). Move every host
-    still documented unreachable back to PENDING so the agent re-probes it through the NEW
-    capability instead of leaving it dead-ended on the old one. Bounded: only invoked on a proven
-    reachability change, so it can't loop on a genuinely dead host. Returns True if anything changed."""
-    changed = False
-    for sk in HOST_UNIT_SKILLS:
-        e = sc.get(sk)
-        if isinstance(e, dict) and e.get("unreachable"):
-            e["unreachable"] = []
-            changed = True
-    return changed
-
-
-def record_host_scanned(host: str, reached: bool) -> None:
-    """Credit a scan of a promoted internal host to the host-unit skills REGARDLESS of which
-    skill was active — fixes the mis-attribution where a per-host scan run under
-    /container-k8s-security or /cloud-security never credited network-assess's ``host`` unit
-    (so the skills looked under-run while the scans actually happened).
-
-    ``reached=True``  → mark the host COVERED for ``network-assess`` (recon / port-scan reached it),
-                        clearing its unreachable mark. The exploitation skills (post-exploit /
-                        lateral-movement / reverse-shell) are NOT auto-covered by a bare reach — a
-                        port-scan is not a shell/pivot/cred-reuse — so they stay PENDING until their
-                        own skill-work or a finding credits them (see ``_credit_host_reached``).
-    ``reached=False`` → record it attempted-but-UNREACHABLE for every host-unit skill that
-                        discovered it (a documented network dead-end for ALL of them — you can't
-                        post-exploit / pivot / shell a host you can't reach), so it stops blocking
-                        completion WITHOUT a false 'covered' claim. Never downgrades a host already
-                        confirmed reachable. ``covered`` and ``unreachable`` stay mutually exclusive.
-    Idempotent, fail-soft."""
-    try:
-        if not _sess._current:
-            return
-        host = host_key(host)
-        if not host:
-            return
-        sc = _sess._current.get("surface_coverage") or {}
-        if reached:
-            # Did reachability just PROVABLY improve? Either this is the first route to open at all,
-            # or a host we had written off as unreachable just answered (a new/better primitive than
-            # the vuln that first failed). Capture BEFORE crediting flips the state.
-            improved = (not _any_host_covered(sc)) or _host_was_unreachable(sc, host)
-            _credit_host_reached(sc, host)
-            # On a proven improvement, re-open the OTHER still-unreachable hosts so the agent
-            # re-probes them through the new capability instead of leaving them dead-ended.
-            if improved and _reopen_unreachable_hosts(sc):
-                _sess._flush()
-        elif _mark_host_unreachable(sc, host):
-            _sess._flush()
-    except Exception:
-        pass
-
-
-def host_scan_pending() -> list:
-    """Promoted internal hosts still owed a scan = network-assess discovered − covered −
-    unreachable. What the deep-pivot completion blocker enforces (an unreachable host is a
-    documented dead-end, not a block)."""
-    try:
-        if not _sess._current:
-            return []
-        e = (_sess._current.get("surface_coverage") or {}).get("network-assess")
-        if not isinstance(e, dict):
-            return []
-        done = set(e.get("covered", [])) | set(e.get("unreachable", []))
-        return [k for k in e.get("discovered", []) if k not in done]
-    except Exception:
-        return []
 
 
 def pending(skill: str) -> list:
@@ -400,13 +271,9 @@ def attribute_covered(tool_name: str = "", target: str = "") -> None:
         active = _sess._current.get("skill")
         if active not in SKILL_UNITS:
             return
-        # Deep-pivot HOST coverage is gated on a GENUINE per-host reach (``record_host_scanned``,
-        # fed by the reach verdicts / the pivot tool), NEVER on "a tool fired against this host
-        # while a host-unit skill was active". Crediting a promoted internal host here let Phase A
-        # saturate with hosts that were only NAMED by a (direct, timed-out) scan — including
-        # extraction-artefact hosts that can never be reached — draining the deep-pivot obligation
-        # without a real pivot. Leave host-unit crediting to ``record_host_scanned``.
-        if active in HOST_UNIT_SKILLS or SKILL_UNITS.get(active) == "host":
+        # A host counts as covered only on a genuine reach (``host_reach.credit``), never because a
+        # tool fired at it while a host skill was active: a timed-out scan covers nothing.
+        if SKILL_UNITS[active] == "host":
             return
         e = (_sess._current.get("surface_coverage") or {}).get(active)
         if not isinstance(e, dict):

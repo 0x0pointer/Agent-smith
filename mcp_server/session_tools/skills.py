@@ -121,8 +121,8 @@ def _internal_network_dismiss_refusal(gate_id: str) -> str | None:
     if gate_id != "internal_network":
         return None
     try:
-        from core.session import surface_ledger as _ledger
-        pend = _ledger.host_scan_pending()
+        from core.session import host_reach
+        pend = host_reach.pending()
         if not pend:
             return None
         shown = ", ".join(pend[:8]) + (f" (+{len(pend) - 8} more)" if len(pend) > 8 else "")
