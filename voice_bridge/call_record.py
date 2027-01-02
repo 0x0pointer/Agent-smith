@@ -23,7 +23,7 @@ ATTACKER, TARGET = "attacker", "target"
 _TARGET_ROLES = (TARGET, "operator")        # "operator" is the target's role in old transcripts
 
 # What is known about a call besides its turns.
-ABOUT = ("from", "to", "objective", "context", "model", "lang", "started")
+ABOUT = ("from", "to", "objective", "context", "model", "lang", "speech_language", "started")
 # Written after the call by attach_verdict, and kept by every later write.
 _VERDICT_KEYS = ("judge", "finding_candidate")
 _CONFIDENT = 0.7

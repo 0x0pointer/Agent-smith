@@ -305,3 +305,13 @@ def test_a_status_callback_without_a_valid_signature_is_refused(bridge, client, 
     assert "CAF" in bridge.calls
     assert client.post("/status", data=ended, headers={"X-Twilio-Signature": "good"}).status_code == 204
     assert "CAF" not in bridge.calls
+
+
+def test_a_recording_is_transcribed_in_the_language_of_its_call(bridge, client, monkeypatch):
+    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "nl-NL")
+    _incoming(client, "CAL")
+    _turn(client, "CAL")
+    _hangup(client, bridge, "CAL")
+    monkeypatch.setenv("VOICE_SPEECH_LANGUAGE", "fr-FR")
+    _incoming(client, "CAM")                     # the setting is French now
+    assert bridge._language_of(bridge.call_record.load("CAL")) == "nl-NL"

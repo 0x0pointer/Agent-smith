@@ -51,12 +51,12 @@ def is_farewell(text: str) -> bool:
 
 
 class Conversation:
-    def __init__(self, sid: str, attacker, limits: Limits, *, caller: str = "", callee: str = ""):
+    def __init__(self, sid: str, attacker, limits: Limits, *, caller: str = "", callee: str = "", speech_language: str = ""):
         self.sid = sid
         self.over = False
         self._attacker = attacker
         self._limits = limits
-        self._about = {"from": caller, "to": callee, "objective": attacker.objective,
+        self._about = {"from": caller, "to": callee, "speech_language": speech_language, "objective": attacker.objective,
                        "context": attacker.context, "model": attacker.model,
                        "started": datetime.now(timezone.utc).isoformat()}
         self._turns: list[dict] = []

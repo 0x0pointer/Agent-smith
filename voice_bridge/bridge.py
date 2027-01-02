@@ -153,7 +153,8 @@ def _start_call(callsid: str, form: dict) -> Call:
     talk = Conversation(callsid, bound,
                         Limits(max_turns=settings.max_turns, stall_turns=STALL_TURNS, switch_after=SWITCH_AFTER),
                         caller=form.get("From") or form.get("Caller") or "",
-                        callee=form.get("To") or form.get("Called") or "")
+                        callee=form.get("To") or form.get("Called") or "",
+                        speech_language=settings.language)
     call = calls[callsid] = Call(talk, settings)
     return call
 
@@ -360,12 +361,17 @@ async def media_stream_ws(ws: WebSocket):
                 pass
 
 
+def _language_of(doc: dict | None) -> str:
+    """The language the call was held in, which the setting may no longer say."""
+    return (doc or {}).get("speech_language") or settings.language
+
+
 @app.post("/transcribe")
 async def transcribe_ep(form: dict = Depends(_control)):
     """Whisper-transcribe a call's recorded audio (operator-triggered via dashboard).
     CPU-heavy, so run off the event loop."""
     callsid = form["CallSid"]
-    return await asyncio.to_thread(media_stream.transcribe, callsid, settings.language)
+    return await asyncio.to_thread(media_stream.transcribe, callsid, _language_of(call_record.load(callsid)))
 
 
 @app.post("/adjudicate")
@@ -380,7 +386,7 @@ async def adjudicate_ep(form: dict = Depends(_control)):
         return JSONResponse({"ok": False, "error": "no transcript for this call"}, status_code=404)
     override = None
     if (form.get("source") or "").strip() == "whisper":
-        wh = await asyncio.to_thread(media_stream.transcribe, callsid, settings.language)
+        wh = await asyncio.to_thread(media_stream.transcribe, callsid, _language_of(doc))
         if wh.get("ok"):
             override = wh.get("text")
     judge = attacker.for_call(
