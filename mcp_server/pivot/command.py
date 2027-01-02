@@ -18,6 +18,8 @@ class Contact(NamedTuple):
     named: str          # text holding the hosts the call was pointed at
     probe_output: str   # the output lines that can prove contact with any host they name
     proxied: bool       # a proxy answers for the host: "refused" / "closed" prove nothing
+    sole_host: str = ""                         # a fetch of ONE host: all it reports is about that host
+    statuses: tuple[tuple[str, int], ...] = ()  # (output line, HTTP status) as the fetch client reports it
 
 
 _URL_RE = re.compile(r"\b[A-Za-z][\w+.-]{0,15}://[^\s'\"|;]*")
@@ -48,7 +50,8 @@ _SENT_PROBE_RE = re.compile(
     r"(?:^|[\s;|&(=:'\"`]|/bin/)(?:nc|ncat|netcat|nmap|naabu|masscan|telnet|ping|fping|sh|bash)\s+[-\w./$]"
     r"|\b(?:python3?|perl|php|ruby)\s+(?:-\w|\S+\.\w)|/dev/tcp/", re.IGNORECASE)
 _SENT_FETCH_RE = re.compile(r"\b(?:curl|wget)\s+\S", re.IGNORECASE)
-_PROXY_RE = re.compile(r"(?:^|[\s;|&(])(?:\S*/)?proxychains|--socks[45]|--proxy\b|\ball_proxy=", re.IGNORECASE)
+_PROXY_RE = re.compile(r"(?:^|[\s;|&(])(?:\S*/)?proxychains|--socks[45]|--proxy\b|\ball_proxy="
+                       r"|\bcurl\b[^;|&\n]*\s(?-i:-[sSkLiIvfgG46]*x)", re.IGNORECASE)
 _CHISEL_RE = re.compile(r"\bchisel\b[^;&|\n]*")       # its --socks5 offers a proxy, it uses none
 _LOOP_RE = re.compile(r"\bfor\s+(\w+)\s+in\s+([^;\n]*)")
 
@@ -86,7 +89,7 @@ def fetch_only(command: str) -> bool:
     return bool(programs & _FETCHERS) and programs <= _INERT and not _OWN_MARKER_RE.search(command)
 
 
-def _fetched(command: str) -> str:
+def _fetched(command: str) -> list[str]:
     """The hosts a curl/wget command connects to: its URL arguments and address overrides. Hosts
     in sent data, headers, a query string or a URL path are not contacted by it."""
     lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
@@ -95,9 +98,9 @@ def _fetched(command: str) -> str:
     try:
         tokens = list(lexer)
     except ValueError:            # unbalanced quotes: nothing can be attributed
-        return ""
+        return []
     found, tool, pending = [], "", ""
-    for token in tokens:
+    for previous, token in zip(["", *tokens], tokens):
         name = token.rsplit("/", 1)[-1]
         if token and not token.strip(";|&()"):
             tool = pending = ""
@@ -109,6 +112,10 @@ def _fetched(command: str) -> str:
             pending = ""
         elif not tool:
             tool = name if name in _FETCHERS else ""
+        elif not token.strip("<>&"):             # a redirection: "2>&1", "> out.txt"
+            if previous.isdigit() and found[-1:] == [previous]:
+                found.pop()
+            pending = "-"
         elif token.startswith("--"):
             option, _, value = token.partition("=")
             takes_value = option in (*_ADDRESS_OPTIONS, "--url") or (
@@ -125,7 +132,7 @@ def _fetched(command: str) -> str:
     for name, words in _LOOP_RE.findall(command):
         if re.search(rf"\$(?:{name}\b|\{{{name}\}})", " ".join(found)):
             found.append(words)
-    return " ".join(found)
+    return found
 
 
 def _host(url: str) -> str:
@@ -134,6 +141,40 @@ def _host(url: str) -> str:
     except ValueError:
         return ""
     return netloc.rpartition("@")[2]
+
+
+# The status line of "curl -i / -I / -v" (verbose prefixes it with "< ").
+_HTTP_STATUS_RE = re.compile(r"^\s*(?:<\s*)?HTTP/\d(?:\.\d)?\s+(\d{3})\b(?!\s+connection established)", re.IGNORECASE)
+_WRITE_OUT_RE = re.compile(r"(?:(?<=\s)-[A-Za-z]*w|--write-out)(?:\s*=?\s*)('[^']*'|\"[^\"]*\"|\S+)")
+_WRITE_OUT_CODE_RE = re.compile(r"%\{(?:http_code|response_code)\}")
+
+
+def _write_out_patterns(command: str) -> list[re.Pattern]:
+    """What each ``-w`` format that prints the status looks like at the end of an output line."""
+    patterns = []
+    for quoted in _WRITE_OUT_RE.findall(command):
+        for line in re.split(r"\\n|\n", quoted.strip("'\"")):
+            code = _WRITE_OUT_CODE_RE.search(line)
+            if code:
+                before, after = (_literal(part) for part in (line[:code.start()], line[code.end():]))
+                patterns.append(re.compile(rf"{before}(\d{{3}}){after}\s*$"))
+    return patterns
+
+
+def _literal(text: str) -> str:
+    """A piece of a ``-w`` format as a regex: curl and shell variables stand for any text."""
+    parts = re.split(r"%\{[^}]*\}|\$\{?\w+\}?", text.replace("\\t", "\t").replace("\\r", ""))
+    return r"\S*".join(re.escape(p) for p in parts)
+
+
+def _reported_statuses(command: str, output: str) -> tuple[tuple[str, int], ...]:
+    patterns = _write_out_patterns(command)
+    found = []
+    for line in output.splitlines():
+        hit = _HTTP_STATUS_RE.match(line) or next((m for m in (p.search(line) for p in patterns) if m), None)
+        if hit:
+            found.append((line, int(hit.group(1))))
+    return tuple(found)
 
 
 def _client_lines(output: str) -> str:
@@ -167,9 +208,13 @@ def describe(tool: str, ctx: dict, output: str) -> Contact:
         return Contact(f"{pointed_at} {command}", "", proxied)
     if not fetch_only(command):
         return Contact(f"{pointed_at} {command}", output, proxied)
+    statuses = _reported_statuses(command, output)
     if not _SENT_PROBE_RE.search(unquote_plus(" ".join(_payloads(command)))):
         output = _client_lines(output)
-    return Contact(f"{pointed_at} {_fetched(command)}", output, proxied)
+    fetched = _fetched(command)
+    return Contact(f"{pointed_at} {' '.join(fetched)}", output, proxied,
+                   sole_host=fetched[0] if len(set(fetched)) == 1 and len(fetched[0].split()) == 1 else "",
+                   statuses=statuses)
 
 
 def _payloads(command: str) -> list[str]:

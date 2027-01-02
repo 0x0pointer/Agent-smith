@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 
 from core.session.host_reach import DEAD_END, REACHED, UNKNOWN
-from mcp_server.pivot.command import describe
+from mcp_server.pivot.command import Contact, describe
 
 _NMAP_REPORT_RE = re.compile(r"^\s*Nmap scan report for (.+)$", re.IGNORECASE)
 _NMAP_END_RE = re.compile(r"^\s*Nmap done\b", re.IGNORECASE)
@@ -41,6 +41,13 @@ _LINE_FAIL_RE = re.compile(r"fail|error|unable|cannot|can't|could not|couldn't",
 # Port-scanner output lines that list an open port for one host: naabu text "10.0.0.5:80",
 # naabu JSON lines '{"host":"…","port":80}'.
 _LINE_HOSTPORT_RE = re.compile(r'^\s*[\w.\-\[\]:]+:\d{1,5}\s*$|^\s*\{.*"port"\s*:\s*"?\d')
+# httpx: "http://10.0.0.5 [200] [nginx]".
+_LINE_HTTPX_RE = re.compile(r"^\s*https?://\S+\s+\[\d{3}\b", re.IGNORECASE)
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# curl errors that do not name the host: it never answered / it answered and broke off. ("Operation
+# timed out" can also be a slow answer, so it says nothing.)
+_CURL_NO_ANSWER_RE = re.compile(r"curl: \(28\) Connection timed out", re.IGNORECASE)
+_CURL_BROKE_OFF_RE = re.compile(r"curl: \((?:52|56)\)", re.IGNORECASE)
 # nmap "Host is up" line. Under -Pn it is printed for EVERY host ("received user-set"), so it
 # is evidence only without -Pn (caller says so) or with a real --reason.
 _NMAP_HOST_UP_RE = re.compile(r"^\s*Host is up\b(?:,\s*received\s+([\w-]+))?", re.IGNORECASE)
@@ -146,7 +153,7 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
         for bh in (block_hosts if v else []):
             (pos if v == REACHED else neg).add(bh)
 
-    for line in (output or "").splitlines():
+    for line in _ANSI_RE.sub("", output or "").splitlines():
         m = _NMAP_REPORT_RE.match(line)
         if m:
             _flush()
@@ -185,7 +192,7 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
             neg.add(h)
         elif _LINE_OPEN_RE.search(line) and not _LINE_FAIL_RE.search(line):
             pos.add(h)
-        elif port_scan and _LINE_HOSTPORT_RE.search(line):
+        elif _LINE_HTTPX_RE.match(line) or (port_scan and _LINE_HOSTPORT_RE.search(line)):
             pos.add(h)
     _flush()
 
@@ -263,13 +270,32 @@ def _evidence_hosts(result) -> set[str]:
     return {n.strip().lower() for n in named if n and n.strip() not in ("?", "")}
 
 
+def _fetch_verdicts(contact: Contact, requested: list[str], output: str) -> dict[str, str]:
+    """What a curl/wget command says about the hosts it fetched: any HTTP status proves contact,
+    unless a proxy may have produced it. Status 000 has many causes, a refusal among them, so it
+    proves nothing by itself."""
+    sole = [h for h in requested if mentions_host(contact.sole_host, h)]
+    verdicts = {}
+    if len(sole) == 1:
+        if _CURL_BROKE_OFF_RE.search(output) and not contact.proxied:
+            verdicts[sole[0]] = REACHED
+        elif _CURL_NO_ANSWER_RE.search(output):
+            verdicts[sole[0]] = DEAD_END
+    for line, status in contact.statuses:
+        about = sole or [h for h in requested if mentions_host(line, h)]
+        if len(about) == 1 and 100 <= status < (500 if contact.proxied else 1000):
+            verdicts[about[0]] = REACHED
+    return verdicts
+
+
 def observe(tool: str, ctx: dict, result, raw_output: str, promoted) -> dict[str, str]:
     """Verdicts for the promoted hosts this tool call was about (named by the call, its structured
     evidence or its probe output). A host it does not concern is left out."""
     promoted = [h for h in promoted if h]
     out = (raw_output or "")[:_OUTPUT_MAX]
     command = str(ctx.get("command") or "")
-    named, probe_out, proxied = describe(tool, ctx, out)
+    contact = describe(tool, ctx, out)
+    named, probe_out, proxied = contact.named, contact.probe_output, contact.proxied
     requested = [h for h in promoted if mentions_host(named, h)]
     ev_hosts = _evidence_hosts(result)
     targeted = [h for h in promoted
@@ -287,6 +313,9 @@ def observe(tool: str, ctx: dict, result, raw_output: str, promoted) -> dict[str
     verdicts = reach_verdicts(probe_out, targeted, **kw)
     if len(requested) == 1:     # the call named ONE host, so all of its output is about that host
         verdicts.update(reach_verdicts(out, requested, **kw))
+    for h, verdict in _fetch_verdicts(contact, requested, out).items():
+        if verdicts[h] != REACHED:
+            verdicts[h] = verdict
     for h in targeted:
         if h.lower() in ev_hosts:
             verdicts[h] = REACHED

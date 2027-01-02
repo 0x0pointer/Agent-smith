@@ -526,3 +526,51 @@ def test_long_commands_are_analysed_quickly(command):
     start = time.process_time()
     describe("kali", {"command": command}, "x")
     assert time.process_time() - start < 1
+
+
+# ── what curl reports about the host it fetched ──────────────────────────────
+
+def _judge(command, out, hosts=("10.0.0.1", "10.0.0.2")):
+    from mcp_server.pivot.reach import observe
+    return observe("kali", {"command": command}, _R(), out, hosts)
+
+
+@pytest.mark.parametrize("command, out, verdict", [
+    ("curl -i http://10.0.0.1/", "HTTP/1.1 200 OK\r\nServer: x\r\n\r\nhi", "reached"),
+    ("curl -skI https://10.0.0.1:8443/", "HTTP/2 403\n", "reached"),
+    ("curl -sv http://10.0.0.1/ 2>&1", "< HTTP/1.1 500 Internal Server Error", "reached"),
+    ("curl -s -o /dev/null -w '%{http_code}' http://10.0.0.1/", "404", "reached"),
+    ("curl -s -w '\\n%{http_code}\\n' http://10.0.0.1/", "<html>2026</html>\n200", "reached"),
+    ('curl -skw "code=%{response_code} t=%{time_total}\\n" http://10.0.0.1/', "code=302 t=0.01", "reached"),
+    ("curl -s -o /dev/null -w '%{http_code}' http://10.0.0.1/", "000", "unknown"),
+    ("curl -m 3 http://10.0.0.1/", "curl: (28) Connection timed out after 3001 milliseconds", "dead_end"),
+    ("curl -m 3 http://10.0.0.1/", "curl: (28) Operation timed out after 3001 milliseconds", "unknown"),
+    ("curl http://10.0.0.1/", "curl: (52) Empty reply from server", "reached"),
+    ("curl -s -o /dev/null -w '%{http_code}' http://10.0.0.1/ 2>/dev/null > code.txt", "200", "reached"),
+    ("curl -X POST -i http://10.0.0.1/", "HTTP/1.1 502 Bad Gateway", "reached"),
+    # a proxy may have produced these itself
+    ("curl -skx 127.0.0.1:8080 http://10.0.0.1/", "curl: (7) Failed to connect to 10.0.0.1: Connection refused", "unknown"),
+    ("curl -x http://127.0.0.1:8080 -i http://10.0.0.1/", "HTTP/1.1 502 Bad Gateway", "unknown"),
+    ("curl -x http://127.0.0.1:8080 -v https://10.0.0.1/", "< HTTP/1.1 200 Connection established", "unknown"),
+    ("curl --socks5 127.0.0.1:1080 -i http://10.0.0.1/", "HTTP/1.1 200 OK", "reached"),
+    ("httpx -u http://10.0.0.1", "http://10.0.0.1 [\x1b[32m200\x1b[0m] [nginx]", "reached"),
+])
+def test_what_a_fetch_reports_is_about_the_host_it_fetched(command, out, verdict):
+    assert _judge(command, out) == {"10.0.0.1": verdict}
+
+
+def test_a_loop_is_judged_per_line():
+    loop = "for h in 10.0.0.1 10.0.0.2; do curl -s -o /dev/null -w \"$h %{http_code}\\n\" http://$h/; done"
+    assert _judge(loop, "10.0.0.1 200\n10.0.0.2 000\n") == {"10.0.0.1": "reached", "10.0.0.2": "unknown"}
+    bare = "for h in 10.0.0.1 10.0.0.2; do curl -sI http://$h/; done"        # whose answer is it?
+    assert _judge(bare, "HTTP/1.1 200 OK") == {"10.0.0.1": "unknown", "10.0.0.2": "unknown"}
+
+
+@pytest.mark.parametrize("command", [
+    "curl -i 'http://public.test/fetch?url=http://10.0.0.1/'",
+    "curl -i http://public.test/ -H 'Host: 10.0.0.1'",
+])
+def test_the_status_of_another_host_is_not_credited(command):
+    assert _judge(command, "HTTP/1.1 200 OK\n\n10.0.0.1 200") == {}
+    both = "curl -i http://public.test/ http://10.0.0.1/"
+    assert _judge(both, "HTTP/1.1 200 OK") == {"10.0.0.1": "unknown"}
