@@ -89,9 +89,13 @@ _WEDGE_SECONDS = _int_env("SMITH_SUPERVISOR_WEDGE_SECONDS", 3000)             # 
 _MIN_GAP_SECONDS = _int_env("SMITH_SUPERVISOR_MIN_GAP_SECONDS", 90)
 # Consecutive FUTILE recoveries (no progress in between) before pausing for the operator.
 _MAX_PER_RUN = _int_env("SMITH_SUPERVISOR_MAX_RESTARTS", 12)
-# Total recoveries of the SAME run before pausing for operator review, even when
-# marginal output progress keeps resetting the consecutive-futile counter.
-_MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", _MAX_PER_RUN)
+# Total recoveries of the SAME run over its WHOLE life before pausing for operator
+# review, even when marginal output progress keeps resetting the consecutive-futile
+# counter. Generous on purpose: a legitimate long or multi-day scan (paused and resumed
+# across sessions) accumulates many recoveries without being stuck. The consecutive cap
+# above (_MAX_PER_RUN, reset on progress) is the real anti-thrash guard; this is only a
+# coarse backstop. An operator Resume also resets both counters (orchestrator.resume_run).
+_MAX_TOTAL_RESTARTS = _int_env("SMITH_SUPERVISOR_MAX_TOTAL_RESTARTS", 50)
 # How many times the TOTAL cap may be EXTENDED for a run that is still productive and
 # has coverage left to drain. A weak local model can need many respawns to work through
 # a large matrix (1865 cells on the live run), and hard-stopping it at the total ceiling
