@@ -1,12 +1,11 @@
 """
 Tests for mcp_server.session_tools helper functions:
   - _has_ctf_flag()
-  - _effective_tools()
   - _do_start() skill name list contains /threat-modeling (not /threat-model)
   - _reset_coverage_matrix()
   - _manage_skill_gates()
   - _deepen_steps_pass1() / _deepen_steps_pass2()
-  - _collect_completion_blockers()
+  - completion.collect() over constructed CompletionInputs (the leaf rows)
   - _build_recovery_result()
 """
 import pytest
@@ -16,13 +15,11 @@ import mcp_server._app as _app
 import mcp_server.session_tools.start as start_mod
 from mcp_server.session_tools import (
     _has_ctf_flag,
-    _effective_tools,
     _do_start,
     _reset_coverage_matrix,
     _manage_skill_gates,
     _deepen_steps_pass1,
     _deepen_steps_pass2,
-    _collect_completion_blockers,
     _build_recovery_result,
     _do_resume,
     _do_intervene,
@@ -35,6 +32,16 @@ from mcp_server.session_tools import (
 # ---------------------------------------------------------------------------
 # _has_ctf_flag
 # ---------------------------------------------------------------------------
+
+def _mark_terminal() -> dict:
+    """A fake lifecycle.complete must still RECORD the terminal transition: complete() re-reads the
+    status afterwards and refuses to claim a completion that did not happen (C2b)."""
+    import core.session as _ss
+    cur = _ss.get()
+    if cur:
+        cur["status"] = "complete"
+    return cur or {}
+
 
 def test_has_ctf_flag_empty_data_returns_false():
     assert _has_ctf_flag({}) is False
@@ -95,57 +102,34 @@ def test_has_ctf_flag_no_prefix_mismatch():
 
 
 # ---------------------------------------------------------------------------
-# _effective_tools
+# tools_called — the one record of what this scan ran
 # ---------------------------------------------------------------------------
 
-def test_effective_tools_returns_in_memory_tools():
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("nmap")
-    result = _effective_tools()
-    assert "nmap" in result
-
-
-def test_effective_tools_returns_session_json_tools(monkeypatch):
-    """Tools persisted in session.json are included even if not in memory."""
+def test_tools_are_recorded_once_and_a_new_scan_starts_empty():
     import core.session
     core.session.start("example.com")
-    core.session.add_tool_called("httpx")
-    _app._session_tools_called.clear()
-    result = _effective_tools()
-    assert "httpx" in result
+    for _ in range(2):
+        _app._record("nmap")
+    assert core.session.get()["tools_called"] == ["nmap"] and core.session.tools_called() == {"nmap"}
+    core.session.start("other.example")
+    assert core.session.tools_called() == set()
 
 
-def test_effective_tools_merges_both_sources(monkeypatch):
-    """Union of in-memory and session.json sources."""
+def test_a_tool_called_during_a_pause_is_recorded_without_credit():
     import core.session
     core.session.start("example.com")
-    core.session.add_tool_called("nuclei")
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("ffuf")
-    result = _effective_tools()
-    assert "nuclei" in result
-    assert "ffuf" in result
+    core.session.set_skill("web-exploit")
+    core.session.trigger_intervention("X", "stuck", [], ["A"])
+    _app._record("httpx")
+    assert core.session.tools_called() == {"httpx"}
+    assert not any(e.get("worked") for e in core.session.get()["skill_history"])
 
 
-def test_effective_tools_deduplicates(monkeypatch):
-    """Same tool in both sources appears only once."""
-    import core.session
-    core.session.start("example.com")
-    core.session.add_tool_called("nmap")
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("nmap")
-    result = _effective_tools()
-    assert len([t for t in result if t == "nmap"]) == 1
-
-
-def test_effective_tools_no_session_returns_in_memory_only(monkeypatch):
-    """When no session is running, only the in-memory set is returned."""
+def test_no_scan_records_nothing(monkeypatch):
     import core.session
     monkeypatch.setattr(core.session, "_current", None)
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("subfinder")
-    result = _effective_tools()
-    assert "subfinder" in result
+    _app._record("subfinder")
+    assert core.session.tools_called() == set()
 
 
 # ---------------------------------------------------------------------------
@@ -211,11 +195,10 @@ def test_do_start_resumes_same_target_and_refuses_different_target(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# _na_untooled_blocker — >5 items branch (line 384)
+# the N/A-untooled integrity row — capped evidence (C4: facts, '+N more' past the cap)
 # ---------------------------------------------------------------------------
 
 from mcp_server.session_tools import (
-    _na_untooled_blocker,
     _build_status_base,
     _add_status_work_queue,
     _add_status_qa_alerts,
@@ -228,12 +211,13 @@ def _na_cell(cid, inj, tested_by=""):
     return {"id": cid, "status": "not_applicable", "injection_type": inj, "tested_by": tested_by}
 
 
-def test_na_untooled_blocker_truncates_after_five():
-    cells = [_na_cell(f"cell-{i}", "sqli") for i in range(7)]
-    msg = _na_untooled_blocker(cells, _BYPASS)
-    assert msg is not None
-    assert "7 more)" not in msg or "2 more)" in msg   # 7-5=2 shown
-    assert "more)" in msg
+def test_na_untooled_row_counts_every_cell_and_caps_the_evidence():
+    from core.session.completion_gates import integrity_na_untooled_rows
+    from mcp_server.session_tools.completion_render import blocker_text
+    [b] = integrity_na_untooled_rows([_na_cell(f"cell-{i}", "sqli") for i in range(7)], _BYPASS)
+    assert b.count == 7 and len(b.evidence) == 7
+    assert "Outstanding: 7." in blocker_text(b)
+    assert "+1 more" in blocker_text(b, condensed=True)       # condensed shows 6 of 7
 
 
 # ---------------------------------------------------------------------------
@@ -255,7 +239,7 @@ def _make_cov(total=0, tested=0, vulnerable=0, na=0, skipped=0, endpoints=None, 
 
 
 def test_build_status_base_returns_core_fields():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -273,7 +257,7 @@ def test_build_status_base_returns_core_fields():
 
 
 def test_build_status_base_coverage_warning_when_web_tools_ran_and_matrix_empty():
-    with patch("mcp_server.session_tools._effective_tools", return_value={"httpx"}):
+    with patch("core.session.tools_called", return_value={"httpx"}):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             with patch("mcp_server.session_tools._has_ctf_flag", return_value=False):
                 mock_sess.pending_gates.return_value = []
@@ -288,7 +272,7 @@ def test_build_status_base_coverage_warning_when_web_tools_ran_and_matrix_empty(
 
 
 def test_build_status_base_no_warning_when_matrix_has_cells():
-    with patch("mcp_server.session_tools._effective_tools", return_value={"httpx"}):
+    with patch("core.session.tools_called", return_value={"httpx"}):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -302,24 +286,21 @@ def test_build_status_base_no_warning_when_matrix_has_cells():
 
 
 def test_build_status_base_pending_gates_included():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
-            mock_sess.pending_gates.return_value = [
-                {"id": "g1", "trigger": "api", "required_skills": ["api-security"], "satisfied_skills": []}
-            ]
             result = _build_status_base(
-                current={"target": "x", "depth": "recon", "status": "running"},
+                current={"target": "x", "depth": "recon", "status": "running", "gates": [
+                    {"id": "g1", "trigger": "api", "required_skills": ["api-security"], "status": "pending"}]},
                 summary={"est_cost_usd": 0, "tool_calls_total": 0},
                 remaining={},
                 cov=_make_cov(),
                 data={"findings": [], "diagrams": []},
             )
-    assert "pending_gates" in result
-    assert result["pending_gates"][0]["gate_id"] == "g1"
+    assert result["pending_gates"] == [{"gate_id": "g1", "trigger": "api", "missing_skills": ["api-security"]}]
 
 
 def test_build_status_base_recovery_hint_when_skill_running():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -686,55 +667,60 @@ class TestDeepenSteps:
 
 
 # ---------------------------------------------------------------------------
-# _collect_completion_blockers — smoke tests
+# completion.collect — the typed leaf rows over constructed inputs (S6: replaces the
+# five-facade-leaf patch stacks around the legacy _collect_completion_blockers)
 # ---------------------------------------------------------------------------
+
+def _collect_inputs(findings, effective=(), **kw):
+    """Post-settle inputs with nothing owed by readiness (Phase C, no obligations), an empty
+    matrix, no QA alerts and no session gates — so only the finding / inline rows can fire."""
+    from core.session import completion as C
+    from core.session import phases as ph
+    from core.session.readiness import Readiness
+    base = dict(status="running", policy=C.Policy(), counters=C.Counters(),
+                readiness=Readiness(phase=ph.SYNTHESIS, enforce_deep=True),
+                findings=findings, matrix={}, effective_tools=frozenset(effective))
+    base.update(kw)
+    return C.CompletionInputs(**base)
+
+
+def _collected(findings, effective=(), **kw):
+    from core.session import completion as C
+    return C.collect(_collect_inputs(findings, effective, **kw))
+
+
+def _by_kind(blockers, kind):
+    return [b for b in blockers if b.kind == kind]
+
+
+def _text(b, **kw):
+    from mcp_server.session_tools.completion_render import blocker_text
+    return blocker_text(b, **kw)
+
 
 class TestCollectCompletionBlockers:
 
-    def test_returns_list(self, coverage_file):
-        """Returns list[str] for minimal valid input."""
-        import core.session as scan_session
-        scan_session.start("https://example.com")
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value=None), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(
-                data={"findings": [], "diagrams": ["some diagram"]},
-                effective=set(),
-            )
-        assert isinstance(result, list)
+    def test_returns_typed_blockers(self):
+        """collect() returns a tuple of typed Blockers (none for clean inputs)."""
+        from core.session import completion as C
+        result = _collected({"findings": [], "diagrams": ["some diagram"]})
+        assert isinstance(result, tuple)
+        assert all(isinstance(b, C.Blocker) for b in result)
+        assert result == ()
 
-    def test_no_diagram_adds_blocker(self, coverage_file):
-        """Missing diagrams key triggers NO DIAGRAM blocker."""
-        import core.session as scan_session
-        scan_session.start("https://example.com")
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value=None), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(
-                data={"findings": [], "diagrams": []},
-                effective=set(),
-            )
-        assert any("NO DIAGRAM" in b for b in result)
+    def test_no_diagram_adds_blocker(self):
+        """Missing diagrams key triggers the NO DIAGRAM blocker."""
+        result = _collected({"findings": [], "diagrams": []})
+        [b] = _by_kind(result, "diagram_missing")
+        assert b.tag == "NO DIAGRAM" and _text(b).startswith("NO DIAGRAM: ")
 
-    def test_httpx_without_spider_adds_blocker(self, coverage_file):
+    def test_httpx_without_spider_adds_blocker(self):
         """httpx ran but spider never called → NO SPIDER blocker."""
-        import core.session as scan_session
-        scan_session.start("https://example.com")
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value=None), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(
-                data={"findings": [], "diagrams": ["d"]},
-                effective={"httpx"},
-            )
-        assert any("NO SPIDER" in b for b in result)
+        result = _collected({"findings": [], "diagrams": ["d"]}, effective={"httpx"})
+        [b] = _by_kind(result, "spider_missing")
+        assert _text(b).startswith("NO SPIDER: ")
+        assert not _by_kind(_collected({"findings": [], "diagrams": ["d"]},
+                                       effective={"httpx", "spider"}), "spider_missing")
 
 
 # ---------------------------------------------------------------------------
@@ -830,64 +816,46 @@ class TestBuildRecoveryResult:
 
 
 # ---------------------------------------------------------------------------
-# _collect_completion_blockers — additional branch coverage
+# completion.collect — finding rows: PoC / quality
 # ---------------------------------------------------------------------------
 
 class TestCollectCompletionBlockersAdditional:
 
-    def _run(self, data, effective, monkeypatch=None, coverage_file=None):
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            return _collect_completion_blockers(data=data, effective=effective)
-
-    def test_missing_poc_files_adds_blocker(self, coverage_file):
-        import core.session as scan_session
-        scan_session.start("https://example.com")
+    def test_missing_poc_files_adds_blocker(self):
         data = {
             "findings": [
-                {"title": "SQL Injection", "severity": "critical", "poc_files": []},
+                {"id": "F1", "title": "SQL Injection", "severity": "critical", "poc_files": []},
             ],
             "diagrams": ["d"],
         }
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value=None), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(data=data, effective=set())
-        assert any("NO POC" in b for b in result)
+        [b] = _by_kind(_collected(data), "poc_missing")
+        assert b.count == 1 and _text(b).startswith("NO POC FILES: ")
+        # the title is target-derived: carried as untrusted evidence
+        assert any(e.untrusted and e.value == "SQL Injection" for e in b.evidence)
 
-    def test_finding_quality_blocker_appended(self, coverage_file):
-        import core.session as scan_session
-        scan_session.start("https://example.com")
-        data = {"findings": [], "diagrams": ["d"]}
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value="QUALITY: missing reproduction steps"), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(data=data, effective=set())
-        assert any("QUALITY" in b for b in result)
+    def test_finding_quality_blocker_appended(self):
+        """A high finding WITH a PoC but without evidence / reproduction owes FINDING QUALITY."""
+        data = {"findings": [{"id": "F1", "title": "XSS", "severity": "high",
+                              "poc_files": ["pocs/f1.http"]}],
+                "diagrams": ["d"]}
+        result = _collected(data)
+        [b] = _by_kind(result, "finding_quality")
+        assert _text(b).startswith("FINDING QUALITY: ")
+        assert "missing: evidence, reproduction" in _text(b)
+        assert not _by_kind(result, "poc_missing")
+        data["findings"][0].update(evidence="HTTP/1.1 200 reflected",
+                                   reproduction={"type": "http", "command": "curl x"})
+        assert not _by_kind(_collected(data), "finding_quality")
 
-    def test_more_than_5_missing_pocs_shows_count(self, coverage_file):
-        import core.session as scan_session
-        scan_session.start("https://example.com")
+    def test_more_than_5_missing_pocs_shows_count(self):
         findings = [
-            {"title": f"Finding {i}", "severity": "high", "poc_files": []}
+            {"id": f"F{i}", "title": f"Finding {i}", "severity": "high", "poc_files": []}
             for i in range(8)
         ]
-        data = {"findings": findings, "diagrams": ["d"]}
-        with patch("mcp_server.session_tools._gate_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._qa_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._escalation_lead_blockers", return_value=[]), \
-             patch("mcp_server.session_tools._finding_quality_blockers", return_value=None), \
-             patch("mcp_server.session_tools._coverage_blockers", return_value=[]):
-            result = _collect_completion_blockers(data=data, effective=set())
-        # Should have a "+3 more" note since 8 > 5
-        blocker_text = " ".join(result)
-        assert "+3 more" in blocker_text
+        [b] = _by_kind(_collected({"findings": findings, "diagrams": ["d"]}), "poc_missing")
+        assert b.count == 8
+        # 8 findings x (id, title) evidence = 16 items; the full line shows 15, then '+1 more'
+        assert "Outstanding: 8." in _text(b) and "+1 more" in _text(b)
 
 
 # ---------------------------------------------------------------------------
@@ -1110,9 +1078,50 @@ class TestDoIntervene:
 # _do_complete — validation paths with mocked dependencies
 # ---------------------------------------------------------------------------
 
+_KIND_BY_TAG = {"NO DIAGRAM": "diagram_missing", "NO SPIDER": "spider_missing",
+                "NO POC": "poc_missing"}
+
+
+def _collect_returns(monkeypatch, *texts):
+    """S5: the completion decision walks ``core.session.completion.collect`` — tests inject typed
+    blockers there. Each text names the blocker by its leading tag (C4: the reply renders the
+    spec wording of that kind; an unknown tag stands for NO DIAGRAM)."""
+    from core.session import completion as C
+    bs = tuple(C.Blocker(next((k for tag, k in _KIND_BY_TAG.items() if t.startswith(tag)),
+                              "diagram_missing"), f"b{i}") for i, t in enumerate(texts))
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected(bs))
+
+
+def _doc_counters():
+    """The completion counters as the session doc holds them (the ONE store after C3a)."""
+    import core.session as scan_session
+    from core.session import completion as C
+    cur = scan_session.get() or {}
+    return C.Counters.from_doc(cur, resolved_force_count=C.resolved_force_count(cur))
+
+
+def _seed_doc(**fields):
+    """Seed session-doc fields (counters / model_profile) and flush — what a prior run or the
+    operator left on disk."""
+    import core.session as scan_session
+    scan_session.get().update(fields)
+    scan_session._flush()
+
+
+def _saturate(monkeypatch):
+    """S5: the legacy saturation hook is gone — a finalize-eligible readiness is what finalizes."""
+    from core.session import phases as ph
+    from core.session import readiness
+    monkeypatch.setattr(readiness, "assess",
+                        lambda snap=None: readiness.Readiness(phase=ph.SYNTHESIS,
+                                                              enforce_deep=True))
+
+
 class TestDoComplete:
 
-    def _setup_session(self, tmp_path, monkeypatch, depth="standard"):
+    def _setup_session(self, tmp_path, monkeypatch, depth="standard", profile="full"):
+        """A real running session on disk. The profile is a session-doc field, resolved into
+        ``Policy`` (condensed, thorough floor) by completion_run.gather_pre — no facade patch."""
         import core.session as scan_session
         import core.findings as findings_store_mod
         import core.coverage as cov_mod
@@ -1122,29 +1131,27 @@ class TestDoComplete:
         monkeypatch.setattr(cov_mod, "_ARTIFACTS_DIR", tmp_path / "artifacts")
         (tmp_path / "artifacts").mkdir()
         scan_session.start("https://example.com", depth=depth)
+        _seed_doc(model_profile=profile)
 
     def test_blocked_with_diagram_blocker(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM: call report(action='diagram')"]):
+        _collect_returns(monkeypatch, "NO DIAGRAM: call report(action='diagram')")
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         assert "BLOCKED" in result and "NO DIAGRAM" in result
 
     def test_blocked_increments_attempt_counter(self, tmp_path, monkeypatch):
-        import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch)
-        initial = st._complete_attempts
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["BLOCKER"]):
+        initial = _doc_counters().attempts
+        _collect_returns(monkeypatch, "BLOCKER")
+        with patch("core.session.tools_called", return_value=set()):
             _do_complete()
-        assert st._complete_attempts == initial + 1
+        assert _doc_counters().attempts == initial + 1   # persisted even when blocked (H5)
 
     def test_no_blockers_not_saturated_keeps_working(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch, depth="standard")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+        _collect_returns(monkeypatch)
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # Passing the blocker gates is necessary but NOT sufficient: a fresh session is still in
         # Phase A and the A→B→C pipeline is not saturated, so the scan must NOT finish early — it
@@ -1160,10 +1167,10 @@ class TestDoComplete:
         monkeypatch.setattr(
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
-                notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or {})
-        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+                notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or _mark_terminal())
+        _saturate(monkeypatch)
+        _collect_returns(monkeypatch)
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # Gates pass AND the whole pipeline is saturated → self-complete, no operator click needed.
         assert "SCAN COMPLETE" in result
@@ -1178,8 +1185,8 @@ class TestDoComplete:
         seen = []
         monkeypatch.setattr("mcp_server.session_tools.complete._schedule_digest_writeback_best_effort",
                             lambda: seen.append("scheduled"))
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers", return_value=[]):
+        _collect_returns(monkeypatch)
+        with patch("core.session.tools_called", return_value=set()):
             _do_complete()
         assert seen == ["scheduled"]
 
@@ -1190,20 +1197,23 @@ class TestDoComplete:
         model that ignores 'stop calling complete' falls into)."""
         import json
         import core.session as scan_session
-        import mcp_server.session_tools as st
         self._setup_session(tmp_path, monkeypatch)
-        monkeypatch.setattr(st, "_complete_attempts", 0)
         # Dashboard force-completed:
         sf = tmp_path / "session.json"
         data = json.loads(sf.read_text())
         data["status"] = "incomplete_with_unresolved_blockers"
         sf.write_text(json.dumps(data))
-        # _collect_completion_blockers must NOT even be consulted.
-        with patch("mcp_server.session_tools._collect_completion_blockers",
-                   side_effect=AssertionError("gate must not run on a terminal scan")):
-            result = _do_complete()
+        # The completion gates (and the decision) must NOT even be consulted.
+        from core.session import completion as C
+        monkeypatch.setattr(C, "collect", lambda inp: pytest.fail(
+            "gate must not run on a terminal scan"))
+        monkeypatch.setattr(C, "decide", lambda inp: pytest.fail(
+            "the decision must not run on a terminal scan"))
+        result = _do_complete()
         assert "SCAN IS OVER" in result
-        assert st._complete_attempts == 0  # no attempt was counted
+        doc = json.loads(sf.read_text())
+        assert not doc.get("complete_attempts") and not (doc.get("completion") or {}).get(
+            "attempts")   # no attempt was counted (nothing written on a terminal scan)
 
     def test_cleared_session_short_circuits(self, tmp_path, monkeypatch):
         """Dashboard 'Clear All' deleted session.json. The agent's next
@@ -1225,10 +1235,7 @@ class TestDoComplete:
         # HIR_FORCE_COMPLETE). Regression for the bug where thorough short-circuited BEFORE the
         # pass gate, making the 3 passes dead code.
         import mcp_server.session_tools as st
-        monkeypatch.setattr(st, "_complete_attempts", 0)
-        monkeypatch.setattr(st, "_analysis_passes", 0)
-        monkeypatch.setattr(st, "_min_iterations", lambda: 3)
-        monkeypatch.setattr(st, "_is_whitebox_scan", lambda: False)
+        # the full profile's floor is 3 (Policy.min_passes); the brief is a render patch point
         monkeypatch.setattr(st, "_deepen_brief", lambda n: f"DEEPEN-BRIEF-PASS-{n}")
         self._setup_session(tmp_path, monkeypatch, depth="thorough")
 
@@ -1236,8 +1243,13 @@ class TestDoComplete:
         r1 = _do_complete()
         assert "THOROUGH PASS 1/3" in r1 and "DEEPEN-BRIEF-PASS-1" in r1
         assert "SCAN COMPLETE" not in r1
+        # C2 (S11): a pass is credited only when work was recorded since the last one
+        import core.session as _ss
+        _ss.add_tool_invocation("kali", "t", "pass-1 work", "h-pass-1")
         r2 = _do_complete()
         assert "THOROUGH PASS 2/3" in r2 and "DEEPEN-BRIEF-PASS-2" in r2
+        _ss.add_tool_invocation("kali", "t", "pass-2 work", "h-pass-2")
+        _collect_returns(monkeypatch)   # C1 (S11): clean quality gates at the floor
 
         # Pass 3 → 3-pass floor met, pipeline NOT yet saturated → keep-working directive,
         # NOT a finish. (A fresh session has no findings/coverage, so nothing is saturated.)
@@ -1246,41 +1258,37 @@ class TestDoComplete:
         assert "SCAN COMPLETE" not in r3
         assert "keep" in r3.lower()
 
-        assert st._complete_attempts == 0  # thorough never counts a complete() attempt
+        assert _doc_counters().attempts == 0  # thorough never counts a complete() attempt
+        assert _doc_counters().passes == 3
 
     def test_fix6a_thorough_pass_counter_recovers_from_doc_after_respawn(self, tmp_path, monkeypatch):
-        # Fix 6a — a per-run MCP respawn reimports the module and zeroes the in-memory
-        # _analysis_passes global; the SESSION DOC still holds the real count. _thorough_gate must
-        # reconcile UP to the persisted value before incrementing, so the 3-pass floor doesn't snap
-        # back to 1 (the live 12→1 reset). Here the doc says 1 pass done; after one complete() the
-        # count must resume at 2 (not restart at 1).
-        import core.session as scan_session
+        # Fix 6a — a per-run MCP respawn must not snap the 3-pass floor back to 1 (the live 12→1
+        # reset). The counters live in the SESSION DOC (C3a), and the legacy analysis_passes
+        # mirror counts too (Counters.from_doc takes the max). Here the doc says 1 pass done;
+        # after one complete() the count must resume at 2 (not restart at 1).
         import mcp_server.session_tools as st
-        monkeypatch.setattr(st, "_min_iterations", lambda: 3)
-        monkeypatch.setattr(st, "_is_whitebox_scan", lambda: False)
         monkeypatch.setattr(st, "_deepen_brief", lambda n: f"DEEPEN-BRIEF-PASS-{n}")
         self._setup_session(tmp_path, monkeypatch, depth="thorough")
-        # simulate the respawn: global reset to 0, but the doc persisted 1 completed pass
-        monkeypatch.setattr(st, "_analysis_passes", 0)
-        scan_session.get()["analysis_passes"] = 1
-        scan_session._flush()
+        # simulate the respawn: nothing in memory, but the doc persisted 1 completed pass
+        _seed_doc(analysis_passes=1)
         out = _do_complete()
         assert "THOROUGH PASS 2/3" in out        # recovered to 2, did NOT restart at 1
-        assert st._analysis_passes == 2
+        assert _doc_counters().passes == 2
 
     def test_thorough_keep_working_finalizes_when_saturated(self, tmp_path, monkeypatch):
-        # Once the whole pipeline is saturated, the thorough keep-working path finalizes the scan
-        # autonomously (no operator click), with quality_gate='passed'.
+        # Once the pass floor is met and the whole pipeline is saturated, a thorough complete()
+        # finalizes the scan autonomously (no operator click), with quality_gate='passed'.
         import core.session as scan_session
-        import mcp_server.session_tools.complete as cmod
         self._setup_session(tmp_path, monkeypatch, depth="thorough")
+        _seed_doc(analysis_passes=2)          # two passes already on record; this is the 3rd
         seen = {}
         monkeypatch.setattr(
             scan_session, "complete",
             lambda notes="", stop_reason=None, quality_gate=None: seen.update(
-                quality_gate=quality_gate, stop_reason=stop_reason) or {})
-        monkeypatch.setattr(cmod, "_fully_saturated", lambda current, data: True)
-        out = cmod._thorough_keep_working_response(scan_session.get())
+                quality_gate=quality_gate, stop_reason=stop_reason) or _mark_terminal())
+        _saturate(monkeypatch)
+        _collect_returns(monkeypatch)         # C1 (S11): the quality gates are clean too
+        out = _do_complete()
         assert "SCAN COMPLETE" in out
         assert seen.get("quality_gate") == "passed" and seen.get("stop_reason") == "autonomous_saturated"
 
@@ -1289,12 +1297,9 @@ class TestDoComplete:
         whole wall — capable models absorb it in one pass and a batched fix is
         fewer round-trips for them. Serialization is only for condensed
         profiles."""
-        import mcp_server.session_tools as st
-        self._setup_session(tmp_path, monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM", "NO SPIDER", "NO POC"]), \
-             patch.object(st, "_condensed_directives", return_value=False):
+        self._setup_session(tmp_path, monkeypatch, profile="full")
+        _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # all three shown
         for b in ("NO DIAGRAM", "NO SPIDER", "NO POC"):
@@ -1304,12 +1309,9 @@ class TestDoComplete:
     def test_multiple_blockers_condensed_profile_serializes(self, tmp_path, monkeypatch):
         """Condensed profiles (medium/small) get one blocker at a time — keeps
         the message in a small context window."""
-        import mcp_server.session_tools as st
-        self._setup_session(tmp_path, monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()), \
-             patch("mcp_server.session_tools._collect_completion_blockers",
-                   return_value=["NO DIAGRAM", "NO SPIDER", "NO POC"]), \
-             patch.object(st, "_condensed_directives", return_value=True):
+        self._setup_session(tmp_path, monkeypatch, profile="medium")
+        _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         assert "ONE AT A TIME" in result
         shown = [b for b in ("NO DIAGRAM", "NO SPIDER", "NO POC") if b in result]
@@ -1399,19 +1401,33 @@ class TestPendingSteerInjection:
             priority="high",
         )
 
+    @staticmethod
+    def _blocked(outcome="blocked", attempts=1):
+        """A hand-built blocked / escalate Verdict (one blocker), as decide would return it."""
+        from core.session import completion as C
+        b = C.Blocker("diagram_missing", "diagram")
+        counters = C.Counters(attempts=attempts)
+        hir = C.force_complete_hir(1, attempts) if outcome == "escalate" else None
+        return C.Verdict(outcome, blockers=(b,), counters=counters, hir=hir, policy=C.Policy(),
+                         effects=frozenset({"steer"}))
+
+    @staticmethod
+    def _apply_render(v):
+        """The completion shell's apply step + the renderer — what session(complete) replies."""
+        from mcp_server.session_tools import completion_render, completion_run
+        return completion_render.render_text(completion_run.apply(v))
+
     def test_blocked_complete_injects_pending_human_steer(self, tmp_path, monkeypatch):
         """A HUMAN_STEER queued by the dashboard before Smith hits
         complete() must appear in the blocked-completion response so
         Smith sees it even when session() bypasses the envelope."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
         monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        monkeypatch.setattr(st, "_complete_attempts", 1)  # below HIR threshold
         # Build a minimal "running" session
         scan_session.start("https://example.com")
         self._queue_human_steer(monkeypatch, tmp_path, "What cells are next?")
-        # _build_blocker_response with one blocker
-        result = st._build_blocker_response(["Coverage incomplete on /admin"])
+        result = self._apply_render(self._blocked(attempts=1))   # below the HIR threshold
+        assert result.startswith("complete BLOCKED")
         assert "HUMAN MESSAGE" in result
         assert "What cells are next?" in result
         assert "qa_reply" in result
@@ -1422,13 +1438,13 @@ class TestPendingSteerInjection:
         """Same delivery in the HIR_FORCE_COMPLETE branch — the JSON
         payload still gets the steer block appended after it."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
+        from core.session import completion as C
         monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        # Push attempts above threshold to force the HIR branch
-        monkeypatch.setattr(st, "_complete_attempts", st._MAX_COMPLETE_ATTEMPTS)
         scan_session.start("https://example.com")
         self._queue_human_steer(monkeypatch, tmp_path, "Stop calling complete!")
-        result = st._build_blocker_response(["Real blocker A"])
+        # attempts at the threshold → the escalate verdict (apply raises the HIR)
+        result = self._apply_render(self._blocked("escalate", attempts=C.MAX_ATTEMPTS))
+        assert scan_session.get()["intervention"]["code"] == "HIR_FORCE_COMPLETE"
         # The HIR payload is JSON but the steer block is appended raw
         # after it — Smith reads both halves naturally.
         assert "HUMAN_INTERVENTION_REQUIRED" in result
@@ -1440,17 +1456,15 @@ class TestPendingSteerInjection:
         envelope's nag mode (not its first-delivery path) picks it up on
         the next non-session tool call."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
         from core import steering as steering_mod
         monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        monkeypatch.setattr(st, "_complete_attempts", 1)
         scan_session.start("https://example.com")
         self._queue_human_steer(monkeypatch, tmp_path, "Reply please")
         # Before: pending
         pending_before = steering_mod.steering_queue.get_pending()
         assert any(d.message == "Reply please" for d in pending_before)
         # Surface it once
-        st._build_blocker_response(["A blocker"])
+        self._apply_render(self._blocked())
         # After: status flipped to injected (no longer in get_pending)
         pending_after = steering_mod.steering_queue.get_pending()
         assert not any(d.message == "Reply please" for d in pending_after)
@@ -1547,29 +1561,57 @@ class TestPendingSteerInjection:
 
 
 # ---------------------------------------------------------------------------
-# HIR_FORCE_COMPLETE resolution resets _complete_attempts
+# HIR_FORCE_COMPLETE resolution resets the attempt count — the EPOCH (C3a)
+#
+# The count lives in the session doc; a resolution is visible to the worker
+# because the resolved entry is appended to intervention_history, which runs
+# past the counters' force_epoch. No process global, no cross-process call.
 # ---------------------------------------------------------------------------
 
 class TestResolveResetsCompleteAttempts:
 
+    @staticmethod
+    def _start_with_attempts(tmp_path, monkeypatch, attempts):
+        import core.session as scan_session
+        from core.session import completion as C
+        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
+        scan_session.start("https://example.com")
+        C.Counters(attempts=attempts).to_doc(scan_session.get())
+        scan_session._flush()
+
     def test_resolve_force_complete_resets_attempts_counter(
         self, tmp_path, monkeypatch,
     ):
-        """Each HIR_FORCE_COMPLETE resolution must zero
-        _complete_attempts so the next complete() call gets a fresh
-        8-attempt budget. Without this, the very next retry instantly
-        re-fires the HIR (counter still ≥ 8) and the cascade restarts —
-        11 → 15 → 17 → 19 → 21 → 24 → 29 in the user's logs."""
+        """Each HIR_FORCE_COMPLETE resolution must zero the attempt count
+        so the next complete() call gets a fresh 4-attempt budget.
+        Without this, the very next retry instantly re-fires the HIR
+        (count still ≥ 4) and the cascade restarts — 11 → 15 → 17 → 19 →
+        21 → 24 → 29 in the user's logs."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
-        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        scan_session.start("https://example.com")
+        self._start_with_attempts(tmp_path, monkeypatch, 12)
         scan_session.trigger_intervention(
             code="HIR_FORCE_COMPLETE", situation="x", tried=[], options=[],
         )
-        st._complete_attempts = 12
+        assert _doc_counters().attempts == 12
         scan_session.resolve_intervention("CONTINUE", "fix the cells")
-        assert st._complete_attempts == 0
+        assert _doc_counters().attempts == 0
+        assert _doc_counters().force_epoch == 1
+
+    def test_reset_survives_a_reload_in_another_process(self, tmp_path, monkeypatch):
+        """The resolution is on disk, so a worker that only re-reads session.json (a different
+        process than the resolver) sees the fresh budget."""
+        import json
+        import core.session as scan_session
+        self._start_with_attempts(tmp_path, monkeypatch, 5)
+        scan_session.trigger_intervention(
+            code="HIR_FORCE_COMPLETE", situation="x", tried=[], options=[],
+        )
+        scan_session.resolve_intervention("CONTINUE", "go")
+        doc = json.loads((tmp_path / "session.json").read_text())
+        assert doc["completion"]["attempts"] == 5        # the resolver wrote no counter…
+        from core.session import completion as C
+        c = C.Counters.from_doc(doc, resolved_force_count=C.resolved_force_count(doc))
+        assert c.attempts == 0                           # …the reader's epoch resets it
 
     def test_resolve_other_hir_does_not_reset_counter(self, tmp_path, monkeypatch):
         """Resolving a DIFFERENT HIR code must NOT touch the counter.
@@ -1577,96 +1619,36 @@ class TestResolveResetsCompleteAttempts:
         semantics — other HIRs (auth failure, target stuck, etc.) have
         no relationship to complete() attempts."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
-        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        scan_session.start("https://example.com")
+        self._start_with_attempts(tmp_path, monkeypatch, 5)
         scan_session.trigger_intervention(
             code="HIR_AUTH_FAILURE", situation="x", tried=[], options=[],
         )
-        st._complete_attempts = 5
         scan_session.resolve_intervention("REAUTH", "use admin:admin")
-        assert st._complete_attempts == 5  # unchanged
+        assert _doc_counters().attempts == 5  # unchanged
 
     def test_resolve_with_no_active_intervention_does_not_reset(
         self, tmp_path, monkeypatch,
     ):
         """Idempotent resolve (no active HIR — the dashboard double-
         clicked, or watchdog called us after the human already
-        resolved): no counter reset because we don't know what HIR
-        code was just resolved."""
+        resolved): nothing is appended to the history, so no reset."""
         import core.session as scan_session
-        import mcp_server.session_tools as st
-        monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
-        scan_session.start("https://example.com")
-        st._complete_attempts = 5
+        self._start_with_attempts(tmp_path, monkeypatch, 5)
         scan_session.resolve_intervention("X", "")  # no active intervention
-        assert st._complete_attempts == 5
+        assert _doc_counters().attempts == 5
 
-
-# ---------------------------------------------------------------------------
-# Item 1 — findings-aware coverage floor: a findings-rich scan isn't "trivially
-# incomplete" at low cell coverage, so the floor is waived (it correctly won't
-# grind low-value cells with canned payloads → false-negative tested_clean).
-# ---------------------------------------------------------------------------
-
-from mcp_server.session_tools import _rich_exploitation, _floor_view
-
-
-def test_rich_exploitation_false_on_empty():
-    assert _rich_exploitation(None) is False
-    assert _rich_exploitation({}) is False
-    assert _rich_exploitation({"findings": []}) is False
-
-
-def test_rich_exploitation_true_on_eight_live_findings():
-    findings = [{"severity": "low"} for _ in range(8)]
-    assert _rich_exploitation({"findings": findings}) is True
-
-
-def test_rich_exploitation_true_on_three_high_crit():
-    findings = [{"severity": "high"}, {"severity": "critical"}, {"severity": "high"}]
-    assert _rich_exploitation({"findings": findings}) is True
-
-
-def test_rich_exploitation_ignores_false_positives():
-    # 8 findings but all false_positive → not rich; 2 high + 1 FP high → not 3
-    fps = [{"severity": "high", "status": "false_positive"} for _ in range(8)]
-    assert _rich_exploitation({"findings": fps}) is False
-    mixed = [
-        {"severity": "high"}, {"severity": "critical"},
-        {"severity": "high", "status": "false_positive"},
-    ]
-    assert _rich_exploitation({"findings": mixed}) is False
-
-
-# DEPTH-PRIMACY (2026-12-21): the coverage-% floor was REMOVED from completion
-# (_low_coverage_blocker deleted). _floor_view stays as the advisory "closeable %"
-# calculation — these tests pin that math (it still excludes no-autocloser +
-# candidate cells) since session(status)/recovery surface it as a report-only gap.
-
-
-def test_floor_view_excludes_no_autocloser_types():
-    # 10 injection cells fully worked + 90 pending rate_limit cells (no automated
-    # closer). Raw pct = 10%, but the closeable view judges only the 10 CLOSEABLE
-    # cells (100% worked) — no-autocloser cruft is excluded from the denominator.
-    matrix = (
-        [{"id": f"i{i}", "status": "tested_clean", "injection_type": "sqli"} for i in range(10)]
-        + [{"id": f"x{i}", "status": "pending", "injection_type": "rate_limit"} for i in range(90)]
-    )
-    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=10)
-    assert (f_total, f_addr) == (10, 10)
-    assert f_pct == 100.0
-
-
-def test_floor_view_closeable_pct_zero_when_unworked():
-    # 50 unworked sqli (closeable) + 50 pending jwt (no closer). Closeable = 0/50 → 0%.
-    matrix = (
-        [{"id": f"i{i}", "status": "pending", "injection_type": "sqli"} for i in range(50)]
-        + [{"id": f"j{i}", "status": "pending", "injection_type": "jwt"} for i in range(50)]
-    )
-    f_total, f_addr, f_pct = _floor_view({"matrix": matrix}, total=100, addressed=0)
-    assert (f_total, f_addr) == (50, 0)
-    assert f_pct == 0.0
+    def test_an_old_resolution_does_not_reset_a_later_count(self, tmp_path, monkeypatch):
+        """The epoch honours each resolution ONCE: counts accumulated after an
+        already-honoured resolution are not zeroed again."""
+        import core.session as scan_session
+        from core.session import completion as C
+        self._start_with_attempts(tmp_path, monkeypatch, 4)
+        scan_session.trigger_intervention(
+            code="HIR_FORCE_COMPLETE", situation="x", tried=[], options=[],
+        )
+        scan_session.resolve_intervention("CONTINUE", "go")
+        _doc_counters().replace(attempts=2).to_doc(scan_session.get())   # honoured + 2 more
+        assert C.Counters.from_doc(scan_session.get(), resolved_force_count=1).attempts == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1755,15 +1737,27 @@ def test_concrete_next_call_depth_resume_beats_breadth(monkeypatch):
 
 
 def test_depth_resume_call_none_without_bridge(monkeypatch):
+    # F2: the depth-resume line is the first bridge_open obligation (phantom-filtered, discharged,
+    # fenced) — not the raw candidate_chains head. Non-bridge chain kinds never qualify.
+    import core.session as scan_session
+    import core.findings as findings
     import mcp_server.session_tools.recovery_build as rb
+    from core.prompt_fence import fence
+    monkeypatch.setattr(scan_session, "get", lambda: {"status": "running",
+                                                      "scan_phase": "coverage"})
+    monkeypatch.setattr(findings, "_load", lambda: {"findings": [
+        {"id": "a", "title": "LFI", "severity": "high", "status": "confirmed"},
+        {"id": "b", "title": "Upload", "severity": "high", "status": "confirmed"}],
+        "chains": []})
     monkeypatch.setattr("core.graph.build_graph", lambda: object())
     monkeypatch.setattr("core.graph.candidate_chains", lambda g: [{"kind": "cred_leak"}])
-    assert rb._depth_resume_call() is None            # only primitive_unblock bridges qualify
+    assert rb._depth_resume_call() is None            # only bridge kinds qualify
     monkeypatch.setattr("core.graph.candidate_chains",
                         lambda g: [{"kind": "primitive_unblock", "provider_id": "a",
                                     "blocked_id": "b", "primitive": "file_read"}])
     out = rb._depth_resume_call()
-    assert out and "RESUME DEPTH" in out and "file_read" in out
+    assert out and "RESUME DEPTH" in out and fence("file_read") in out
+    assert "report(" not in out
 
 
 def test_concrete_next_call_all_done_completes(monkeypatch):
@@ -1802,7 +1796,13 @@ def test_next_pending_probe_picks_highest_priority(monkeypatch):
 
 # ── Item 1 re-tune: findings-rich scans must reflect injection findings in matrix ──
 
-from mcp_server.session_tools import _findings_mapped_blocker
+from core.session.completion_gates import findings_unmapped_rows
+
+
+def _findings_mapped_blocker(cov, data):
+    """The findings-mapped row (C4: typed — the first blocker, or None)."""
+    rows = findings_unmapped_rows(cov, data)
+    return rows[0] if rows else None
 
 
 def test_findings_mapped_blocker_fires_when_unmapped():
@@ -1810,7 +1810,7 @@ def test_findings_mapped_blocker_fires_when_unmapped():
     data = {"findings": [{"severity": "critical", "title": "SQL Injection auth bypass"},
                          {"severity": "high", "title": "Stored XSS in profile"}]}
     b = _findings_mapped_blocker(cov, data)
-    assert b is not None and "FINDINGS NOT MAPPED" in b
+    assert b is not None and b.tag == "FINDINGS NOT MAPPED TO MATRIX" and b.count == 2
 
 
 def test_findings_mapped_blocker_clears_when_mapped():

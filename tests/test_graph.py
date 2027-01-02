@@ -109,8 +109,9 @@ class TestGraphSteer:
         import core.graph as cg
         from mcp_server.scan_engine import planner
         monkeypatch.setattr(cg, "build_graph", lambda: object())
-        monkeypatch.setattr(cg, "rank_findings",
-                            lambda g: [{"label": "RCE via upload", "severity": "critical", "why": "critical"}])
+        from core.session import phases
+        monkeypatch.setattr(phases, "findings_to_deepen",
+                            lambda data, g: [{"label": "RCE via upload", "severity": "critical", "why": "critical"}])
         monkeypatch.setattr(cg, "next_targets",
                             lambda g, limit=1: [{"path": "/admin", "pending_cells": 4}])
         rec: list[str] = []
@@ -397,3 +398,24 @@ def test_build_graph_accepts_injected_scoped_data(monkeypatch):
     assert g.stats()["nodes"] >= 2
     # the global (no-arg) build sees the empty stores
     assert build_graph().stats()["nodes"] == 0
+
+
+def test_short_name_and_fqdn_of_a_service_are_one_host_node():
+    from core.graph import model as gm
+    from core.graph.build import _host_node
+    g = gm.Graph()
+    first = _host_node(g, "redis.default.svc:6379")
+    assert _host_node(g, "redis.default.svc.cluster.local:6379") == first
+    assert _host_node(g, "redis.default.svc:8080") != first        # another port stays its own target
+    assert len(g.of_kind(gm.HOST)) == 2
+
+
+def test_only_findings_that_still_owe_work_are_proposed_for_deepening():
+    from core.graph import build_graph
+    from core.session.phases import findings_to_deepen
+    fs = [{"id": "F1", "title": "SQL injection", "severity": "critical", "status": "false_positive", "target": "https://t.example/a"},
+          {"id": "F2", "title": "SQL injection", "severity": "high", "target": "https://t.example/b"},
+          {"id": "F3", "title": "Path traversal", "severity": "high", "target": "https://t.example/c",
+           "escalation_leads": [{"lead": "x", "status": "dismissed"}]}]
+    g = build_graph(session={}, matrix={"endpoints": [], "matrix": []}, findings=fs)
+    assert [r["finding_id"] for r in findings_to_deepen({"findings": fs}, g)] == ["F2"]

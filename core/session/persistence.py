@@ -20,6 +20,7 @@ import json
 from datetime import datetime, timezone
 
 import core.session as _sess
+from core.run_status import FINISHED
 from core import db as _db
 from core import store as _store
 
@@ -93,15 +94,6 @@ def set_smith_session_id(session_id: str) -> None:
     _sess._flush()
 
 
-# A scan is OVER once any of these lands on disk. They are sticky: no process
-# may overwrite a terminal status with a non-terminal one (e.g. 'running').
-# Mirrors mcp_server.session_tools.recovery._TERMINAL_SCAN_STATUSES; duplicated
-# here because core.session must not import mcp_server (import-cycle rule).
-_TERMINAL_STATUSES = (
-    "complete", "incomplete_with_unresolved_blockers", "limit_reached",
-)
-
-
 def _adopt_external_terminal_state() -> bool:
     try:
         disk_mtime = _sess._SESSION_FILE.stat().st_mtime
@@ -113,7 +105,7 @@ def _adopt_external_terminal_state() -> bool:
         fresh = json.loads(_sess._SESSION_FILE.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
-    if not isinstance(fresh, dict) or fresh.get("status") not in _TERMINAL_STATUSES:
+    if not isinstance(fresh, dict) or fresh.get("status") not in FINISHED:
         return False
     _sess._current = fresh
     _sess._last_local_write_mtime = disk_mtime
@@ -132,7 +124,7 @@ def _flush() -> None:
     # complete" falls into). So: before writing a NON-terminal status, if disk
     # was changed externally since our last flush AND now holds a terminal
     # status, adopt disk's state and abort this flush instead of clobbering it.
-    if _sess._current.get("status") not in _TERMINAL_STATUSES and _adopt_external_terminal_state():
+    if _sess._current.get("status") not in FINISHED and _adopt_external_terminal_state():
         return
     _store.save(_sess._SESSION_FILE, _sess._current)
     try:
@@ -233,7 +225,8 @@ def _refresh_smith_pid_if_stale() -> None:
         return
     _sess._last_pid_refresh_attempt = now
 
-    pid_file = _sess._REPO_ROOT / "logs" / "smith.pid"
+    from core import paths as _paths
+    pid_file = _paths.SMITH_PID_FILE
     try:
         raw = pid_file.read_text().strip()
         pid = int(raw)

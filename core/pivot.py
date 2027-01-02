@@ -13,6 +13,7 @@ All entry points are fail-soft: they never raise into the finding/HTTP hot path.
 from __future__ import annotations
 
 import core.session as scan_session
+from core.session import host_reach
 from core import netextract
 
 
@@ -34,55 +35,21 @@ def _known_hosts(cur: dict) -> set[str]:
     return {h for h in out if h}
 
 
-# K8s service DNS collapses: a short name and its FQDN are the SAME service, so promoting both
-# (across separate SSRF leaks) double-counts one host. Normalize to a base identity for dedup.
-_CLUSTER_SUFFIXES = (".svc.cluster.local", ".cluster.local", ".svc")
-
-
-def _cluster_base(host: str) -> str | None:
-    """Base identity of a K8s service DNS name (short name == FQDN); None if not cluster-family."""
-    hl = (host or "").lower()
-    for suf in _CLUSTER_SUFFIXES:
-        if hl.endswith(suf):
-            return hl[: -len(suf)]
-    return "kubernetes.default" if hl.startswith("kubernetes.default") else None
-
-
 def _new_internal_hosts(text: str, cur: dict) -> list[str]:
     """Internal host keys named in `text` that aren't already known/out-of-scope. Collapses K8s
     service short-name/FQDN variants so one service isn't promoted as several hosts. Loopback
     (127/8) is never promoted — see ``netextract.extract_internal_hosts``."""
     from core.session import surface_ledger as _ledger
-    known = _known_hosts(cur)
-    known_bases = {b for b in (_cluster_base(k) for k in known) if b}
+    seen = {netextract.host_identity(k) for k in _known_hosts(cur)}
     new: list[str] = []
-    seen: set[str] = set()
-    seen_bases: set[str] = set()
-    for h in netextract.extract_internal_hosts(text or ""):
+    # Longest first, so of a service's variants named together the FQDN is the one kept.
+    for h in sorted(netextract.extract_internal_hosts(text or ""), key=lambda h: (-len(h), h)):
         hk = _ledger.host_key(h)
-        if not hk or hk in known or hk in seen:
-            continue
-        base = _cluster_base(hk)
-        if base and (base in known_bases or base in seen_bases):
-            continue          # a K8s short-name/FQDN variant of an already-known service
-        seen.add(hk)
-        if base:
-            seen_bases.add(base)
-        new.append(hk)
+        identity = netextract.host_identity(hk)
+        if hk and identity not in seen:
+            seen.add(identity)
+            new.append(hk)
     return new
-
-
-def pivot_reachable(cur: dict) -> bool:
-    """True once ANY promoted internal host has actually been REACHED — i.e. a working pivot path
-    (a tunnel through the foothold, or a direct route) exists. Until then, cluster-internal hosts
-    are reachable ONLY from the compromised pod and a direct scan from Kali just times out — so the
-    blocker/recovery steer must be TUNNEL-FIRST rather than 'scan each host' (which caused the
-    multi-hour unreachable-retry churn). Fail-soft → False."""
-    try:
-        na = ((cur or {}).get("surface_coverage") or {}).get("network-assess") or {}
-        return bool(na.get("covered"))
-    except Exception:
-        return False
 
 
 def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
@@ -99,9 +66,10 @@ def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
             "They sit on the pod/cluster network, reachable only through the foothold — a direct scan "
             "from Kali WILL time out, so do NOT retry them individually. Do ONE of: "
             "(a) if no foothold supports a tunnel (no shell / NAT-blocked), probe them ALL in ONE kali "
-            "command (a shell loop: `for h in <hosts>; do nc -zv -w2 $h <port>; done`) — the timeouts "
-            "auto-record every host as a documented dead-end in a single artifact, clearing the pivot "
-            "obligation without a per-host retry loop; or "
+            "command (a shell loop: `for h in <hosts>; do nc -zv -w2 $h <port>; done`) — each per-host "
+            "timeout / no-route line is attributable negative evidence and auto-records that host as a "
+            "documented dead-end in a single artifact (a refused/open line records it reached), clearing "
+            "the pivot obligation without a per-host retry loop; or "
             "(b) stand up a SINGLE pivot — kali: `chisel server` + a client launched via your RCE/SSRF "
             "foothold, or `ssh -D 1080 user@PIVOT` + proxychains4 — then scan THROUGH it. "
             "(depth=danger / benchmark only.)"
@@ -110,8 +78,12 @@ def deep_pivot_guidance(pending: list[str], reachable: bool) -> str:
         f"DEEP-PIVOT — {len(pending)} discovered internal host(s) not yet scanned: {shown}. "
         "A pivot path EXISTS (a host was reached), so scan each THROUGH it with /network-assess: "
         "naabu/nmap top-ports -> httpx -> nuclei, then spider + register endpoints (pass host=) for any "
-        "web service found. A host clears when a scan actually REACHES it; a genuinely unreachable host "
-        "is auto-recorded a documented dead-end and no longer blocks. (depth=danger / benchmark only.)"
+        "web service found. A host clears when a scan actually REACHES it. A dead-end is recorded only "
+        "from attributable negative evidence (a per-host timeout/no-route/filtered line, or a "
+        "single-host port scan with no open port and no error) — empty or multi-host output with "
+        "nothing naming the host leaves it PENDING. For silent hosts use `nmap -Pn -sT -p <ports> <host>` "
+        "or the per-host nc loop (`for h in <hosts>; do nc -zv -w2 $h <port>; done`). "
+        "(depth=danger / benchmark only.)"
     )
 
 
@@ -123,7 +95,7 @@ def _steer_deep_pivot(new: list[str]) -> None:
         from core.steering import RESUME_TESTING, steering_queue
         steering_queue.add_directive(
             code=RESUME_TESTING,
-            message=deep_pivot_guidance(new, reachable=pivot_reachable(scan_session.get())),
+            message=deep_pivot_guidance(new, reachable=host_reach.route_exists(scan_session.get())),
             priority="high", skill="network-assess", trigger="DEEP_PIVOT")
     except Exception:
         pass
@@ -147,10 +119,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
             scan_session.update_known_assets("ips", ips)
         if names:
             scan_session.update_known_assets("domains", names)
-        from core.session import surface_ledger as _ledger
-        for h in new:
-            for sk in _ledger.HOST_UNIT_SKILLS:
-                _ledger.record_discovered(sk, h, "host")
+        host_reach.promote(new)
         _register_pivot_matrix_stubs(new)
         scan_session.trigger_gate(
             "internal_network",
@@ -160,7 +129,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
         # A genuine (non-metadata) internal host reached AFTER an 'no internal network' dismissal
         # CONTRADICTS it — trigger_gate alone won't re-open a not_applicable gate (same skills), so
         # re-open it once with a clear directive instead of silently skipping the pivot.
-        if any(h not in netextract._META_HOSTS for h in new):
+        if any(not netextract.is_metadata_host(h) for h in new):
             scan_session.reopen_gate_on_evidence(
                 "internal_network",
                 reason=f"internal host(s) reached post-dismissal: {', '.join(new[:5])}",

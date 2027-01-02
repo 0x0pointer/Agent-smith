@@ -61,9 +61,7 @@ def test_report_tools_uses_shared_gate_keywords():
     import core.gate_keywords as gk
     import mcp_server.report_tools as rt
     # aliased to historical _-prefixed names, but must be the shared objects
-    assert rt._RCE_KEYWORDS is gk.RCE_KEYWORDS
     assert rt._AUTH_WEAKNESS_KEYWORDS is gk.AUTH_WEAKNESS_KEYWORDS
-    assert rt._GATE_BENIGN_MARKERS is gk.GATE_BENIGN_MARKERS
 
 
 def test_needles_tuple_is_stable_shape():

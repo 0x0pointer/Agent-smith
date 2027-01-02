@@ -13,7 +13,7 @@ import core.api_server as _api
 import core.api_server.smith as _smith
 from core.client_patterns import looks_like_smith
 
-from ._common import _log, _SMITH_IDLE_SECONDS
+from ._common import _log, _SMITH_IDLE_SECONDS, local_scan
 
 
 def _signal_pid_file_alive() -> bool:
@@ -67,9 +67,8 @@ def _signal_session_recently_started() -> bool:
     if _api._QUICK_LOG_FILE.exists():
         return False
     try:
-        import json as _json
         from datetime import datetime as _dt, timezone as _tz
-        sd = _json.loads(_api._SESSION_FILE.read_text())
+        sd = local_scan()
         if sd.get("status") != "running" or sd.get("finished") is not None:
             return False
         started_raw = sd.get("started", "")

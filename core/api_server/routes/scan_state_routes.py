@@ -71,8 +71,11 @@ async def api_clear() -> JSONResponse:
     except Exception:
         pass
 
-    _RECOVERY_SNAP = _api._REPO_ROOT / "recovery_latest.json"
-    _METRICS_FILE  = _api._REPO_ROOT / "pentest_metrics.jsonl"
+    # Resolve via core.paths (RUNTIME_ROOT), where the envelope writes them — not
+    # _REPO_ROOT, which differs under SMITH_WORKDIR and would miss the real files.
+    from core import paths as _paths
+    _RECOVERY_SNAP = _paths.RECOVERY_SNAP_FILE
+    _METRICS_FILE  = _api._METRICS_FILE
     # _COVERAGE_FILE is intentionally omitted — reset() above already wrote the empty state.
     # Deleting it would cause /api/coverage to return {} instead of an empty-but-valid matrix.
     # _SMITH_PID_FILE + _SMITH_CLIENT_FILE are scan-tied pointers — a stale
@@ -164,6 +167,7 @@ async def api_intervention_respond(request: Request) -> JSONResponse:
         from core.steering import steering_queue, RESUME_REQUIRED
         # Force-reload before mutating — see api_intervention docstring for why.
         scan_session.load_from_disk(force=True)
+        pending_code = str((scan_session.get_intervention() or {}).get("code") or "")
         scan_session.resolve_intervention(choice, message)
         human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
@@ -171,7 +175,16 @@ async def api_intervention_respond(request: Request) -> JSONResponse:
         # the choice and returns the scan to 'running' — so without this, ACCEPT_PARTIAL
         # / ABORT just bounce the agent back into the same blockers and re-fire the HIR
         # (the write-only-resolution loop). Terminal choices must actually end the scan.
-        choice_u = choice.upper().replace(" ", "_")
+        # C3b: hir_choice also strips a trailing ':' (a colon-format option's choice).
+        from core.session.completion import FINALIZE_SIGNOFF, hir_choice, operator_signoff
+        choice_u = hir_choice(choice)
+        if operator_signoff(pending_code, choice):
+            # C3c: the operator SIGNED OFF a saturated, held run — a passed completion, not a
+            # failed force-complete.
+            scan_session.complete(
+                notes=message or "operator sign-off — completed after all phases saturated",
+                stop_reason=FINALIZE_SIGNOFF[1], quality_gate=FINALIZE_SIGNOFF[0])
+            return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
         if choice_u in ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT"):
             aborted = choice_u == "ABORT"
             scan_session.complete(
@@ -276,6 +289,49 @@ def _phase_session(request: Request) -> dict:
     return scan_session.get() or {}
 
 
+def _phase_readiness(request: Request, cur: dict):
+    """What the scan's current phase still owes, assessed live and never written back. A
+    control-plane run is judged on its own snapshots, profile and artifacts, not on this process's."""
+    from core.session import readiness as _readiness
+    run_id = getattr(getattr(request, "state", None), "run_id", None)
+    if not run_id:
+        return _readiness.assess()
+    from control_plane import run_record
+    from core import db as _db
+    from core.graph import build_graph, candidate_chains
+    from mcp_server.scan_engine.budget import get_profile
+    findings = _db.load_snapshot("findings", run_id=run_id) or {}
+    matrix = _db.load_snapshot("coverage", run_id=run_id) or {}
+    artifacts = run_record.load(run_id)[1].parent / "artifacts"
+    stored = {p.name for p in artifacts.iterdir()} if artifacts.is_dir() else set()
+    graph = build_graph(session=cur, matrix={"endpoints": [], "matrix": [], **matrix}, findings=findings.get("findings") or [])
+    return _readiness.assess(_readiness.Snapshot(
+        sess=cur, findings_data=findings, matrix=matrix,
+        enforce_deep=bool(get_profile(cur.get("model_profile", "full")).get("enforce_coverage", True)),
+        bridges=candidate_chains(graph),
+        artifact_exists=lambda aid: f"{aid}.txt" in stored))
+
+
+def _phase_outlook(request: Request, cur: dict) -> tuple[str | None, list[dict], list[dict]]:
+    """(the phase this scan could advance to, what it still owes, the gates with skills still owed).
+    An autonomous run moves the phase itself, so only an OPERATOR-GATED one gets the live hint: its persisted ``phase_advice`` is
+    refreshed by write paths it is steered away from. Fail-soft: the persisted hint, nothing owed."""
+    stored = cur.get("phase_advice")
+    if cur.get("status") != "running":
+        return stored, [], []
+    try:
+        from core.session import gates as _gates
+        from core.session import readiness as _readiness
+        r = _phase_readiness(request, cur)
+        owed = [{"kind": o.kind, "why": o.why, "count": o.count} for o in r.owed(r.phase)]
+        gates = [{"id": gid, "required_skills": skills}
+                 for gid, skills in _readiness.owed_skills_by_gate(r).items() if skills]
+        return (r.next_phase if _gates._phases_operator_gated(cur) else stored), owed, gates
+    except Exception:
+        _log.debug("live phase readiness failed", exc_info=True)
+        return stored, [], []
+
+
 @router.get("/api/phase")
 async def api_phase(request: Request) -> JSONResponse:
     """Current scan phase + advisory hint, for the dashboard's phase control."""
@@ -283,10 +339,13 @@ async def api_phase(request: Request) -> JSONResponse:
         from core.session import phases as _phases
         cur = _phase_session(request)
         phase = _phases.current_phase(cur)
+        advice, owed, gates = _phase_outlook(request, cur)
         return JSONResponse({
             "phase": phase,
             "label": _phases.phase_label(phase),
-            "advice": cur.get("phase_advice"),         # phase it COULD advance to (advisory only)
+            "advice": advice,                           # phase it COULD advance to (advisory only)
+            "gates": gates,                             # skill-chain gates with the skills still missing
+            "owed": owed,                               # what holds the phase, from phase readiness
             "next": _phases.forced_next(phase),         # the next forward phase (for the button)
             "phases": list(_phases.PHASES),
             "running": cur.get("status") == "running",
@@ -305,34 +364,27 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     """Advance a control-plane RUN's phase forward. The worker owns its session, so
     we write the phase into its workdir session.json (the worker reconciles it on its
     next tool call, exactly like single-run), mirror it into the DB snapshot for the
-    dashboard, and queue a steering directive so the agent actually transitions."""
-    import json
-    import os
-    from core import db as _db
+    dashboard and the runs row, and queue a steering directive so the agent actually
+    transitions. The state change is ``readiness.apply_transition`` — the same one the
+    in-process ``gates._apply_phase_transition`` applies — so the stale advisory
+    ``phase_advice`` is cleared here too, and a ``PHASE_ADVANCE … (operator)`` note is
+    appended to the run's own pentest.log."""
+    from control_plane import run_record
     from core.session import phases as _phases
     from core.steering import steering_queue, RESUME_REQUIRED
-    snap = _db.load_snapshot("session", run_id=run_id) or {}
-    cur = _phases.current_phase(snap)
+
+    try:                                   # workdir session.json (worker's truth), snapshot fallback
+        doc, _ = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
+    cur = _phases.current_phase(doc)
     tgt = _PHASE_ALIAS.get(str(target or "").strip().lower()) if target else _phases.forced_next(cur)
     if not tgt or tgt not in _phases.PHASES:
         return JSONResponse({"ok": False, "error": "unknown phase"}, status_code=400)
     if _phases.PHASES.index(tgt) <= _phases.PHASES.index(cur):
         return JSONResponse({"ok": False, "error": "phase only moves forward"}, status_code=400)
     label = _phases.phase_label(tgt)
-    repo = _db.get_repository()
-    row = repo.get_run(run_id) if repo else None
-    wd = (row or {}).get("workdir") or os.path.join("runs", run_id)
-    try:                                   # the worker's own source of truth -> it reconciles
-        sp = os.path.join(wd, "session.json")
-        doc = json.load(open(sp)) if os.path.exists(sp) else {}
-        doc["scan_phase"] = tgt
-        with open(sp, "w") as fh:
-            json.dump(doc, fh)
-    except Exception:
-        _log.exception("phase advance: could not write run session.json for %s", run_id)
-    snap["scan_phase"] = tgt               # immediate dashboard reflection
-    if repo is not None:
-        repo.save_snapshot(run_id, "session", snap)
+    run_record.advance_phase(run_id, tgt)  # all three stores, and a note in the run's own log
     steering_queue.add_directive(          # reliable cross-process transition signal
         code=RESUME_REQUIRED,
         message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "
@@ -347,10 +399,12 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
 
 @router.post("/api/phase/advance")
 async def api_phase_advance(request: Request) -> JSONResponse:
-    """Operator advances the scan phase FORWARD (dashboard button). Phases never auto-advance —
-    Phase A runs as thorough/long as you want, and you move to the Phase-B sweep fallback and
-    Phase-C synthesis by hand. Body (optional): {"target": "coverage"|"synthesis"|"b"|"c"};
-    omit target = next phase forward."""
+    """Operator advances the scan phase FORWARD (dashboard button), IGNORING saturation — the
+    human can move on EARLY at any time. Phases also auto-advance on genuine saturation
+    (``readiness.advance``) unless the run is operator-gated (per-scan wizard flag or
+    ``SMITH_OPERATOR_GATED_PHASES``), in which case this button is the only way forward.
+    Body (optional): {"target": "coverage"|"synthesis"|"b"|"c"}; omit target = next phase
+    forward."""
     try:
         try:
             body = await request.json()

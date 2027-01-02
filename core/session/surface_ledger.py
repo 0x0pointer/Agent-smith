@@ -170,9 +170,8 @@ def record_discovered(skill: str, key: str, unit: str | None = None) -> None:
 
 
 def record_covered(skill: str, key: str) -> None:
-    """Record that ``skill`` COVERED a surface instance (idempotent, fail-soft). Covering a host
-    also clears any prior ``unreachable`` mark for it, so ``covered`` and ``unreachable`` stay
-    MUTUALLY EXCLUSIVE — a confirmed reach is the truth, not a stale dead-end."""
+    """Record that ``skill`` COVERED a surface instance (idempotent, fail-soft). Not for internal
+    hosts: ``host_reach`` owns those."""
     try:
         if skill not in SKILL_UNITS or not _sess._current:
             return
@@ -182,151 +181,29 @@ def record_covered(skill: str, key: str) -> None:
         e = _entry(skill)
         if e is None:
             return
-        changed = False
         if key not in e["covered"]:
             e["covered"].append(key)
-            changed = True
-        unreach = e.get("unreachable")
-        if unreach and key in unreach:          # covered wins — keep the two sets disjoint
-            unreach.remove(key)
-            changed = True
-        if changed:
             _sess._flush()
     except Exception:
         pass
 
 
-# Host-unit skills re-triggered per discovered internal host (deep-pivot). network-assess
-# is first — its scan-pending set is what ``_deep_pivot_host_blocker`` enforces.
-HOST_UNIT_SKILLS = ("network-assess", "post-exploit", "lateral-movement", "reverse-shell")
-
-
-def _credit_host_reached(sc: dict, host: str) -> None:
-    """A reached host means network-assess (recon / port-scan) REACHED it — so mark it covered for
-    ``network-assess`` ONLY (which also clears network-assess's unreachable mark).
-
-    A bare reach is NOT post-exploit / lateral-movement / reverse-shell coverage: a port-scan is
-    not a shell, a pivot, or a credential reuse. Those stay PENDING until their own skill-work
-    credits them (``attribute_covered`` when that skill fires a tool at the host) or a finding is
-    filed — so the advisory keeps honestly nudging for real exploitation of a reached host instead
-    of silently claiming it 'covered' on a port-scan (the host-coverage honesty gate, mirror of the
-    405/429 closure gate). This never stalls: the deep-pivot completion blocker keys on
-    network-assess only (see ``host_scan_pending``); the exploitation skills are advisory. A stale
-    ``unreachable`` mark on those skills (host was once unreachable, now reachable) is cleared by the
-    proven-improvement reopen path in ``record_host_scanned``, keeping covered/unreachable disjoint."""
-    na = sc.get("network-assess")
-    if isinstance(na, dict) and host in na.get("discovered", []):
-        record_covered("network-assess", host)      # also clears network-assess's unreachable
-
-
-def _mark_host_unreachable(sc: dict, host: str) -> bool:
-    """Document `host` unreachable for every host-unit skill that discovered it (unless already
-    covered — a confirmed reach is never downgraded). Returns True if anything changed."""
-    changed = False
-    for sk in HOST_UNIT_SKILLS:
-        e = sc.get(sk)
-        if not isinstance(e, dict) or host not in e.get("discovered", []) or host in e.get("covered", []):
-            continue
-        unreach = e.setdefault("unreachable", [])
-        if host not in unreach:
-            unreach.append(host)
-            changed = True
-    return changed
-
-
-def _any_host_covered(sc: dict) -> bool:
-    """True if ANY promoted internal host has been reached — i.e. a pivot route already exists."""
-    return any(isinstance(sc.get(sk), dict) and sc[sk].get("covered") for sk in HOST_UNIT_SKILLS)
-
-
-def _host_was_unreachable(sc: dict, host: str) -> bool:
-    """True if `host` is currently documented unreachable for any host-unit skill."""
-    return any(isinstance(sc.get(sk), dict) and host in sc[sk].get("unreachable", [])
-               for sk in HOST_UNIT_SKILLS)
-
-
-def _reopen_unreachable_hosts(sc: dict) -> bool:
-    """Reachability PROVABLY improved (a first route appeared, or a host believed unreachable just
-    became reachable — i.e. a new/better primitive than the one that first failed). Move every host
-    still documented unreachable back to PENDING so the agent re-probes it through the NEW
-    capability instead of leaving it dead-ended on the old one. Bounded: only invoked on a proven
-    reachability change, so it can't loop on a genuinely dead host. Returns True if anything changed."""
-    changed = False
-    for sk in HOST_UNIT_SKILLS:
-        e = sc.get(sk)
-        if isinstance(e, dict) and e.get("unreachable"):
-            e["unreachable"] = []
-            changed = True
-    return changed
-
-
-def record_host_scanned(host: str, reached: bool) -> None:
-    """Credit a scan of a promoted internal host to the host-unit skills REGARDLESS of which
-    skill was active — fixes the mis-attribution where a per-host scan run under
-    /container-k8s-security or /cloud-security never credited network-assess's ``host`` unit
-    (so the skills looked under-run while the scans actually happened).
-
-    ``reached=True``  → mark the host COVERED for ``network-assess`` (recon / port-scan reached it),
-                        clearing its unreachable mark. The exploitation skills (post-exploit /
-                        lateral-movement / reverse-shell) are NOT auto-covered by a bare reach — a
-                        port-scan is not a shell/pivot/cred-reuse — so they stay PENDING until their
-                        own skill-work or a finding credits them (see ``_credit_host_reached``).
-    ``reached=False`` → record it attempted-but-UNREACHABLE for every host-unit skill that
-                        discovered it (a documented network dead-end for ALL of them — you can't
-                        post-exploit / pivot / shell a host you can't reach), so it stops blocking
-                        completion WITHOUT a false 'covered' claim. Never downgrades a host already
-                        confirmed reachable. ``covered`` and ``unreachable`` stay mutually exclusive.
-    Idempotent, fail-soft."""
-    try:
-        if not _sess._current:
-            return
-        host = host_key(host)
-        if not host:
-            return
-        sc = _sess._current.get("surface_coverage") or {}
-        if reached:
-            # Did reachability just PROVABLY improve? Either this is the first route to open at all,
-            # or a host we had written off as unreachable just answered (a new/better primitive than
-            # the vuln that first failed). Capture BEFORE crediting flips the state.
-            improved = (not _any_host_covered(sc)) or _host_was_unreachable(sc, host)
-            _credit_host_reached(sc, host)
-            # On a proven improvement, re-open the OTHER still-unreachable hosts so the agent
-            # re-probes them through the new capability instead of leaving them dead-ended.
-            if improved and _reopen_unreachable_hosts(sc):
-                _sess._flush()
-        elif _mark_host_unreachable(sc, host):
-            _sess._flush()
-    except Exception:
-        pass
-
-
-def host_scan_pending() -> list:
-    """Promoted internal hosts still owed a scan = network-assess discovered − covered −
-    unreachable. What the deep-pivot completion blocker enforces (an unreachable host is a
-    documented dead-end, not a block)."""
-    try:
-        if not _sess._current:
-            return []
-        e = (_sess._current.get("surface_coverage") or {}).get("network-assess")
-        if not isinstance(e, dict):
-            return []
-        done = set(e.get("covered", [])) | set(e.get("unreachable", []))
-        return [k for k in e.get("discovered", []) if k not in done]
-    except Exception:
+def still_owed(entry) -> list:
+    """The instances of one ledger entry that are neither covered nor (hosts only, see
+    ``host_reach``) a documented dead-end, in DISCOVERY order: severity/novelty isn't tracked
+    per-instance, so discovery order is the priority. The one definition of "pending"."""
+    if not isinstance(entry, dict):
         return []
+    done = {*(entry.get("covered") or []), *(entry.get("unreachable") or [])}
+    return [k for k in entry.get("discovered") or [] if k and k not in done]
 
 
 def pending(skill: str) -> list:
-    """Uncovered instances for ``skill`` = discovered − covered, in DISCOVERY order
-    (severity/novelty isn't tracked per-instance, so discovery order is the priority)."""
+    """What ``skill`` still has to cover."""
     try:
         if not _sess._current:
             return []
-        e = (_sess._current.get("surface_coverage") or {}).get(skill)
-        if not isinstance(e, dict):
-            return []
-        covered = set(e.get("covered", []))
-        return [k for k in e.get("discovered", []) if k not in covered]
+        return still_owed((_sess._current.get("surface_coverage") or {}).get(skill))
     except Exception:
         return []
 
@@ -399,6 +276,10 @@ def attribute_covered(tool_name: str = "", target: str = "") -> None:
         active = _sess._current.get("skill")
         if active not in SKILL_UNITS:
             return
+        # A host counts as covered only on a genuine reach (``host_reach.credit``), never because a
+        # tool fired at it while a host skill was active: a timed-out scan covers nothing.
+        if SKILL_UNITS[active] == "host":
+            return
         e = (_sess._current.get("surface_coverage") or {}).get(active)
         if not isinstance(e, dict):
             return
@@ -458,27 +339,6 @@ def advisory_line(max_skills: int = 4) -> str:
             + " — cover in priority order; skipping is allowed.")
 
 
-def cover_directive(max_skills: int = 6) -> str:
-    """ACTIVE directive (stronger than advisory_line): name the EXACT re-runs needed to
-    close the per-instance coverage gap before completing. Empty when nothing is
-    uncovered. Used by the bounded cover-before-complete nudge so the agent drives
-    coverage itself instead of recording the gap and deferring it."""
-    ov = pending_overview(limit_per_skill=8)
-    if not ov:
-        return ""
-    lines = []
-    for item in ov[:max_skills]:
-        keys = ", ".join(item["pending"])
-        extra = item["pending_count"] - len(item["pending"])
-        more = f" (+{extra} more)" if extra > 0 else ""
-        lines.append(f"  - re-run /{item['skill']} on: {keys}{more}  [{item['pending_count']} {item['unit']}]")
-    return ("COVER UNCOVERED SURFACE BEFORE COMPLETING — these are per-skill coverage "
-            "obligations, NOT deferrable Phase-B matrix breadth. Re-run the named skill on "
-            "each uncovered instance:\n" + "\n".join(lines) +
-            "\nCover each, then complete. If an instance is genuinely unreachable, record why "
-            "in a finding/note and call complete again to log it as a justified skip.")
-
-
 def pending_fingerprint() -> str:
     """Stable short hash of the CURRENT uncovered-surface set (all skills, all keys).
     Used to bound the cover nudge: an unchanged gap won't re-nudge; a new/changed gap gets
@@ -499,31 +359,6 @@ def pending_fingerprint() -> str:
         return hashlib.sha256(sig.encode()).hexdigest()[:16]
     except Exception:
         return ""
-
-
-def nudge_needed() -> bool:
-    """True when uncovered surfaces exist that have NOT yet been nudged at completion.
-    BOUNDED: once mark_nudged() stores the current pending-fingerprint, the SAME set never
-    nudges again — so a genuinely-unreachable surface can never stall completion — while a
-    new/changed uncovered set gets exactly one driven coverage pass."""
-    try:
-        fp = pending_fingerprint()
-        if not fp:
-            return False
-        return (_sess._current or {}).get("surface_nudged") != fp
-    except Exception:
-        return False
-
-
-def mark_nudged() -> None:
-    """Record the current pending-fingerprint as having been nudged (bounds nudge_needed)."""
-    try:
-        if not _sess._current:
-            return
-        _sess._current["surface_nudged"] = pending_fingerprint()
-        _sess._flush()
-    except Exception:
-        pass
 
 
 def record_skipped_surfaces(reason: str = "budget/time") -> dict:

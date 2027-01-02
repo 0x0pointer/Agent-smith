@@ -246,7 +246,9 @@
         const optEl = document.getElementById('hir-options');
         optEl.innerHTML = '';
         (iv.options || []).forEach(opt => {
-          const choice = opt.split('—')[0].trim().split(' ')[0];
+          // The choice is the first word before the em-dash; a legacy colon-format option
+          // ('ACCEPT_PARTIAL: …') would yield 'ACCEPT_PARTIAL:', which no terminal check matched.
+          const choice = opt.split('—')[0].trim().split(' ')[0].replace(/:+$/, '');
           const btn = document.createElement('button');
           btn.className = 'hir-opt-btn';
           btn.textContent = opt.length > 60 ? opt.slice(0, 60) + '…' : opt;
@@ -579,6 +581,8 @@
       }
       // Advisory only — the phase LOOKS saturated. Never blocks; you decide.
       if (hintEl) hintEl.textContent = (p.advice && p.running) ? '✓ looks saturated — advance when ready' : '';
+      // What still holds this phase, as the scan itself judges it.
+      if (curEl) curEl.title = (p.owed || []).map(o => (o.count > 1 ? o.count + '× ' : '') + o.why).join('\n');
     } catch (e) {}
   }
   setInterval(_pollPhase, 10000);
@@ -868,7 +872,7 @@
 
     // Pending gates
     const gatesAlert = document.getElementById('cmd-gates-alert');
-    const pending = session.pending_gates || [];
+    const pending = (window._phaseData || {}).gates || [];
     if (pending.length && gatesAlert) {
       document.getElementById('cmd-gates-count').textContent =
         pending.length + ' gate' + (pending.length > 1 ? 's' : '') + ' pending';
@@ -904,13 +908,17 @@
     }
   }
 
+  // core/run_status.py ENDED and ACTIVE, for every dashboard page (tests/test_run_status.py compares them).
+  const SCAN_ENDED = ['complete', 'incomplete_with_unresolved_blockers', 'limit_reached', 'stopped', 'failed'];
+  const SCAN_ACTIVE = ['starting', 'running', 'intervention_required'];
+
   // Terminal (stopped) scan states — anything that is not actively running and
   // not paused for human intervention. 'stopped' is what a control-plane run
-  // gets when the operator force-stops it (orchestrator._end_run); treat it like
+  // gets when the operator force-stops it (orchestrator.end_run); treat it like
   // the other ended states so the Command Center retires Complete/Force-stop and
   // offers Triage (and Resume — see _pollSmithStatus).
   function _isTerminalStatus(st) {
-    return ['complete', 'stopped', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
+    return SCAN_ENDED.includes(st);
   }
 
   let _lastCoverage = null;

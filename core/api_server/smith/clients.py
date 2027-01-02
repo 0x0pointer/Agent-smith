@@ -8,12 +8,11 @@ on the parent (``_api.<name>``).
 """
 from __future__ import annotations
 
-import json
 
 import core.api_server as _api
 import core.api_server.smith as _smith
 
-from ._common import _KNOWN_CLIENTS
+from ._common import local_scan, _KNOWN_CLIENTS
 
 
 def _client_installed(name: str) -> bool:
@@ -68,16 +67,13 @@ def _resolve_client_from_session() -> str | None:
     Step 2 (legacy / back-compat): top-level ``client`` field, for older
     sessions or out-of-band operator overrides.
     """
-    try:
-        sd = json.loads(_api._SESSION_FILE.read_text())
-    except (OSError, ValueError):
-        return None
-    smith_proc = sd.get("smith_proc") if isinstance(sd, dict) else None
+    sd = local_scan()
+    smith_proc = sd.get("smith_proc")
     if isinstance(smith_proc, dict):
         locked = (smith_proc.get("client") or "").strip().lower()
         if locked in _KNOWN_CLIENTS and _api._client_installed(locked):
             return locked
-    client = (sd.get("client") or "").strip().lower() if isinstance(sd, dict) else ""
+    client = (sd.get("client") or "").strip().lower()
     if client in _KNOWN_CLIENTS and _api._client_installed(client):
         return client
     return None

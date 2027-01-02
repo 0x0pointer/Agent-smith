@@ -14,25 +14,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from control_plane import orchestrator
+from control_plane import orchestrator, scheduler, schedules
 from core import dashboard_auth
 from core import db as _db
-from core.scheduling import duration, recurrence
-from core.scheduling.recurrence import RecurrenceError
+from core.scheduling import duration
 
 from ._common import router
 
 _log = logging.getLogger(__name__)
 UTC = timezone.utc
 
-_GRACE_MAX = 7 * 24 * 3600            # a week; stops a typo locking an item "pending" forever
-_PLANNER_MAX = 4000
-_PRODUCER_PLAN_HORIZON_DAYS = 180     # how far ahead a producer's read-only plan view projects
 
 # Fixed client-facing error messages — we log the exception server-side rather than
 # echo it back (never expose an exception string to an API caller).
@@ -87,175 +83,11 @@ def _proposal_public(s: dict) -> dict:
     }
 
 
-def _clean_grace(value) -> int:
-    try:
-        g = int(value)
-    except (TypeError, ValueError):
-        return 7200
-    return max(0, min(g, _GRACE_MAX))
-
-
-def _build_schedule(body: dict, producer: str, subject: str, status: str = "active") -> dict:
-    """Validate a create/enqueue body and shape it for the repo. ``status`` is
-    'active' for a direct operator schedule and 'proposed' for a producer proposal
-    (Source) that awaits operator acceptance. Raises ValueError / RecurrenceError."""
-    if not isinstance(body, dict):
-        raise ValueError("request body must be an object")
-    # An operator schedule (status 'active') may be a white-box codebase scan with no
-    # live target, like New Scan; a producer proposal ('proposed') may not — its
-    # codebase is stripped and a target is required. ``status`` is server-set per role
-    # (not from the producer-supplied body), so this can't be spoofed by a producer.
-    payload = orchestrator.validate_scan_request(body, allow_codebase=(status == "active"))  # scan params
-    reason = str(body.get("reason") or "").strip()[:500]
-    if reason:
-        payload["proposal_reason"] = reason                # the producer's "why", shown in the Proposals tab
-    recurrence.validate(body)                              # timing
-    kind = str(body.get("schedule_kind") or "once").strip()
-    sched = {
-        "producer": producer,
-        "created_by": subject,
-        "label": str(body.get("label") or "")[:200],
-        "status": status,
-        "payload": payload,
-        "schedule_kind": kind,
-        "grace_seconds": _clean_grace(body.get("grace_seconds", 7200)),
-        "window": body.get("window") if isinstance(body.get("window"), dict) else {},
-    }
-    if kind == "once":
-        sched["run_at"] = recurrence.parse_dt(body.get("run_at")).isoformat()
-        sched["recurrence"] = {}
-    else:
-        sched["recurrence"] = body.get("recurrence") if isinstance(body.get("recurrence"), dict) else {}
-        sched["run_at"] = ""
-    dk = str(body.get("dedupe_key") or "").strip()
-    if dk:
-        sched["dedupe_key"] = dk
-    return sched
-
-
-def _schedule_depth(sched: dict) -> str:
-    return str((sched.get("payload") or {}).get("depth") or "standard").strip() or "standard"
-
-
-def _occupied_days(run_at, est_days: int) -> list:
-    """The calendar days a scan starting on ``run_at`` reserves: [day, day+est-1]."""
-    day = run_at.date()
-    return [day + timedelta(days=i) for i in range(max(1, est_days))]
-
-
-def _day_cap_error(repo, sched: dict, exclude_id: str = "") -> str:
-    """Per-day planning cap, duration-aware. A scan reserves a capacity slot on EVERY
-    day it is expected to span (its depth's estimated duration), not just its start
-    day — so a 3-day thorough scan on Monday counts against Mon/Tue/Wed. The day is
-    "full" when the scans overlapping it reach ``max_parallel_scans``. Returns an
-    operator message when any day in the candidate's span is already full, else ''.
-    Only one-off ('once') schedules are capped — a recurring rule is one/day by nature.
-    """
-    if str(sched.get("schedule_kind") or "once") != "once":
-        return ""
-    run_at = recurrence.parse_dt(sched.get("run_at"))
-    if run_at is None:
-        return ""
-    cap = orchestrator._max_parallel_scans()
-    stats = duration.duration_stats(repo)
-    cand_days = duration.estimate_days(_schedule_depth(sched), stats=stats)
-    cand_window = set(_occupied_days(run_at, cand_days))
-
-    # Tally how many existing one-off scans already overlap each day.
-    load: dict = {}
-    for s in repo.list_schedules(status="active"):
-        if str(s.get("id") or "") == exclude_id:
-            continue
-        if str(s.get("schedule_kind") or "once") != "once":
-            continue
-        other = recurrence.parse_dt(s.get("run_at"))
-        if other is None:
-            continue
-        for d in _occupied_days(other, duration.estimate_days(_schedule_depth(s), stats=stats)):
-            load[d] = load.get(d, 0) + 1
-
-    full = sorted(d for d in cand_window if load.get(d, 0) >= cap)
-    if full:
-        day = full[0]
-        n = load[day]
-        span = (f"This {cand_days}-day {_schedule_depth(sched)} scan would overlap it."
-                if cand_days > 1 else "")
-        return (f"That day is full: {n} scan{'s' if n != 1 else ''} already running on "
-                f"{day.isoformat()} (max {cap} in parallel). {span} Pick another day, or raise "
-                f"“Max parallel scans” in Settings.").replace("  ", " ")
-    return ""
-
-
-def _set_next_fire(repo, sched: dict) -> dict:
-    """Compute + persist next_fire_at for a freshly created/updated schedule."""
-    try:
-        nxt = recurrence.next_fire_at(sched, datetime.now(UTC))
-    except RecurrenceError:
-        nxt = None
-    nxt_iso = nxt.isoformat() if nxt else ""
-    repo.update_schedule(sched["id"], next_fire_at=nxt_iso)
-    sched["next_fire_at"] = nxt_iso
-    return sched
-
-
 async def _fire_now(repo, sched: dict) -> dict:
-    """Create an immediate occurrence and launch it now. Returns {occurrence_id, run_id}."""
-    now = datetime.now(UTC)
-    occ_for = now.isoformat()
-    occ_id = repo.upsert_occurrence(sched["id"], occ_for)
-    if occ_id is None:                                   # same-second collision
-        occ_for = (now + timedelta(seconds=1)).isoformat()
-        occ_id = repo.upsert_occurrence(sched["id"], occ_for)
-    payload = dict(sched.get("payload") or {})
-    payload["producer"] = "scheduler"
-    payload["scheduled_occurrence_id"] = occ_id
-    run = await asyncio.to_thread(orchestrator.create_run, payload)
-    repo.set_occurrence(occ_id, status="running", run_id=str(run.get("run_id") or ""),
-                        started_at=now.isoformat())
-    return {"occurrence_id": occ_id, "run_id": run.get("run_id")}
-
-
-def _edit_payload_timing(repo, sched: dict, body: dict):
-    """Rebuild payload + timing from the existing schedule overlaid with the edit
-    fields, re-validate, persist, and recompute next_fire_at. Returns None on
-    success or a JSONResponse(400) on bad input. Powers PATCH's full edit and
-    'move to another day' (change run_at), and editing a proposal before accepting."""
-    scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
-                 "skills", "max_cost_usd", "max_time_minutes", "source", "notes")
-    existing = dict(sched.get("payload") or {})
-    reason = existing.pop("proposal_reason", "")
-    merged = dict(existing)
-    for k in scan_keys:
-        if k in body:
-            merged[k] = body[k]
-    kind = str(body.get("schedule_kind") or sched.get("schedule_kind") or "once").strip()
-    merged["schedule_kind"] = kind
-    if kind == "once":
-        merged["run_at"] = body.get("run_at") or sched.get("run_at") or ""
-    else:
-        merged["recurrence"] = (body.get("recurrence") if isinstance(body.get("recurrence"), dict)
-                                else (sched.get("recurrence") or {}))
-    merged["label"] = body.get("label", sched.get("label", ""))
-    merged["grace_seconds"] = body.get("grace_seconds", sched.get("grace_seconds", 7200))
-    if reason and "reason" not in body:
-        merged["reason"] = reason
-    try:
-        rebuilt = _build_schedule(merged, sched.get("producer", "operator"),
-                                  sched.get("created_by", ""), status=sched.get("status", "active"))
-    except (ValueError, RecurrenceError) as exc:
-        _log.info("schedule edit rejected: %s", exc)
-        return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
-    repo.update_schedule(
-        sched["id"],
-        payload=rebuilt["payload"],
-        recurrence=rebuilt.get("recurrence") or {},
-        run_at=rebuilt.get("run_at", ""),
-        schedule_kind=rebuilt["schedule_kind"],
-        label=rebuilt["label"],
-        grace_seconds=rebuilt["grace_seconds"],
-    )
-    _set_next_fire(repo, repo.get_schedule(sched["id"]))
-    return None
+    """Create an immediate occurrence and launch it now via the scheduler's single
+    launch path (claimed → create_run → running/failed, last_fired_at). Returns
+    {occurrence_id, run_id}."""
+    return await asyncio.to_thread(scheduler.fire_now, repo, sched)
 
 
 # ── operator: schedules CRUD ────────────────────────────────────────────────────
@@ -279,15 +111,13 @@ async def api_create_schedule(request: Request) -> JSONResponse:
         return _unavailable()
     try:
         body = await request.json()
-        sched = _build_schedule(body, "operator", _subject(request))
-    except (ValueError, RecurrenceError) as exc:
+        created = schedules.create(repo, schedules.build(body, "operator", _subject(request)), day_cap=True)
+    except schedules.DayFullError as exc:              # operator-safe message by contract
+        return JSONResponse({"error": str(exc)}, status_code=409)
+    except ValueError as exc:
         _log.info("schedule create rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
-    day_full = _day_cap_error(repo, sched)
-    if day_full:
-        return JSONResponse({"error": day_full}, status_code=409)
-    created = repo.create_schedule(sched)
-    return JSONResponse(_public(_set_next_fire(repo, created)), status_code=201)
+    return JSONResponse(_public(created), status_code=201)
 
 
 @router.get("/api/schedules/{sched_id}")
@@ -323,34 +153,27 @@ async def api_patch_schedule(sched_id: str, request: Request) -> JSONResponse:
     if not isinstance(body, dict):
         return JSONResponse({"error": "request body must be an object"}, status_code=400)
 
-    scan_keys = ("target", "depth", "scope", "out_of_scope", "client", "model",
-                 "skills", "max_cost_usd", "max_time_minutes", "source", "notes")
-    rebuilt = any(k in body for k in ("schedule_kind", "run_at", "recurrence", *scan_keys))
+    status = str(body.get("status") or "").strip()
+    if status and status not in ("active", "paused", "archived"):
+        return JSONResponse({"error": "invalid status"}, status_code=400)   # before anything is stored
+    rebuilt = schedules.edits_plan(body)
     if rebuilt:
-        # Per-day planning cap on a move/edit: don't let it land this scan on a full
-        # day. Carry the effective depth so the span (duration estimate) is right.
-        eff_depth = body.get("depth") or (sched.get("payload") or {}).get("depth") or "standard"
-        probe = {"schedule_kind": str(body.get("schedule_kind") or sched.get("schedule_kind") or "once"),
-                 "run_at": body.get("run_at") or sched.get("run_at") or "",
-                 "payload": {"depth": eff_depth}}
-        day_full = _day_cap_error(repo, probe, exclude_id=sched_id)
-        if day_full:
-            return JSONResponse({"error": day_full}, status_code=409)
-        err = _edit_payload_timing(repo, sched, body)
-        if err is not None:
-            return err
+        try:
+            schedules.edit(repo, sched, body)
+        except schedules.DayFullError as exc:          # operator-safe message by contract
+            return JSONResponse({"error": str(exc)}, status_code=409)
+        except ValueError as exc:
+            _log.info("schedule edit rejected: %s", exc)
+            return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
 
     fields: dict = {}
-    status = str(body.get("status") or "").strip()
     if status:
-        if status not in ("active", "paused", "archived"):
-            return JSONResponse({"error": "invalid status"}, status_code=400)
         fields["status"] = status
     if not rebuilt:
         if "label" in body:
             fields["label"] = str(body.get("label") or "")[:200]
         if "grace_seconds" in body:
-            fields["grace_seconds"] = _clean_grace(body.get("grace_seconds"))
+            fields["grace_seconds"] = schedules.clean_grace(body.get("grace_seconds"))
     if fields:
         repo.update_schedule(sched_id, **fields)
 
@@ -389,6 +212,9 @@ async def api_run_now(sched_id: str, request: Request) -> JSONResponse:
     except ValueError as exc:
         _log.info("run-now rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
+    except orchestrator.AtCapacityError as exc:        # operator-safe message by contract
+        _log.info("run-now deferred: %s", exc)
+        return JSONResponse({"error": str(exc)}, status_code=503)
     except RuntimeError as exc:
         _log.warning("run-now launch failed: %s", exc)
         return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)
@@ -414,6 +240,9 @@ async def api_reschedule(occ_id: int, request: Request) -> JSONResponse:
     except ValueError as exc:
         _log.info("reschedule rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCAN}, status_code=400)
+    except orchestrator.AtCapacityError as exc:        # operator-safe message by contract
+        _log.info("reschedule deferred: %s", exc)
+        return JSONResponse({"error": str(exc)}, status_code=503)
     except RuntimeError as exc:
         _log.warning("reschedule launch failed: %s", exc)
         return JSONResponse({"error": _ERR_LAUNCH}, status_code=503)
@@ -448,8 +277,7 @@ async def api_accept_proposal(sched_id: str, request: Request) -> JSONResponse:
         return JSONResponse({"error": "not found"}, status_code=404)
     if sched.get("status") != "proposed":
         return JSONResponse({"error": "not a proposal"}, status_code=409)
-    repo.update_schedule(sched_id, status="active")
-    _set_next_fire(repo, repo.get_schedule(sched_id))
+    schedules.accept(repo, sched_id)
     return JSONResponse({"ok": True, "schedule": _public(repo.get_schedule(sched_id))})
 
 
@@ -469,66 +297,7 @@ async def api_planner(request: Request) -> JSONResponse:
         year = int(request.query_params.get("year") or datetime.now(UTC).year)
     except ValueError:
         return JSONResponse({"error": "invalid year"}, status_code=400)
-    lo = datetime(year, 1, 1, tzinfo=UTC)
-    hi = datetime(year, 12, 31, 23, 59, 59, tzinfo=UTC)
-    now = datetime.now(UTC)
-
-    persisted = repo.occurrences_between(lo.isoformat(), hi.isoformat())
-    by_key = {(o["schedule_id"], o["scheduled_for"]): o for o in persisted}
-    emitted: set = set()
-    out: list[dict] = []
-    dur_stats = duration.duration_stats(repo)
-
-    def _item(sched, when_iso, occ):
-        payload = sched.get("payload") or {}
-        depth = payload.get("depth", "")
-        status = occ["status"] if occ else None
-        if status is None:
-            when = recurrence.parse_dt(when_iso)
-            grace = int(sched.get("grace_seconds") or 7200)
-            status = "skipped" if (when and now > when + timedelta(seconds=grace)) else "scheduled"
-        return {
-            "occurrence_id": occ["id"] if occ else None,
-            "schedule_id": sched["id"],
-            "scheduled_for": when_iso,
-            "status": status,
-            "skip_reason": occ.get("skip_reason", "") if occ else "",
-            "run_id": occ.get("run_id", "") if occ else "",
-            "producer": sched.get("producer", "operator"),
-            "label": sched.get("label", ""),
-            "target": payload.get("target", ""),
-            "depth": depth,
-            "est_days": duration.estimate_days(depth, stats=dur_stats),
-            "schedule_kind": sched.get("schedule_kind", "once"),
-        }
-
-    for sched in repo.list_schedules():
-        if sched.get("status") in ("archived", "proposed"):
-            continue   # proposals live in the Proposals tab, not on the planner, until accepted
-        # Don't project a schedule BEFORE it existed: those fires never happened, so
-        # they must not read as "skipped". Clamp the lower bound to its creation time.
-        created = recurrence.parse_dt(sched.get("created_at"))
-        sched_lo = created if (created is not None and created > lo) else lo
-        try:
-            times = recurrence.occurrences_between(sched, sched_lo, hi, cap=_PLANNER_MAX)
-        except RecurrenceError:
-            times = []
-        for t in times:
-            key = (sched["id"], t.isoformat())
-            emitted.add(key)
-            out.append(_item(sched, t.isoformat(), by_key.get(key)))
-            if len(out) >= _PLANNER_MAX:
-                break
-        # persisted occurrences not in the projection (run-now, edited rule, …)
-        for o in persisted:
-            if o["schedule_id"] == sched["id"]:
-                key = (sched["id"], o["scheduled_for"])
-                if key not in emitted:
-                    emitted.add(key)
-                    out.append(_item(sched, o["scheduled_for"], o))
-
-    out.sort(key=lambda x: x["scheduled_for"])
-    return JSONResponse({"year": year, "occurrences": out[:_PLANNER_MAX]})
+    return JSONResponse({"year": year, "occurrences": schedules.planner(repo, year)})
 
 
 @router.get("/api/scan-duration-estimates")
@@ -543,7 +312,7 @@ async def api_duration_estimates(request: Request) -> JSONResponse:
         return _unavailable()
     return JSONResponse({
         "estimates": duration.duration_stats(repo),
-        "max_parallel_scans": orchestrator._max_parallel_scans(),
+        "max_parallel_scans": orchestrator.max_parallel_scans(),
     })
 
 
@@ -590,29 +359,7 @@ async def api_producer_plan(request: Request) -> JSONResponse:
     repo = _repo()
     if repo is None:
         return _unavailable()
-    now = datetime.now(UTC)
-    hi = now + timedelta(days=_PRODUCER_PLAN_HORIZON_DAYS)
-    plan: list[dict] = []
-    for sched in repo.list_schedules(status="active"):
-        payload = sched.get("payload") or {}
-        try:
-            times = recurrence.occurrences_between(sched, now, hi, cap=200)
-        except RecurrenceError:
-            times = []
-        for t in times:
-            plan.append({
-                "scheduled_for": t.isoformat(),
-                "target": payload.get("target", ""),
-                "depth": payload.get("depth", ""),
-                "label": sched.get("label", ""),
-                "status": "scheduled",
-            })
-            if len(plan) >= 500:
-                break
-        if len(plan) >= 500:
-            break
-    plan.sort(key=lambda x: x["scheduled_for"])
-    out: dict = {"plan": plan[:500]}
+    out: dict = {"plan": schedules.upcoming(repo)}
     if role == "producer":
         mine = repo.list_schedules(status="proposed", producer=_subject(request))
         out["proposals"] = [_proposal_public(s) for s in mine]
@@ -643,12 +390,10 @@ async def api_enqueue(request: Request) -> JSONResponse:
     else:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
-        sched = _build_schedule(body, producer, producer, status=status)
-    except (ValueError, RecurrenceError) as exc:
+        created = schedules.create(repo, schedules.build(body, producer, producer, status=status))
+    except ValueError as exc:
         _log.info("enqueue rejected: %s", exc)
         return JSONResponse({"error": _ERR_BAD_SCHEDULE}, status_code=400)
-    created = repo.create_schedule(sched)
-    created = _set_next_fire(repo, created)
     return JSONResponse({"id": created["id"], "status": created["status"],
                          "next_fire_at": created.get("next_fire_at", "")}, status_code=201)
 

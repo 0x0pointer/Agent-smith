@@ -22,6 +22,10 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
+from core.netextract import valid_host
+from core.session.host_reach import DEAD_END, REACHED, UNKNOWN
+from mcp_server.pivot.reach import failure_verdict, page_verdict
+
 # A compact, high-signal internal service port set (scan breadth without a 1000-port
 # sweep through a slow foothold/SSRF channel).
 DEFAULT_INTERNAL_PORTS = (
@@ -29,25 +33,7 @@ DEFAULT_INTERNAL_PORTS = (
     6379, 8000, 8080, 8443, 9000, 9200, 11211, 27017,
 )
 
-# Smith's OWN pentest Docker networks. A DIRECT Kali scan of a target-claimed-internal
-# address in these ranges hits Kali's own neighbour (the bogus 172.20.0.2:5000 the
-# investigation caught). Every pivot class here probes THROUGH the target/tunnel, so the
-# collision can't occur — but we still FLAG an overlap so the operator understands a host
-# in this range resolves remotely, not on Kali's bridge.
-LOCAL_COLLISION_NETS = ("172.19.", "172.20.")
-
-_HOST_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,253})$")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Z_]+)\s*\}\}")
-
-
-def host_in_collision_net(host: str) -> bool:
-    """True when ``host`` sits in smith's own Docker ranges (advisory flag only)."""
-    h = (host or "").split(":", 1)[0]
-    return any(h.startswith(n) for n in LOCAL_COLLISION_NETS)
-
-
-def _valid_host(h: str) -> bool:
-    return bool(_HOST_RE.match((h or "").strip()))
 
 
 def _valid_port(p) -> bool:
@@ -216,9 +202,9 @@ def build_blind_recon_cmd(hosts, ports, *, per_timeout: int = 2) -> str:
     ``/dev/tcp`` and emits unambiguous markers we can parse out of noisy RCE output.
 
     ``timeout`` exit 124 == connect timed out (filtered / host down); exit 0 == open;
-    anything else == connection refused (a TCP RST — the host is UP and routable from the
-    foothold, which still proves network reach for pivot mapping)."""
-    hs = [h for h in hosts if _valid_host(h)]
+    otherwise the shell's message tells: refused (a TCP RST: the host is UP and routable from the
+    foothold, which still proves network reach for pivot mapping), no route, or unknown."""
+    hs = [h for h in hosts if valid_host(h)]
     ps = [str(int(p)) for p in ports if _valid_port(p)]
     if not hs or not ps:
         raise ValueError("blind_recon needs at least one valid host and port")
@@ -226,14 +212,15 @@ def build_blind_recon_cmd(hosts, ports, *, per_timeout: int = 2) -> str:
     port_list = " ".join(ps)
     return (
         f"for h in {host_list}; do for p in {port_list}; do "
-        f"timeout {int(per_timeout)} bash -c \": </dev/tcp/$h/$p\" 2>/dev/null; rc=$?; "
+        f"e=$(timeout {int(per_timeout)} bash -c \": </dev/tcp/$h/$p\" 2>&1); rc=$?; "
         f'if [ "$rc" = 0 ]; then echo "PIVOTOPEN $h:$p"; '
         f'elif [ "$rc" = 124 ]; then echo "PIVOTTIMEOUT $h:$p"; '
-        f'else echo "PIVOTREFUSED $h:$p"; fi; done; done'
+        f'else case "$e" in *efused*) echo "PIVOTREFUSED $h:$p";; '
+        f'*oute*|*nreachable*) echo "PIVOTNOROUTE $h:$p";; *) echo "PIVOTERROR $h:$p";; esac; fi; done; done'
     )
 
 
-_MARK_RE = re.compile(r"PIVOT(OPEN|REFUSED|TIMEOUT)\s+([^\s:]+):(\d+)")
+_MARK_RE = re.compile(r"PIVOT(OPEN|REFUSED|TIMEOUT|NOROUTE|ERROR)\s+([^\s:]+):(\d+)")
 
 
 def parse_blind_recon(stdout: str) -> dict:
@@ -242,8 +229,8 @@ def parse_blind_recon(stdout: str) -> dict:
     is routable from the foothold); all-TIMEOUT ⇒ reached False (documented dead-end)."""
     out: dict[str, dict] = {}
     for kind, host, port in _MARK_RE.findall(stdout or ""):
-        rec = out.setdefault(host, {"open": [], "refused": [], "timeout": []})
-        rec[{"OPEN": "open", "REFUSED": "refused", "TIMEOUT": "timeout"}[kind]].append(int(port))
+        rec = out.setdefault(host, {"open": [], "refused": [], "timeout": [], "unroutable": [], "error": []})
+        rec[{"OPEN": "open", "REFUSED": "refused", "TIMEOUT": "timeout", "NOROUTE": "unroutable", "ERROR": "error"}[kind]].append(int(port))
     for host, rec in out.items():
         rec["reached"] = bool(rec["open"] or rec["refused"])
     return out
@@ -261,41 +248,37 @@ async def blind_recon(foothold: Foothold, hosts, ports=None, *, sender, timeout_
 
 # ── Class 3: SSRF-as-internal-scanner ──────────────────────────────────────────────
 
-_SSRF_CLOSED_MARKERS = (
-    "connection refused", "refused", "could not connect", "no route to host",
-    "connection reset", "econnrefused", "failed to connect", "actively refused",
-)
-_SSRF_FILTERED_MARKERS = (
-    "timed out", "timeout", "etimedout", "operation timed out", "timeout exceeded",
-)
-
-
 def classify_ssrf(resp: dict, *, timeout_s: int, baseline: dict | None = None) -> str:
     """Classify one SSRF probe response → ``open`` | ``closed`` | ``filtered`` | ``error``.
 
     ``open``     — the target reached an internal service and got an answer.
     ``closed``   — the target got a TCP RST (host UP, port closed) — still a network reach.
-    ``filtered`` — the fetch timed out (no RST) — port filtered or host down from the target.
-    ``error``    — the probe itself failed (our template / transport), not a signal.
+    ``filtered`` — the fetch timed out or had no route: filtered, or host down from the target.
+    ``error``    — the probe failed without saying why (or our template did), not a signal.
+
+    What an error text means for the host is ``reach.failure_verdict``'s call.
 
     With a ``baseline`` response (a probe to a KNOWN-CLOSED host:port), a reply whose
-    status matches and whose body length is within 10% is treated as ``closed`` — the
-    differential kills a reflecting wrapper that returns 200 for everything."""
+    status matches and whose body length is within 10% is an ``error``: a wrapper that answers
+    everything alike says nothing, neither that the port is open nor that the host exists."""
     err = (resp.get("error") or "").lower()
     body = (resp.get("body") or "")
     status = resp.get("status") or 0
     elapsed = resp.get("elapsed") or 0
-    text = err + " " + body[:2000].lower()
-
-    if any(m in text for m in _SSRF_FILTERED_MARKERS) or elapsed >= max(1.0, timeout_s * 0.9):
+    page = body[:2000].lower()
+    failure = (failure_verdict(err) if err else None) or (
+        failure_verdict(page) if status >= 500 else page_verdict(page))
+    if failure == DEAD_END or elapsed >= max(1.0, timeout_s * 0.9):
         return "filtered"
-    if any(m in text for m in _SSRF_CLOSED_MARKERS):
+    if failure == REACHED:
         return "closed"
     if baseline:
         b_status = baseline.get("status") or 0
         b_len = len(baseline.get("body") or "")
         if status and status == b_status and b_len and abs(len(body) - b_len) <= max(1, b_len // 10):
-            return "closed"
+            return "error"
+    if failure == UNKNOWN:
+        return "error"
     if status and status != 0:
         return "open"
     if body:
@@ -323,7 +306,7 @@ async def ssrf_scan(foothold: Foothold, hosts, ports=None, *, sender, timeout_s:
     results: dict[str, dict] = {}
     probes = 0
     for host in hosts:
-        if not _valid_host(host):
+        if not valid_host(host):
             continue
         rec = results.setdefault(host, {"open": [], "closed": [], "filtered": [], "error": []})
         for port in ports:

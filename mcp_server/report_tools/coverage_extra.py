@@ -4,6 +4,8 @@ Split out of coverage.py for the <300-lines-per-file convention.
 """
 import json
 
+from core.coverage import autoclose
+
 from ._common import scan_session
 
 
@@ -44,32 +46,6 @@ async def _autofile_crosscutting_findings(headers: dict, artifact_id: str,
     return filed
 
 
-async def propagate_structural_na(cov, artifact_id: str = "") -> dict:
-    """Plan WS-A1 — pre-close pending injection cells whose CLASS is ruled out
-    app-wide by the confirmed tech stack (SQL-only datastore → NoSQLi inapplicable;
-    non-JS runtime → prototype pollution unreachable), as not_applicable WITH A FACT
-    BASIS (evidenced, not a hand-waved drain).
-
-    Reads the stack from known_assets.technologies, derives the ruled-out set via
-    taxonomy.stack_ruled_out_types, and applies the closures through bulk_update's
-    honesty gates. Returns ``{applied, planned, ruled_out}``; no-op ({applied:0})
-    when the stack is unknown or nothing matches. Fail-soft."""
-    try:
-        from core import taxonomy as _tax
-        tech = ((scan_session.get() or {}).get("known_assets") or {}).get("technologies") or []
-        ruled = _tax.stack_ruled_out_types(tech)
-        if not ruled:
-            return {"applied": 0, "planned": 0, "ruled_out": {}}
-        matrix = cov.get_matrix().get("matrix", [])
-        closures = cov.plan_structural_na_closures(matrix, ruled, artifact_id)
-        if not closures:
-            return {"applied": 0, "planned": 0, "ruled_out": ruled}
-        result = await cov.bulk_update(closures)
-        return {"applied": result.get("updated", 0), "planned": len(closures), "ruled_out": ruled}
-    except Exception:
-        return {"applied": 0, "planned": 0, "ruled_out": {}}
-
-
 def _load_findings_list() -> list:
     """Load the findings list from the on-disk findings file; [] on absence/error."""
     from core import paths as _paths
@@ -82,20 +58,15 @@ def _load_findings_list() -> list:
     return []
 
 
-def _resolve_evidence_artifact(data, cov):
+def _resolve_evidence_artifact(data):
     """Resolve the representative response artifact + parsed headers for app-wide
     cross-cutting evidence: honor a caller-supplied `artifact_id`, else auto-pick a
     representative one. Returns (artifact_id, headers) — artifact_id is "" if none."""
-    from core import paths as _paths
+    from core.coverage import evidence
     artifact_id = (data.get("artifact_id") or "").strip()
-    headers: dict = {}
-    if artifact_id:
-        art_file = _paths.ARTIFACTS_DIR / f"{artifact_id}.txt"
-        if art_file.exists():
-            _, headers = cov.parse_artifact_headers(art_file.read_text())
-    if not artifact_id or not headers:
-        artifact_id, headers = cov.pick_representative_artifact(str(_paths.ARTIFACTS_DIR))
-    return artifact_id, headers
+    status, headers = evidence.response_headers(artifact_id)
+    # Only a page the app really served speaks for the app: not a login wall, a 405 or an error.
+    return (artifact_id, headers) if headers and status == 200 else evidence.representative_response()
 
 
 async def _do_coverage_auto_crosscutting(data, cov):
@@ -119,7 +90,7 @@ async def _do_coverage_auto_crosscutting(data, cov):
     endpoints = matrix.get("endpoints", [])
 
     findings = _load_findings_list()
-    artifact_id, headers = _resolve_evidence_artifact(data, cov)
+    artifact_id, headers = _resolve_evidence_artifact(data)
 
     if not artifact_id:
         return (
@@ -143,7 +114,8 @@ async def _do_coverage_auto_crosscutting(data, cov):
     # WS-A1: pre-close stack-impossible injection cells N/A-with-fact-basis first
     # (evidenced), so the model never has to hand-mark them. Re-read the matrix after
     # so the cross-cutting planner sees the updated state.
-    struct = await propagate_structural_na(cov, artifact_id)
+    technologies = ((scan_session.get() or {}).get("known_assets") or {}).get("technologies")
+    struct = await autoclose.close_structural_na(technologies, artifact_id)
     if struct.get("applied"):
         cells = cov.get_matrix().get("matrix", [])
 
@@ -164,7 +136,7 @@ async def _do_coverage_auto_crosscutting(data, cov):
 
     # Strip the diagnostic 'basis' key before applying through the honesty gates.
     updates = [{k: v for k, v in c.items() if k != "basis"} for c in closures]
-    result = await cov.bulk_update(updates)
+    result = await cov.bulk_update(updates, origin="system")
     by_status = collections.Counter(c["status"] for c in closures)
     return json.dumps({
         "auto_crosscutting": True,

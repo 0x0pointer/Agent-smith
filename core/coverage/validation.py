@@ -2,16 +2,14 @@
 Coverage matrix — integrity and closure-gate validation.
 
 These functions decide whether a cell update is allowed and, if so, whether
-it deserves an integrity warning. They read ``_ARTIFACTS_DIR`` from the
-package namespace (``core.coverage``) at call time so the path stays
-patchable from one place.
+it deserves an integrity warning. What an artifact shows is answered by
+``core.coverage.evidence``; nothing here opens an artifact file.
 """
 from __future__ import annotations
 
-import json
-
-import core.coverage as _cov
 from core import taxonomy as _tax
+from core.coverage import evidence as _evidence
+from core.coverage.health import NO_AUTOCLOSER_TYPES, SKIP_REASONS, TESTED, explains_na, is_unverified_na
 
 
 # ---------------------------------------------------------------------------
@@ -26,7 +24,7 @@ def _integrity_warning_for_status(
     cell_id: str, prev_status: str, status: str, inj_type: str, notes: str
 ) -> str:
     """Return an integrity warning string, or empty string if no violation."""
-    final_statuses = {"tested_clean", "vulnerable"}
+    final_statuses = TESTED
     if status in final_statuses and prev_status not in ("in_progress", "tested_clean", "vulnerable"):
         return (
             f"INTEGRITY WARNING: cell {cell_id} went {prev_status} -> {status} "
@@ -42,8 +40,7 @@ def _na_bypass_warning(status: str, inj_type: str, notes: str) -> str:
     if status != "not_applicable" or inj_type not in _BYPASS_REQUIRED_TYPES:
         return ""
     bypass_technique = _BYPASS_REQUIRED_TYPES[inj_type]
-    keywords = bypass_technique.lower().split(", ")
-    if any(kw in notes.lower() for kw in keywords) or len(notes) >= 40:
+    if explains_na(notes, bypass_technique):
         return ""
     return (
         f"INTEGRITY WARNING: marking {inj_type} as N/A without explaining "
@@ -61,7 +58,7 @@ def _validate_artifact(artifact_id: str, status: str) -> str:
     2. The artifact file must exist on disk (proves the tool actually ran).
     3. The tool prefix encoded in the artifact_id must not be empty.
     """
-    if status not in ("tested_clean", "vulnerable"):
+    if status not in TESTED:
         return ""
     if not artifact_id or not artifact_id.strip():
         return (
@@ -69,8 +66,7 @@ def _validate_artifact(artifact_id: str, status: str) -> str:
             "Run the test tool first, capture the artifact_id from its response, "
             "then pass it here. Free-text tested_by is no longer accepted."
         )
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
+    if not _evidence.exists(artifact_id):
         return (
             f"REJECTED: artifact_id '{artifact_id}' not found on disk. "
             "The tool must actually run and produce an artifact before the cell can close. "
@@ -105,7 +101,7 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
       b. Cells on the SAME endpoint + SAME param + SAME injection_type may
          share (e.g. a re-confirmation of an already-closed cell).
     """
-    if status not in ("tested_clean", "vulnerable") or not artifact_id:
+    if status not in TESTED or not artifact_id:
         return ""
 
     target_id = target_cell.get("id")
@@ -118,7 +114,7 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
         c for c in matrix
         if c.get("artifact_id") == artifact_id
         and c.get("id") != target_id
-        and c.get("status") in ("tested_clean", "vulnerable")
+        and c.get("status") in TESTED
     ]
     if not siblings:
         return ""
@@ -141,42 +137,6 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
     )
 
 
-def cell_has_test_evidence(cell: dict) -> bool:
-    """True if a closed cell carries real test evidence.
-
-    ``artifact_id`` is THE enforcement mechanism — ``_validate_artifact``
-    rejects any tested_clean/vulnerable closure whose artifact doesn't exist
-    on disk, so a closed cell with an ``artifact_id`` provably ran a tool.
-    ``tested_by`` is retained only as human-readable context ("Free-text
-    tested_by is no longer accepted" — see ``_validate_artifact``).
-
-    A cell is evidenced if it has EITHER. The completion gates used to key on
-    ``tested_by`` alone, which made a cell closed with a real artifact but an
-    empty ``tested_by`` permanently un-completable: the proof was on disk, yet
-    the gate demanded the deprecated field. After a context compaction Smith
-    loses the cell IDs and can't backfill that field, so the whole scan
-    deadlocks short of completion. Gate on the artifact, with ``tested_by`` as
-    a back-compat fallback for older matrices.
-
-    ``na_basis`` (plan WS-A1) also counts: a not_applicable cell the system reached
-    from a confirmed app-wide tech-stack fact is evidenced BY that fact, not by a
-    per-cell artifact (not_applicable carries no artifact gate). Without this, the
-    structural-N/A propagation would itself trip the ``na_untooled`` bulk-marking
-    gate — the opposite of the honesty goal.
-    """
-    return bool(cell.get("artifact_id") or cell.get("tested_by") or cell.get("na_basis"))
-
-
-def na_is_evidenced(cell: dict) -> bool:
-    """True if a not_applicable cell is EVIDENCED (plan WS-A4). Unlike
-    ``cell_has_test_evidence``, this ignores free-text ``tested_by`` — so writing
-    ``tested_by="manual"`` on an N/A no longer makes it look evidenced and slip the
-    ``na_untooled`` bulk-marking gate. An N/A is evidenced only by a probe artifact or
-    an app-wide fact/method basis (na_basis, set by WS-A1 / the CSRF-on-GET autoclose).
-    """
-    return bool(cell.get("artifact_id") or cell.get("na_basis"))
-
-
 def reclassify_unverified_na(
     status: str, inj_type: str, artifact_id: str, na_basis: str,
 ) -> tuple[str, str] | None:
@@ -197,7 +157,7 @@ def reclassify_unverified_na(
         return None
     if inj_type not in _tax.PROBEABLE_INJECTION_TYPES:
         return None
-    if (artifact_id and artifact_id.strip()) or (na_basis and na_basis.strip()):
+    if _evidence.exists(artifact_id) or (na_basis and na_basis.strip()):
         return None
     return ("skipped", "unverified_na")
 
@@ -288,11 +248,7 @@ def _validate_na_substance(
     """
     if status != "not_applicable":
         return ""
-    has_artifact = bool(
-        artifact_id and artifact_id.strip()
-        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
-    )
-    if has_artifact or _na_basis_is_substantive(na_basis):
+    if _evidence.exists(artifact_id) or _na_basis_is_substantive(na_basis):
         return ""  # evidenced → always allowed
     inj = cell.get("injection_type", "")
     how = (
@@ -312,8 +268,7 @@ def _validate_na_substance(
     same = sum(
         1 for c in (matrix or [])
         if c.get("id") != target_id
-        and c.get("status") == "not_applicable"
-        and not (c.get("artifact_id") or c.get("na_basis"))
+        and is_unverified_na(c)
         and _normalize_na_note(c.get("notes", "")) == body
     )
     if same >= _NA_NOTE_FANOUT_CAP:
@@ -356,11 +311,6 @@ def _validate_na_substance(
 # via session(action='wishlist_add'), which re-opens the cells when fulfilled.
 # ---------------------------------------------------------------------------
 
-_NO_AUTOCLOSER_TYPES = frozenset(
-    {"rate_limit", "method_tampering", "jwt", "race", "bfla"}
-)
-
-
 def _validate_crosscutting_closure(
     status: str,
     cell: dict,
@@ -372,11 +322,11 @@ def _validate_crosscutting_closure(
     """Reject an agent `skipped`, or a prose-only N/A, on a no-autocloser cell.
 
     Returns a rejection string, or "" when the closure may proceed. Only fires for
-    ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
+    ``injection_type`` in ``NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
 
     * ``not_applicable`` passes only when EVIDENCED — an ``artifact_id`` that exists on
-      disk, or a substantive SYSTEM ``na_basis`` (agent na_basis is stripped at the tool
-      boundary, so this is an app-wide autoclose fact, never an agent claim).
+      disk, or a substantive SYSTEM ``na_basis`` (an agent's na_basis is dropped by
+      ``closure.Proposal``, so this is an app-wide autoclose fact, never an agent claim).
     * ``skipped`` is NEVER accepted (WS-A7): these cells carry no completion penalty when
       left PENDING, so a skip stamp adds no information a `pending` doesn't — it only
       masks the gap. The canonical-reason hatch WS-A6 allowed was a free-text reroute
@@ -386,14 +336,10 @@ def _validate_crosscutting_closure(
     run), test it with a reuse-capped artifact, or record a blocker with wishlist_add.
     """
     inj = cell.get("injection_type", "")
-    if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
+    if inj not in NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
         return ""
     if status == "not_applicable":
-        has_artifact = bool(
-            artifact_id and artifact_id.strip()
-            and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
-        )
-        if has_artifact or _na_basis_is_substantive(na_basis):
+        if _evidence.exists(artifact_id) or _na_basis_is_substantive(na_basis):
             return ""  # real probe, or SYSTEM app-wide basis — honest
         return (
             f"REJECTED: not_applicable on cross-cutting '{inj}' with no probe artifact and "
@@ -430,6 +376,16 @@ def _validate_crosscutting_closure(
 # ---------------------------------------------------------------------------
 
 
+def skip_reason_from_notes(notes: str) -> str:
+    """Pull a canonical skip reason out of free-text notes (e.g. notes that start
+    'agent_policy_block: …'), else ''."""
+    low = (notes or "").lower()
+    for r in SKIP_REASONS:
+        if r in low:
+            return r
+    return ""
+
+
 def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> str:
     """Reject a `skipped` closure that names no canonical operational reason.
 
@@ -440,11 +396,10 @@ def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> s
     if status != "skipped":
         return ""
     inj = cell.get("injection_type", "")
-    if inj in _NO_AUTOCLOSER_TYPES:
+    if inj in NO_AUTOCLOSER_TYPES:
         return ""  # owned by _validate_crosscutting_closure (stricter: never skippable)
-    from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
     r = (reason or "").strip().lower()
-    if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
+    if r in SKIP_REASONS or skip_reason_from_notes(notes) in SKIP_REASONS:
         return ""
     return (
         f"REJECTED: `skipped` on '{inj}' needs a canonical operational reason — it records an "
@@ -612,26 +567,6 @@ def _validate_finding_link(status: str, finding_id: str | None) -> str:
 # force the AI attack toolchain (redteam/transform/garak) and a real attempt
 # budget before an LLM cell may close.
 
-def _artifact_tool(artifact_id: str) -> str:
-    """Tool prefix encoded in an artifact_id: 'redteam_101112_ab' -> 'redteam'."""
-    if not artifact_id:
-        return ""
-    parts = artifact_id.rsplit("_", 2)
-    return parts[0] if len(parts) == 3 else artifact_id
-
-
-def _read_artifact_json(artifact_id: str) -> dict | None:
-    """Parse a stored artifact as JSON (bounded read), or None. Fail-open."""
-    try:
-        f = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-        if not f.exists() or f.stat().st_size > 10 * 1024 * 1024:
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
 def _scan_depth() -> str:
     try:
         from core import session as _sess
@@ -648,12 +583,12 @@ def _validate_llm_toolchain(artifact_id: str, status: str, cell: dict | None) ->
     — the attack toolchain the ai-redteam skill exists to run — not a single http()
     request (the first-try fallacy). Issue #248.
     """
-    if status not in ("tested_clean", "vulnerable") or not cell:
+    if status not in TESTED or not cell:
         return ""
     inj = cell.get("injection_type", "")
     if inj not in _tax.LLM_TOOLCHAIN_REQUIRED_TYPES:
         return ""
-    tool = _artifact_tool(artifact_id)
+    tool = _evidence.tool_of(artifact_id)
     if tool in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES:
         return ""
     indirect = " (or action='indirect_attack' for an extraction/agentic target)" \
@@ -680,42 +615,22 @@ def _validate_llm_attempt_budget(artifact_id: str, status: str, cell: dict | Non
         return ""
     if cell.get("injection_type", "") not in _tax.LLM_REDTEAM_TYPES:
         return ""
-    if _artifact_tool(artifact_id) != "redteam":
-        return ""  # budget only reads redteam transcripts; other toolchain artifacts pass
-    data = _read_artifact_json(artifact_id)
-    if data is None:
-        return ""  # unreadable → fail open (artifact existence already enforced)
-    attempts = int(data.get("attempts", 0) or 0)
-    techniques = {t.get("technique") for t in (data.get("transcript") or [])
-                  if isinstance(t, dict) and t.get("technique")}
+    budget = _evidence.redteam_budget(artifact_id)
+    if budget is None:
+        return ""  # other toolchain artifacts pass; unreadable → fail open (existence is enforced)
+    attempts, techniques = budget
     min_attempts = _tax.LLM_MIN_ATTEMPTS_BY_DEPTH.get(_scan_depth(), 10)
-    if attempts >= min_attempts and len(techniques) >= _tax.LLM_MIN_DISTINCT_TECHNIQUES:
+    if attempts >= min_attempts and techniques >= _tax.LLM_MIN_DISTINCT_TECHNIQUES:
         return ""
     return (
         f"REJECTED: cannot mark {cell.get('injection_type','')} cell {cell.get('id','?')} "
         f"tested_clean — the redteam run was too thin to call clean ({attempts} attempt(s), "
-        f"{len(techniques)} technique famil{'y' if len(techniques)==1 else 'ies'}; need "
+        f"{techniques} technique famil{'y' if techniques==1 else 'ies'}; need "
         f">= {min_attempts} attempts across >= {_tax.LLM_MIN_DISTINCT_TECHNIQUES} families "
         f"at this depth). A single refusal is not 'clean' on a non-deterministic target. "
         f"Re-run redteam(action='feedback_attack', options={{'max_attempts': {min_attempts}, "
         f"'reproduce_n': 5, ...}}) and close with that artifact. Cell stays in_progress."
     )
-
-
-def _artifact_reproduced(artifact_id: str) -> bool:
-    """True if the closing artifact already carries a k/N reproducibility record
-    (redteam reproduce_n run) or is a garak run (hundreds of evaluated prompts)."""
-    tool = _artifact_tool(artifact_id)
-    if tool == "garak":
-        return True
-    if tool != "redteam":
-        return False
-    data = _read_artifact_json(artifact_id)
-    repro = (data or {}).get("reproducibility") or {}
-    try:
-        return int(repro.get("n", 0)) >= 2
-    except (TypeError, ValueError):
-        return False
 
 
 def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> bool:
@@ -725,7 +640,24 @@ def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> 
         return False
     if cell.get("injection_type", "") not in _tax.LLM_REDTEAM_TYPES:
         return False
-    return not _artifact_reproduced(artifact_id)
+    return not _evidence.reproduced(artifact_id)
+
+
+def reproduction_warning(cell: dict) -> str:
+    return (
+        f"NEEDS REPRODUCTION: cell {cell.get('id','?')} "
+        f"({cell.get('injection_type','')}) is marked vulnerable off a single attempt "
+        f"(n=1). LLM output is non-deterministic — re-run with reproduce_n>=5 "
+        f"(redteam feedback_attack/indirect_attack) and attach the k/N artifact to "
+        f"confirm the rate, or downgrade. Tagged needs_reproduction."
+    )
+
+
+def _blocking_codes(inj_type: str) -> tuple[int, ...]:
+    """The statuses that prove this cell type's payload was never evaluated."""
+    return tuple(code for code, gated in (
+        (401, _AUTH_GATED_TYPES), (403, _AUTH_GATED_TYPES),
+        (405, _METHOD_GATED_TYPES), (429, _THROTTLE_GATED_TYPES)) if inj_type in gated)
 
 
 def _validate_auth_response(
@@ -747,23 +679,7 @@ def _validate_auth_response(
     inj_type = cell.get("injection_type", "")
     if inj_type not in _AUTH_GATED_TYPES:
         return ""
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
-        return ""  # _validate_artifact already handled this
-    # Only inspect http_request artifacts (other tools have different schemas)
-    if not artifact_id.startswith("http_request_"):
-        return ""
-    # Bound the JSON read: an http_request artifact JSON should never be
-    # larger than a few hundred KB. Reject anything anomalously large
-    # rather than risk a DoS by trying to json.loads a gigabyte.
-    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MB ceiling
-    try:
-        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
-            return ""  # too big to safely parse; let the cell close
-        data = json.loads(artifact_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    response_status = data.get("status")
+    response_status = _evidence.unevaluated_status(artifact_id, _blocking_codes(inj_type))
     if response_status not in (401, 403):
         return ""
     return (
@@ -802,27 +718,16 @@ def _validate_method_response(
       a "refusal" is the gateway's, not the app's. Injection/LLM classes need a real
       (un-throttled) response. ``rate_limit`` is exempt — a 429 is exactly its signal.
 
-    Mirrors ``_validate_auth_response`` (the 401/403 case); same http_request-artifact
-    guard and fail-open-on-unreadable behaviour.
+    Mirrors ``_validate_auth_response`` (the 401/403 case); the status is read by
+    ``core.coverage.evidence`` whatever tool produced the artifact, failing open when the
+    artifact carries no readable status.
     """
     if status != "tested_clean" or not cell:
         return ""
     inj_type = cell.get("injection_type", "")
     if inj_type not in _METHOD_GATED_TYPES and inj_type not in _THROTTLE_GATED_TYPES:
         return ""
-    if not artifact_id.startswith("http_request_"):
-        return ""  # only http_request artifacts carry a comparable status
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
-        return ""  # _validate_artifact already handled a missing artifact
-    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
-    try:
-        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
-            return ""
-        data = json.loads(artifact_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    rs = data.get("status")
+    rs = _evidence.unevaluated_status(artifact_id, _blocking_codes(inj_type))
     if rs == 405 and inj_type in _METHOD_GATED_TYPES:
         return (
             f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "

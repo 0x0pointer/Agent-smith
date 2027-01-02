@@ -4,7 +4,7 @@ Shared MCP application state
 Single source of truth for the FastMCP instance and the helpers that
 every tool module needs.  Import from here; never create a second instance.
 
-  from mcp_server._app import mcp, _run, _clip, _record, _session_tools_called
+  from mcp_server._app import mcp, _run, _clip, _record
 """
 from __future__ import annotations
 
@@ -55,15 +55,12 @@ except BaseException:
     traceback.print_exc(file=sys.stderr)
     raise
 
-# ── Session tool-call tracking (reset on start_scan) ─────────────────────────
-
-_session_tools_called: set[str] = set()
+# ── Tool-call tracking ────────────────────────────────────────────────────────
 
 
 def _record(tool_name: str, target: str = "") -> None:
-    _session_tools_called.add(tool_name)
-    # ``target`` (PR-C, optional) is forwarded only to the advisory surface-coverage
-    # ledger (per-instance covered-attribution); it has no effect on the gate flags.
+    # core.session holds the one record of which tools this scan has called. ``target`` (optional)
+    # only feeds the advisory surface-coverage ledger; it has no effect on the gate flags.
     scan_session.add_tool_called(tool_name, target)
     # Control-plane progress heartbeat (multi-run only): mark a tool as in-flight so
     # the supervisor does not mistake a long-running single tool (e.g. the 40-min
@@ -73,30 +70,6 @@ def _record(tool_name: str, target: str = "") -> None:
         run_heartbeat.beat("tool_start", tool_name)
     except Exception:
         pass
-
-
-def _rehydrate_tools() -> None:
-    """Repopulate _session_tools_called from session.json after an MCP process restart.
-
-    Without this, all in-memory tool tracking is lost on restart and completion
-    gates (httpx→spider, coverage matrix checks) would incorrectly report that
-    no web tools were run, even for an active scan.
-    """
-    import json as _json
-    import os as _os
-    _session_file = _os.path.join(_os.path.dirname(_os.path.dirname(__file__)), "session.json")
-    try:
-        if not _os.path.isfile(_session_file):
-            return
-        data = _json.loads(open(_session_file).read())
-        if data.get("status") == "running":
-            for tool in data.get("tools_called", []):
-                _session_tools_called.add(tool)
-    except Exception:
-        pass  # silently ignore — fresh set is safe
-
-
-_rehydrate_tools()
 
 
 # ── Parameter coercion ────────────────────────────────────────────────────
@@ -123,22 +96,6 @@ def _ensure_dict(value):
     return value
 
 
-# ── QA alert injection ────────────────────────────────────────────────────────
-
-_QA_STATE_FILE = os.path.join(os.path.dirname(os.path.dirname(__file__)), "qa_state.json")
-_last_qa_shown_ts: str = ""   # ISO timestamp of last alert batch shown to Smith
-
-
-def _inject_qa_alerts(result: str) -> str:
-    """
-    DEPRECATED: QA alert injection now happens inside scan_engine.wrap() where
-    alerts are placed into the structured envelope (warnings[] + summary) rather
-    than appended as plaintext. This function is kept for import compatibility
-    only and is a no-op pass-through.
-    """
-    return result  # no-op — logic lives in scan_engine/envelope.py _inject_qa_alerts_into_envelope()
-
-
 # ── Output clipping ───────────────────────────────────────────────────────────
 
 def _clip(text: str, limit: int = 8_000) -> str:
@@ -157,12 +114,6 @@ def _clip(text: str, limit: int = 8_000) -> str:
 
 
 # ── Docker tool runner ────────────────────────────────────────────────────────
-
-async def _append_quick_log(name: str, kwargs: dict, result: str, elapsed: float) -> None:
-    """DEPRECATED: Quick log now fires inside scan_engine.wrap() via _quick_log_tool().
-    Kept as no-op for import compatibility only."""
-    pass
-
 
 def _forward_env(tool) -> dict | None:
     """Build the tool subprocess's env from the tool's forward_env specs.
@@ -326,8 +277,8 @@ async def _run(name: str, **kwargs) -> str:
 
         # QA alerts and quick_log are now handled inside scan_engine.wrap(),
         # which every tool handler calls after _run() returns raw output.
-        # Do NOT re-add _inject_qa_alerts or _append_quick_log here — that
-        # would pollute artifacts with QA text and double-log to quick_log.
+        # Do NOT add QA-alert injection or quick_log writes here — that would
+        # pollute artifacts with QA text and double-log to quick_log.
 
         return result
 

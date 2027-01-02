@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import core.api_server as _api
 import core.api_server.smith as _smith
+from core.coverage.health import is_addressed, is_outstanding
 
-from ._common import _log, _WATCHDOG_MAX_NO_PROGRESS
+from ._common import local_scan, _log, _WATCHDOG_MAX_NO_PROGRESS
 
 
 def _scan_progress_snapshot() -> tuple:
@@ -41,7 +42,7 @@ def _scan_progress_snapshot() -> tuple:
     try:
         cov = json.loads(_api._COVERAGE_FILE.read_text())
         addressed = sum(1 for c in cov.get("matrix", [])
-                        if c.get("status") in ("tested_clean", "vulnerable", "not_applicable"))
+                        if is_addressed(c))
     except Exception:
         pass
     return (findings, addressed, chains)
@@ -60,7 +61,7 @@ def _watchdog_should_escalate_no_progress() -> bool:
 
 
 def _pending_cell_count() -> int:
-    """Number of coverage cells still OPEN to autonomous testing (pending / in_progress).
+    """Number of coverage open cells that autonomous testing can actually close.
 
     >0 means a no-progress respawn run is self-resolvable work, not a dead end that
     needs the operator. Fail-soft: any read error returns 0, which falls back to the
@@ -73,7 +74,7 @@ def _pending_cell_count() -> int:
     except Exception:
         return 0
     return sum(1 for c in cov.get("matrix", [])
-               if c.get("status") in ("pending", "in_progress"))
+               if is_outstanding(c))
 
 
 def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:
@@ -207,6 +208,10 @@ def _escalate_no_progress_hir() -> None:
             "stuck mid-test. Decide how to close it out."
         )
         tried = [f"{n} consecutive respawns with no progress and no pending cells to test"]
+        from core.session.completion import last_blocked_by
+        blocked_by = last_blocked_by(local_scan())
+        if blocked_by:
+            tried.append(f"the last attempt to finish was blocked by: {'; '.join(blocked_by[:5])}")
         options = [
             "COMPLETE: accept the current findings + documented coverage gaps and finish",
             "GUIDE: point to untested surface (endpoints/findings to focus on) and resume",
@@ -215,8 +220,12 @@ def _escalate_no_progress_hir() -> None:
         ]
     try:
         from core import session as scan_session
+        from core.session.completion import hir_options
+        # C3b: stored == displayed em-dash options — the dashboard derives the choice from the
+        # text before the em-dash, so a colon option's ACCEPT_PARTIAL / COMPLETE never ended it.
         scan_session.trigger_intervention(
-            code="HIR_NO_PROGRESS", situation=situation, tried=tried, options=options,
+            code="HIR_NO_PROGRESS", situation=situation, tried=tried,
+            options=list(hir_options(options)),
         )
     except Exception:
         _log.exception("no-progress HIR escalation failed")

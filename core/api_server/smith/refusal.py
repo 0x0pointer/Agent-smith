@@ -40,7 +40,7 @@ import pathlib
 import core.api_server as _api
 import core.api_server.smith as _smith
 
-from ._common import _log
+from ._common import local_scan, _log
 
 
 def _int_env(name: str, default: int) -> int:
@@ -377,7 +377,7 @@ async def _refusal_monitor_tick(now: float) -> None:
     (dedup by transcript size so a persistent wedge alerts once) and hands off to
     _handle_refusal. Resets the consecutive-refusal streak whenever the scan is no
     longer wedged (recovered)."""
-    session_data = _api._read_json(_api._SESSION_FILE) or {}
+    session_data = local_scan()
     if session_data.get("status") != "running":
         _smith._refusal_consecutive = 0
         return

@@ -124,16 +124,6 @@ def _check_chain_correlation(findings_data: dict) -> dict | None:
     }
 
 
-def _chain_finding_ids(chain: dict) -> set:
-    """All finding ids referenced by a recorded chain's steps."""
-    ids: set = set()
-    for s in chain.get("steps", []) or []:
-        if isinstance(s, dict):
-            ids.add(s.get("from_finding_id", ""))
-            ids.add(s.get("to_finding_id", ""))
-    return ids
-
-
 def _check_composition_obligation(findings_data: dict) -> dict | None:
     """OBLIGATE layer: a provable-but-UNATTEMPTED cross-finding bridge — finding B
     PROVIDES the primitive finding A is blocked on (REQUIRES) — must be attempted
@@ -143,27 +133,12 @@ def _check_composition_obligation(findings_data: dict) -> dict | None:
     pair (artifact-gated) OR a done/dismissed escalation lead on the blocked finding
     (documented dead-end). It NEVER requires the primitive to actually be produced, so
     it can't become an unsatisfiable stall; and the completion block rides the existing
-    profile-gated _qa_blockers (advisory on medium/small)."""
+    QA BLOCKER completion row (core.session.completion_gates.qa_rows)."""
     try:
-        from core.graph import build_graph, candidate_chains
-        bridges = [c for c in candidate_chains(build_graph()) if c.get("kind") == "primitive_unblock"]
+        from core.session.phases import bridge_items
+        unattempted = [b for b in bridge_items(findings_data) if b.get("kind") == "primitive_unblock"]
     except Exception:
         return None
-    if not bridges:
-        return None
-    findings = {f.get("id"): f for f in findings_data.get("findings", [])}
-    chains = findings_data.get("chains", []) or []
-
-    def _covered(pid: str, bid: str) -> bool:
-        return any(pid in ids and bid in ids for ids in (_chain_finding_ids(c) for c in chains))
-
-    def _dismissed(fid: str) -> bool:
-        leads = (findings.get(fid, {}) or {}).get("escalation_leads") or []
-        return any(isinstance(l, dict) and l.get("status") in ("done", "dismissed") for l in leads)
-
-    unattempted = [b for b in bridges
-                   if not _covered(b.get("provider_id", ""), b.get("blocked_id", ""))
-                   and not _dismissed(b.get("blocked_id", ""))]
     if not unattempted:
         return None
     top = unattempted[0]
@@ -180,8 +155,17 @@ def _check_composition_obligation(findings_data: dict) -> dict | None:
             ),
             priority="high", skill=None, trigger="COMPOSITION_UNATTEMPTED",
         )
+    # C5: the bridges this alert is about, as readiness bridge_open keys + the blocked finding
+    # ids — completion blocks on it only while one of them is still an open (non-phantom) bridge.
+    try:
+        from core.session.readiness import bridge_key
+        refs = [bridge_key(b) for b in unattempted]
+    except Exception:
+        refs = []
+    refs += [str(b.get("blocked_id", "")) for b in unattempted if b.get("blocked_id")]
     return {
         "code": "COMPOSITION_UNATTEMPTED", "urgency": "high", "blocking": True,
+        "refs": list(dict.fromkeys(refs))[:50],
         "message": (
             f"{len(unattempted)} provable cross-finding bridge(s) unattempted — e.g. finding "
             f"'{top.get('provider_id')}' provides {top.get('primitive')} for '{top.get('blocked_id')}'. "

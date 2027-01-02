@@ -4,14 +4,18 @@ Shared state, constants, and the Envelope dataclass for the envelope package.
 from __future__ import annotations
 
 import json
-import pathlib
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent.parent
-_QA_STATE_FILE      = _REPO_ROOT / "qa_state.json"
-_STEERING_FILE      = _REPO_ROOT / "steering_queue.json"
-_RECOVERY_SNAP_FILE = _REPO_ROOT / "recovery_latest.json"
+from core import paths as _paths
+
+# Runtime state lives under core.paths.RUNTIME_ROOT (follows SMITH_WORKDIR), the
+# same place core.qa_agent / core.steering write it — so a control-plane worker
+# reads its own QA/steering state, never the local scan's repo-root files.
+_RUNTIME_ROOT       = _paths.RUNTIME_ROOT
+_QA_STATE_FILE      = _paths.QA_STATE_FILE
+_STEERING_FILE      = _paths.STEERING_FILE
+_RECOVERY_SNAP_FILE = _paths.RECOVERY_SNAP_FILE
 _last_qa_shown_ts: str = ""  # ISO timestamp of last alert batch shown to the model
 
 # Content-based dedup for QA alerts. Maps (code, message) → ISO timestamp last shown.

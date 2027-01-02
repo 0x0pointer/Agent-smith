@@ -17,6 +17,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from core.session import host_reach
 import core.session as session
 from core.session import surface_ledger as ledger
 
@@ -65,6 +66,22 @@ def test_untracked_skill_is_ignored(monkeypatch):
     ledger.record_discovered("pentester", "/anything")   # not a re-triggerable skill
     assert "pentester" not in ledger.snapshot()
     assert ledger.pending("pentester") == []
+
+
+def test_attribute_covered_skips_deep_pivot_host_unit(monkeypatch):
+    """A promoted internal host must NOT be credited covered just because a tool fired against it
+    while a host-unit skill (network-assess) was active — deep-pivot host coverage is gated on a
+    GENUINE reach (host_reach.credit). Without this, Phase A false-saturates with hosts that
+    were only NAMED by a (direct, timed-out) scan, draining the deep-pivot obligation unscanned."""
+    host = "postgres-svc.vuln-bank-db.svc.cluster.local"
+    monkeypatch.setattr(session, "_current", _running(skill="network-assess"))
+    ledger.record_discovered("network-assess", host)
+    # a tool firing against the host while network-assess is active must NOT cover it
+    ledger.attribute_covered("nmap", host)
+    assert host in host_reach.pending()
+    # only a genuine reach (host_reach.credit) clears the deep-pivot obligation
+    host_reach.credit({host: "reached"})
+    assert host not in host_reach.pending()
 
 
 def test_no_session_is_safe(monkeypatch):
@@ -131,6 +148,23 @@ async def test_discovered_from_cve_finding(monkeypatch, findings_file):
 # ── 3. covered-attribution via add_tool_called (the gates.py hook) ───────────────
 
 def test_covered_attribution_exact_match(monkeypatch):
+    """Non-host units are covered by the exact-match tool-attribution path."""
+    monkeypatch.setattr(session, "_current", _running(
+        skill="ai-redteam",
+        skill_history=[{"skill": "ai-redteam", "worked": False}],
+        surface_coverage={"ai-redteam": {
+            "unit": "ai_endpoint", "discovered": ["/a/chat", "/b/chat"], "covered": []}},
+    ))
+
+    session.add_tool_called("redteam", "http://t.example/a/chat")
+
+    assert "/a/chat" not in ledger.pending("ai-redteam")   # covered
+    assert "/b/chat" in ledger.pending("ai-redteam")       # untouched
+
+
+def test_host_unit_tool_firing_is_reach_gated(monkeypatch):
+    """A HOST-unit (deep-pivot) skill is NOT covered by a tool merely firing against the host —
+    host coverage is reach-gated (host_reach.credit), so Phase A can't false-saturate."""
     monkeypatch.setattr(session, "_current", _running(
         skill="post-exploit",
         skill_history=[{"skill": "post-exploit", "worked": False}],
@@ -140,8 +174,8 @@ def test_covered_attribution_exact_match(monkeypatch):
 
     session.add_tool_called("nmap", "10.0.0.7")
 
-    assert "10.0.0.7" not in ledger.pending("post-exploit")   # covered
-    assert "10.0.0.8" in ledger.pending("post-exploit")       # untouched
+    assert "10.0.0.7" in ledger.pending("post-exploit")   # NOT covered by a tool firing
+    assert "10.0.0.8" in ledger.pending("post-exploit")
 
 
 def test_covered_attribution_url_path_for_ai(monkeypatch):
@@ -225,21 +259,20 @@ def test_record_skipped_surfaces(monkeypatch):
     assert session._current["skipped_surfaces"] == snap
 
 
-def test_cover_directive_and_bounded_nudge(monkeypatch):
-    """The active cover directive names only the UNcovered instances, and the nudge is
-    BOUNDED by the pending fingerprint: the same gap won't re-nudge, so it can't stall."""
+def test_pending_fingerprint_bounds_the_nudge(monkeypatch):
+    """The nudge is BOUNDED by the pending fingerprint (persisted as
+    Counters.surface_fingerprint): it is stable while the same gap stays open, so the same gap
+    won't re-nudge and can't stall, and it empties once the gap closes. (S12: the prescriptive
+    cover_directive / nudge_needed / mark_nudged helpers are gone — the nudge text is
+    completion_render's, the bound is the doc-held counter.)"""
     monkeypatch.setattr(session, "_current", _running(surface_coverage={
         "ai-redteam": {"unit": "ai_endpoint", "discovered": ["/chat", "/tutor"], "covered": ["/chat"]}}))
-    assert ledger.nudge_needed() is True
-    d = ledger.cover_directive()
-    assert "/ai-redteam" in d          # names the skill to re-run
-    assert "/tutor" in d               # the uncovered instance
-    assert "/chat" not in d            # the covered one is not listed
-    ledger.mark_nudged()
-    assert ledger.nudge_needed() is False             # same gap already nudged → no re-nudge
-    ledger.record_covered("ai-redteam", "/tutor")     # cover it → gap closes
+    fp = ledger.pending_fingerprint()
+    assert fp and ledger.pending_fingerprint() == fp      # same gap → same bound
+    assert [i["pending"] for i in ledger.pending_overview()] == [["/tutor"]]
+    ledger.record_covered("ai-redteam", "/tutor")         # cover it → gap closes
     assert ledger.pending("ai-redteam") == []
-    assert ledger.nudge_needed() is False             # nothing uncovered
+    assert ledger.pending_fingerprint() == ""             # nothing uncovered
 
 
 def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
@@ -247,27 +280,27 @@ def test_complete_nudges_once_then_proceeds(monkeypatch, findings_file):
     with an active cover-directive (naming the exact re-run) AND records skipped_surfaces;
     the SECOND complete() on the SAME (already-nudged) gap proceeds — bounded so it can
     never stall the way an unbounded hard gate would."""
-    import mcp_server.session_tools as st
     from mcp_server.session_tools.complete import _do_complete
 
     monkeypatch.setattr(session, "_current", _running(
         depth="standard",
         surface_coverage={"ai-redteam": {
             "unit": "ai_endpoint", "discovered": ["/chat"], "covered": []}},
-        complete_attempts=0, analysis_passes=0,
     ))
-    monkeypatch.setattr(st, "_collect_completion_blockers", lambda data, effective: [])
-    st._complete_attempts = 0
-    st._analysis_passes = 0
-    st._last_blocker_count = None
+    from core.session import completion as C
+    monkeypatch.setattr(C, "collect", lambda inp: C.Collected())
 
     # 1st attempt: the bounded cover-before-complete nudge fires + skipped is recorded.
     r1 = _do_complete()
     assert isinstance(r1, str)
     assert "COVER UNCOVERED SURFACE" in r1   # the bounded nudge fired
-    assert "/ai-redteam" in r1               # names the skill
-    assert "/chat" in r1                     # names the uncovered instance
+    assert "skill: ai-redteam" in r1                 # names the skill (C4: a fact, not a re-run)
+    assert "<<UNTRUSTED>>/chat<<END>>" in r1         # names the uncovered instance, fenced
     assert session._current["skipped_surfaces"]["ai-redteam"]["pending"] == ["/chat"]
+
+    # The bound is persisted in the doc-held counters only (S12: no legacy surface_nudged mirror).
+    fp = session._current["completion"]["surface_fingerprint"]
+    assert fp and "surface_nudged" not in session._current
 
     # 2nd attempt: SAME gap already nudged → no re-nudge → proceeds (never refuses).
     r2 = _do_complete()
@@ -303,6 +336,7 @@ def test_api_skill_usage_shape(tmp_path, monkeypatch):
         "unit": "ai_endpoint",
         "discovered": ["/a", "/b"],
         "covered": ["/a"],
+        "unreachable": [],
         "pending": ["/b"],
     }
     # A non-re-triggerable skill still reports its invocation count, with empty surface.
@@ -384,11 +418,11 @@ def test_host_covered_and_unreachable_are_mutually_exclusive(monkeypatch):
         ledger.record_discovered(sk, "10.1.1.1", "host")
     sc = session._current["surface_coverage"]
 
-    ledger.record_host_scanned("10.1.1.1", reached=False)          # unreachable first…
+    host_reach.credit({"10.1.1.1": "dead_end"})          # unreachable first…
     for sk in ("network-assess", "post-exploit"):
         assert "10.1.1.1" in sc[sk]["unreachable"] and "10.1.1.1" not in sc[sk].get("covered", [])
 
-    ledger.record_host_scanned("10.1.1.1", reached=True)           # …then a route appears
+    host_reach.credit({"10.1.1.1": "reached"})           # …then a route appears
     # network-assess: recon reached it → covered, not unreachable
     assert "10.1.1.1" in sc["network-assess"]["covered"]
     assert "10.1.1.1" not in sc["network-assess"]["unreachable"]
@@ -396,7 +430,7 @@ def test_host_covered_and_unreachable_are_mutually_exclusive(monkeypatch):
     assert "10.1.1.1" not in sc["post-exploit"].get("covered", [])
     assert "10.1.1.1" not in sc["post-exploit"].get("unreachable", [])
 
-    ledger.record_host_scanned("10.1.1.1", reached=False)          # a later timeout must NOT downgrade
+    host_reach.credit({"10.1.1.1": "dead_end"})          # a later timeout must NOT downgrade
     assert "10.1.1.1" in sc["network-assess"]["covered"]
     assert "10.1.1.1" not in sc["network-assess"]["unreachable"]
-    assert ledger.host_scan_pending() == []                        # stays discharged
+    assert host_reach.pending() == []                        # stays discharged

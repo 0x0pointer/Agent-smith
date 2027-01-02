@@ -47,27 +47,12 @@ def _chain_mermaid(steps: list, titles: dict) -> str:
     return "\n".join(lines)
 
 
-def _proven_chain_fids() -> set:
-    """The finding-ids already worked into a FILED chain (bare, as candidate_chains emits them).
-    Fed to candidate_chains as `proven_fids` so the suggest panel DRAINS — a candidate whose
-    findings are all already chained is dropped, instead of every proposal coming back 'novel'
-    (the 467/467-novel no-op: candidate_chains was being called with no proven set)."""
-    out: set = set()
-    for ch in (findings_store._load().get("chains", []) or []):
-        for s in (ch.get("steps") or []):
-            if isinstance(s, dict):
-                for fid in (s.get("from_finding_id"), s.get("to_finding_id")):
-                    if fid:
-                        out.add(fid)
-    return out
-
-
 def _suggest_chains() -> str:
     """Surface graph-derived candidate kill-chains (AR-B3). Fenced target text."""
-    from core.graph import build_graph, candidate_chains
+    from core.session.phases import proposable_chains
     from core.prompt_fence import fence as _fence
     try:
-        props = candidate_chains(build_graph(), _proven_chain_fids())
+        props = proposable_chains(findings_store._load())
     except Exception as exc:  # fail-soft — never break on a graph error
         return f"Chain suggestion unavailable: {exc}"
     if not props:

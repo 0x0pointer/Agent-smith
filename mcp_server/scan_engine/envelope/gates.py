@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 
+from core.run_status import FINISHED
 from mcp_server.scan_engine.envelope._common import _log
 
 
@@ -21,7 +22,8 @@ def _check_scan_gate(tool: str) -> str | None:
     try:
         from core import session as _sess
         iv = _sess.get_intervention()
-        if iv:
+        # A prompt left open when the scan ended no longer pauses anything.
+        if iv and (_sess.get() or {}).get("status") not in FINISHED:
             # Operator-attended control-plane run: the operator answers on the dashboard and
             # the worker must NOT resume itself (that would steal the decision + defeat the
             # pause). Benchmark/autonomous runs have no operator, so self-resume stays offered.
@@ -49,9 +51,7 @@ def _check_scan_gate(tool: str) -> str | None:
         from core import session as _sess
         current = _sess.get() or {}
         scan_status = current.get("status", "")
-        if scan_status in (
-            "complete", "incomplete_with_unresolved_blockers", "limit_reached",
-        ) and not current.get("triage_requested"):
+        if scan_status in FINISHED and not current.get("triage_requested"):
             # A terminal scan normally blocks every tool but session(). The one
             # exception is an operator-triggered TRIAGE pass on a stopped scan:
             # while triage_requested is set, Smith must be able to call report()

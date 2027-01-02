@@ -7,7 +7,9 @@ paths (_PIDFILE/_LOGFILE/_BRIDGE_DIR) are redirected to tmp_path per test.
 """
 from __future__ import annotations
 
+import io
 import subprocess
+import types
 
 import pytest
 
@@ -97,11 +99,42 @@ def test_log_tail_absent(paths):
     assert vb._log_tail() == ""
 
 
-def test_health_none_on_error(paths, monkeypatch):
-    def _boom(*a, **k):
-        raise OSError("refused")
-    monkeypatch.setattr(vb.urllib.request, "urlopen", _boom)
-    assert vb._health(8080) is None
+# ── talking to the bridge ────────────────────────────────────────────────────
+
+class _Answer(io.BytesIO):
+    """What urlopen returns; BytesIO is already a context manager."""
+
+
+@pytest.fixture
+def wire(paths, monkeypatch):
+    """The last request that went out; set ``answer`` to bytes or an exception."""
+    sent = types.SimpleNamespace(answer=b'{"ok": true}')
+
+    def urlopen(request, timeout):
+        sent.request, sent.timeout = request, timeout
+        if isinstance(sent.answer, Exception):
+            raise sent.answer
+        return _Answer(sent.answer)
+    monkeypatch.setattr(vb.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(vb, "_CONTROL_TOKEN", paths / ".control_token")
+    return sent
+
+
+def test_a_control_request_carries_the_token_and_the_call(wire, paths):
+    (paths / ".control_token").write_text("secret\n")
+    assert vb.adjudicate("CA1", whisper=True) == {"ok": True}
+    assert wire.request.full_url == "http://127.0.0.1:8080/adjudicate"
+    assert wire.request.get_method() == "POST" and wire.request.data == b"CallSid=CA1&source=whisper"
+    assert wire.request.get_header("X-bridge-token") == "secret"
+
+
+@pytest.mark.parametrize("answer", [OSError("refused"), TimeoutError(), b"<html>", b"\xff"])
+def test_any_failure_is_a_bridge_error(wire, answer):
+    wire.answer = answer
+    with pytest.raises(vb.BridgeError):
+        vb.hang_up("CA1")
+    assert vb.health() is None
+    assert vb.reachable() == {"running": False, "port": 8080}
 
 
 # ── status() ─────────────────────────────────────────────────────────────────
@@ -125,8 +158,7 @@ def test_status_stale_pidfile_cleared(paths, monkeypatch):
 def test_status_running_with_health(paths, monkeypatch):
     vb._PIDFILE.write_text("321")
     monkeypatch.setattr(vb, "_alive", lambda pid: True)
-    monkeypatch.setattr(vb, "_health", lambda port: {
-        "backend": "api", "llm_attacker": True, "attacker_model": "claude-x"})
+    monkeypatch.setattr(vb, "health", lambda: {"backend": "api", "llm_active": True, "model": "claude-x"})
     out = vb.status()
     assert out["running"] is True
     assert out["pid"] == 321
@@ -170,11 +202,25 @@ def test_start_success(paths, monkeypatch):
     monkeypatch.setattr(vb.subprocess, "Popen", lambda *a, **k: _FakeProc(poll_result=None))
     monkeypatch.setattr(vb.time, "sleep", lambda s: None)
     monkeypatch.setattr(vb, "_alive", lambda pid: True)
-    monkeypatch.setattr(vb, "_health", lambda port: None)
+    monkeypatch.setattr(vb, "health", lambda: None)
     out = vb.start()
     assert out["message"] == "started"
     assert out["running"] is True
     assert vb._PIDFILE.read_text().strip() == "555"
+
+
+def test_start_leaves_the_attack_settings_to_the_env_file(paths, monkeypatch):
+    """The dashboard's own copy can be older than .env: a cleared field would come back."""
+    _fake_uvicorn(paths)
+    spawned = {}
+    monkeypatch.setattr(vb.subprocess, "Popen", lambda *a, **k: spawned.update(k) or _FakeProc())
+    monkeypatch.setattr(vb.time, "sleep", lambda s: None)
+    monkeypatch.setattr(vb, "_alive", lambda pid: True)
+    monkeypatch.setattr(vb, "health", lambda: None)
+    monkeypatch.setenv("VOICE_ATTACKER_MODEL", "old")
+    monkeypatch.setenv("TWILIO_AUTH_TOKEN", "t")
+    vb.start()
+    assert "VOICE_ATTACKER_MODEL" not in spawned["env"] and spawned["env"]["TWILIO_AUTH_TOKEN"] == "t"
 
 
 def test_start_immediate_crash(paths, monkeypatch):

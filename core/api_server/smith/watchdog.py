@@ -14,7 +14,7 @@ import asyncio
 import core.api_server as _api
 import core.api_server.smith as _smith
 
-from ._common import _log, _SMITH_IDLE_SECONDS, _SMITH_STALL_SECONDS
+from ._common import local_scan, _log, _SMITH_IDLE_SECONDS, _SMITH_STALL_SECONDS
 from . import idle as _idle
 
 
@@ -89,7 +89,7 @@ def _per_scan_cap_blocks(now: float) -> bool:
     progress). Without this, a healthy long scan that legitimately respawns 8+ times and keeps
     finding things is wrongly suppressed and stalls (the "my deep scan died at 8 respawns" bug).
     """
-    sid = str((_api._read_json(_api._SESSION_FILE) or {}).get("id") or "")
+    sid = str(local_scan().get("id") or "")
     if sid and sid != _smith._watchdog_scan_key:
         _smith._watchdog_scan_key = sid      # new scan → reset the cumulative count
         _smith._watchdog_scan_restarts = 0
@@ -277,7 +277,7 @@ async def _watchdog_tick(now: float) -> None:
     dedup code so the 30-min BaseNotifier cooldown prevents spam — one
     alert per condition per window, not one per watchdog tick.
     """
-    session_data = _api._read_json(_api._SESSION_FILE)
+    session_data = local_scan()
     if session_data.get("status") != "running":
         _idle.clear_idle()          # an ended scan is not "idle"
         return

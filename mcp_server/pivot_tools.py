@@ -12,27 +12,27 @@ the pure engine in ``mcp_server.pivot``. Three foothold classes:
   pivot(action="tunnel_down", ...)  — tear the tunnel down
   pivot(action="status",      ...)  — active proxy, reachability, pending internal hosts
 
-Every class probes THROUGH the target/foothold, so reach is credited to the surface ledger
-directly here (``record_host_scanned``) — the deep-pivot completion blocker drains as hosts
+Every class probes THROUGH the target/foothold, so reach is credited directly here
+(``host_reach.credit``) — the deep-pivot completion blocker drains as hosts
 are actually reached, exactly the gap the investigation found. depth=danger / benchmark only.
 """
 from __future__ import annotations
 
 import json
-import re
 
 from core import cost as cost_tracker
 from core import logger as log
+from core import netextract
 from core import session as scan_session
+from core.session import host_reach
 from mcp_server._app import mcp, _ensure_dict, _record
 from mcp_server import pivot as _engine
 from mcp_server.http_tools import http_probe
+from mcp_server.pivot.reach import probe_verdict, reach_verdicts
 
 _GATE_MSG = ("pivot() is deep-pivot only (depth=danger or scan_mode=benchmark). A normal scan "
              "raises a non-blocking wishlist 'scope' item for the operator to approve pivoting "
              "instead of auto-scanning hosts reached only through the perimeter.")
-
-_HOST_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,253})$")
 
 
 async def _http_sender(method="GET", url="", headers=None, body=None, timeout_s=20) -> dict:
@@ -58,35 +58,11 @@ def _store(result: dict, label: str = "pivot") -> None:
         pass
 
 
-def _is_dead_end(rec: dict) -> bool:
-    """A host probed through a working foothold that answered only with timeouts/filtered
-    (never open/refused/closed, and no template error) is a documented dead-end — credit it
-    so it stops blocking completion WITHOUT a false 'covered' claim."""
-    if rec.get("reached"):
-        return False
-    neg = rec.get("timeout") or rec.get("filtered")
-    err = rec.get("error")
-    return bool(neg) and not err
-
-
-def _credit_reach(results: dict) -> dict:
-    """Credit every probed host to the surface ledger: reached ⇒ network-assess covered
-    (flips ``pivot_reachable``, drains the blocker); dead-end ⇒ documented unreachable."""
-    credited = {"reached": [], "dead_end": []}
-    try:
-        from core.session import surface_ledger as _ledger
-        for host, rec in (results or {}).items():
-            if not isinstance(rec, dict):
-                continue
-            if rec.get("reached"):
-                _ledger.record_host_scanned(host, True)
-                credited["reached"].append(host)
-            elif _is_dead_end(rec):
-                _ledger.record_host_scanned(host, False)
-                credited["dead_end"].append(host)
-    except Exception:
-        pass
-    return credited
+def _credit_reach(verdicts: dict[str, str]) -> dict:
+    """Credit every probed host, and report what was credited."""
+    host_reach.credit(verdicts)
+    return {"reached": [h for h, v in verdicts.items() if v == host_reach.REACHED],
+            "dead_end": [h for h, v in verdicts.items() if v == host_reach.DEAD_END]}
 
 
 def _promote(blob: str) -> None:
@@ -100,11 +76,11 @@ def _promote(blob: str) -> None:
 
 
 def _collision_note(hosts) -> str | None:
-    hits = [h for h in (hosts or []) if _engine.host_in_collision_net(h)]
+    hits = [h for h in (hosts or []) if netextract.in_smith_network(h)]
     if not hits:
         return None
     return (f"NOTE: {', '.join(hits[:6])} sit in smith's own Docker ranges "
-            f"({', '.join(_engine.LOCAL_COLLISION_NETS)}). Through a foothold/tunnel they resolve "
+            f"({', '.join(netextract.SMITH_COLLISION_NETS)}). Through a foothold/tunnel they resolve "
             "on the REMOTE side (no self-collision); a DIRECT Kali scan of them would hit Kali's "
             "own neighbour — use pivot()/tunnel_scan, never a direct nmap.")
 
@@ -190,12 +166,7 @@ def _hosts_opt(opts: dict) -> list:
     if isinstance(hosts, str):
         hosts = [h.strip() for h in hosts.replace(",", " ").split() if h.strip()]
     if not hosts:
-        # Default to the internal hosts already promoted into the ledger (host_scan_pending).
-        try:
-            from core.session import surface_ledger as _ledger
-            hosts = list(_ledger.host_scan_pending())
-        except Exception:
-            hosts = []
+        hosts = host_reach.pending()     # default: the promoted hosts still owed a scan
     if not hosts:
         raise ValueError("no hosts given and none pending in the surface ledger — pass hosts=[...]")
     return hosts
@@ -209,7 +180,8 @@ async def _do_blind_recon(opts: dict) -> dict:
                                     timeout_s=int(opts.get("timeout_s", 60)),
                                     per_timeout=int(opts.get("per_timeout", 2)))
     _promote(res["exec"].get("stdout", "") + " " + " ".join(hosts))
-    res["credited"] = _credit_reach(res.get("results", {}))
+    res["credited"] = _credit_reach(
+        {h: probe_verdict(r) for h, r in res.get("results", {}).items()})
     note = _collision_note(hosts)
     if note:
         res["note"] = note
@@ -226,7 +198,8 @@ async def _do_ssrf_scan(opts: dict) -> dict:
                                   timeout_s=int(opts.get("timeout_s", 15)),
                                   baseline_hostport=baseline_hostport)
     _promote(" ".join(hosts))
-    res["credited"] = _credit_reach(res.get("results", {}))
+    res["credited"] = _credit_reach(
+        {h: probe_verdict(r) for h, r in res.get("results", {}).items()})
     note = _collision_note(hosts)
     if note:
         res["note"] = note
@@ -262,36 +235,19 @@ async def _do_tunnel_scan(opts: dict) -> dict:
     hosts = _hosts_opt(opts)
     ports = opts.get("ports") or list(_engine.DEFAULT_INTERNAL_PORTS)
     port_spec = ",".join(str(int(p)) for p in ports if 0 < int(p) < 65536)
-    host_spec = " ".join(h for h in hosts if _HOST_RE.match(str(h).strip()))
+    host_spec = " ".join(h for h in hosts if netextract.valid_host(h))
     # nmap over SOCKS MUST be a TCP connect scan (-sT); -Pn skips ICMP (blocked over proxy).
     cmd = f"nmap -sT -Pn -n -p {port_spec} {host_spec}"
     from tools import kali_runner
     out = await kali_runner.exec_command(cmd, timeout=int(opts.get("timeout_s", 300)), proxy=proxy)
     _promote(out or "")
-    results = _parse_nmap_reach(out or "", hosts)
+    # proxied: over SOCKS a "closed" port is the proxy's own refusal, not an answer from the host.
+    results = reach_verdicts(out or "", hosts, proxied=True)
     credited = _credit_reach(results)
     res = {"proxy": proxy, "command": cmd, "results": results, "credited": credited,
            "output": (out or "")[:8000]}
     _store(res, "pivot_tunnel_scan")
     return res
-
-
-def _parse_nmap_reach(out: str, hosts) -> dict:
-    """Per-host reach from nmap -sT output: a host with a scan report AND an open port (or an
-    explicit 'Host is up') was reached; a 'host seems down'/'0 hosts up' host is a dead-end."""
-    results = {}
-    low = (out or "").lower()
-    for h in hosts:
-        hl = str(h).lower()
-        reported = f"report for {hl}" in low
-        up = reported and ("tcp open" in low or "host is up" in low)
-        down = (hl in low and ("host seems down" in low or "0 hosts up" in low)
-                and "tcp open" not in low)
-        rec = {"open": [], "reached": bool(up)}
-        if not up and down:
-            rec["timeout"] = [1]  # affirmative negative evidence → dead-end via _is_dead_end
-        results[h] = rec
-    return results
 
 
 def _last_pivot_proxy() -> str | None:
@@ -305,13 +261,11 @@ def _last_pivot_proxy() -> str | None:
 
 def _do_status() -> dict:
     try:
-        from core import pivot as _pivot
-        from core.session import surface_ledger as _ledger
         cur = scan_session.get() or {}
-        pending = list(_ledger.host_scan_pending())
+        pending = host_reach.pending()
         return {
             "deep_pivot_enabled": True,
-            "pivot_reachable": _pivot.pivot_reachable(cur),
+            "pivot_reachable": host_reach.route_exists(cur),
             "active_proxy": _last_pivot_proxy(),
             "internal_hosts_pending": pending,
             "pending_count": len(pending),

@@ -7,7 +7,7 @@ network. Unlike ``core.session.gates`` (the skill-chaining completion gates that
 BLOCK ``session(complete)``), setup gates are **non-blocking**: an unsatisfied
 gate just leaves its dependent work in a clearly-marked skipped state and the
 scan still completes. They live under the distinct ``setup_gates`` key so the
-completion-blocker machinery (``pending_gates``/``_gate_blockers``) never touches
+completion-blocker machinery (``pending_gates`` / the GATE completion rows) never touches
 them.
 
 Lifecycle: open → elect (now|defer|skip) → check (run the readiness probe) →

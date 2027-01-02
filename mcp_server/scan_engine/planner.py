@@ -7,10 +7,12 @@ Also detects drift: duplicate tests, phase-inappropriate tools, skipped coverage
 """
 from __future__ import annotations
 
+import json
 import re
 
 from core import session as scan_session
-from core.coverage import get_matrix, select_next_batch
+from core.coverage import get_matrix, payloads, select_next_batch
+from core.coverage.health import CLOSED, is_outstanding
 from core.prompt_fence import fence as _fence
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,8}", re.I)
@@ -51,25 +53,13 @@ def _inject_pending_gates(required: list[str]) -> None:
     """
     try:
         from core import session as scan_session
-        pending_gates = scan_session.pending_gates()
-        if not pending_gates:
-            return
-        satisfied_skills = {
-            e["skill"] for e in (scan_session.get() or {}).get("skill_history", [])
-        }
-        for gate in pending_gates:
-            missing = [
-                s for s in gate.get("required_skills", [])
-                if s not in satisfied_skills
-            ]
-            if not missing:
-                continue
-            trigger = gate.get("trigger", "")
-            for skill in missing:
+        from core.session.readiness import owed_gates
+        for gate in owed_gates(scan_session.get() or {}):
+            for skill in gate["missing_skills"]:
                 required.insert(0, (
-                    f"CHAIN REQUIRED (before completion): /{skill} — gate '{gate['id']}' triggered by {_fence(trigger)}. "
+                    f"CHAIN REQUIRED (before completion): /{skill} — gate '{gate['gate_id']}' triggered by {_fence(gate['trigger'])}. "
                     f"Finish your current recon/mapping step first if you're mid-task, then chain it: "
-                    f"session(action='set_skill', options={{skill: '{skill}', reason: 'gate {gate['id']}'}}) then Skill('{skill}'). "
+                    f"session(action='set_skill', options={{skill: '{skill}', reason: 'gate {gate['gate_id']}'}}) then Skill('{skill}'). "
                     "Don't leave it unaddressed — this gate blocks completion."
                 ))
             # Inject at most one gate per response to avoid context flooding.
@@ -80,15 +70,11 @@ def _inject_pending_gates(required: list[str]) -> None:
 
 def _has_pending_directives() -> bool:
     """Return True if Smith already has an unacknowledged steering directive."""
-    import json
-    import pathlib
-    _steering = pathlib.Path(__file__).resolve().parent.parent.parent / "steering_queue.json"
     try:
-        data = json.loads(_steering.read_text()) if _steering.exists() else {}
-        return any(
-            d.get("status") in ("pending", "injected")
-            for d in data.get("directives", [])
-        )
+        # The queue scopes itself to this worker's run (a control-plane run's directives live
+        # in the DB), so another scan's directive never suppresses this one's planner output.
+        from core.steering import steering_queue
+        return bool(steering_queue.get_active())
     except Exception:
         return False
 
@@ -148,8 +134,6 @@ def compute_next(tool: str, state: dict) -> dict:
 
 _GRAPH_STEER_MAX = 3  # small-window budget: never flood the turn with graph steers
 
-# A tested_for cell in one of these states is no longer pending work.
-_STEER_ADDRESSED = {"tested_clean", "vulnerable", "not_applicable", "skipped"}
 
 
 def _graph_bridge_steer(g) -> list[str]:
@@ -157,13 +141,9 @@ def _graph_bridge_steer(g) -> list[str]:
     QA fires): a ready-made chain the model otherwise never self-assembles. Own
     fail-soft so a graph error here never costs the other steers."""
     try:
-        from core.graph import candidate_chains
-        try:
-            from mcp_server.report_tools.diagrams import _proven_chain_fids
-            proven = _proven_chain_fids()
-        except Exception:
-            proven = None
-        bridges = [c for c in candidate_chains(g, proven) if c.get("kind") == "primitive_unblock"]
+        from core import findings as _findings
+        from core.session.phases import proposable_chains
+        bridges = [c for c in proposable_chains(_findings._load(), g) if c.get("kind") == "primitive_unblock"]
         if not bridges:
             return []
         b = bridges[0]
@@ -194,7 +174,7 @@ def _graph_dataflow_steers(g) -> list[str]:
         from core.graph import model as m
 
         def _pending(n) -> bool:
-            return any(e.attrs.get("status") not in _STEER_ADDRESSED
+            return any(e.attrs.get("status") not in CLOSED
                        for e in g.out_edges(n.id, m.TESTED_FOR))
 
         def _pending_eps_under(host_id: str) -> list:
@@ -261,12 +241,14 @@ def _add_graph_steer(recommended: list[str]) -> None:
     deterministic graph query. Fail-soft + fenced (target-derived text); capped at
     _GRAPH_STEER_MAX per turn so a small context window isn't flooded."""
     try:
-        from core.graph import build_graph, next_targets, rank_findings
+        from core.graph import build_graph, next_targets
         g = build_graph()
         steers: list[str] = []
         steers += _graph_bridge_steer(g)        # Fix 2 — ready-made chain (top value)
         steers += _graph_dataflow_steers(g)     # Fix 1 — auth/cred/pivot dataflow
-        ranked = rank_findings(g)
+        from core import findings as _findings
+        from core.session.phases import findings_to_deepen
+        ranked = findings_to_deepen(_findings._load(), g)
         if ranked:
             top = ranked[0]
             steers.append(
@@ -309,7 +291,7 @@ def _add_testing_actions(required: list[str], recommended: list[str], target: st
         )
         return
 
-    if not any(c["status"] == "pending" for c in matrix):
+    if not any(is_outstanding(c) for c in matrix):
         recommended.append("All cells addressed — proceed to validation/reporting")
         return
 
@@ -367,57 +349,8 @@ def _add_testing_actions(required: list[str], recommended: list[str], target: st
     )
 
 
-def _resolve_url(target: str, path: str, param: str, param_type: str, payload: str) -> str:
-    """Build the test URL, handling path vs query params correctly."""
-    import re
-    if param_type == "path":
-        # Replace {id} or {param_name} in path with payload
-        resolved = re.sub(r'\{[^}]+\}', payload, path, count=1)
-        return f"{target}{resolved}"
-    if param == "_endpoint":
-        # Endpoint-level test (no specific param) — just use the URL
-        return f"{target}{path}"
-    # Query param
-    return f"{target}{path}?{param}={payload}"
-
-
-# CH-1: route the probe payload by the fingerprint already in known_assets, so a
-# real probe fires for the detected stack instead of a generic {{7*7}} a non-Jinja
-# engine ignores. The single most valuable chaining signal (tech) was inert before.
-# Default SSTI arithmetic probe for Jinja-family engines (evaluates to 49).
-_JINJA_SSTI_PROBE = "{{7*7}}"
-_SSTI_BY_TECH: list[tuple[tuple[str, ...], str]] = [
-    (("freemarker",), "${7*7}"),
-    (("velocity",), "#set($x=7*7)${x}"),
-    (("thymeleaf", "spring"), "${7*7}"),
-    (("erb", "rails", "ruby", "puma", "passenger"), "<%= 7*7 %>"),
-    (("smarty",), "{7*7}"),
-    (("jinja", "flask", "werkzeug", "django", "twig", "symfony",
-      "nunjucks", "handlebars", "express", "node"), _JINJA_SSTI_PROBE),
-]
-_WINDOWS_TECH = ("iis", "asp.net", "microsoft-httpapi", "kestrel", "windows")
-
-
-def _known_techs() -> str:
-    ka = (scan_session.get() or {}).get("known_assets") or {}
-    return " ".join(str(t) for t in (ka.get("technologies") or [])).lower()
-
-
-def _routed_payload(inj: str, default: str, techs: str) -> str:
-    """Tech-specific payload for ssti/cmdi/traversal; ``default`` otherwise."""
-    if not techs:
-        return default
-    is_win = any(t in techs for t in _WINDOWS_TECH)
-    if inj == "ssti":
-        for needles, pl in _SSTI_BY_TECH:
-            if any(n in techs for n in needles):
-                return pl
-        return default
-    if inj == "cmdi":
-        return "& whoami" if is_win else default
-    if inj == "traversal":
-        return r"..\..\..\windows\win.ini" if is_win else default
-    return default
+def _known_technologies() -> list:
+    return ((scan_session.get() or {}).get("known_assets") or {}).get("technologies") or []
 
 
 def _injection_command_with_payload(inj: str, target: str, path: str, method: str, param: str, param_type: str) -> str | None:
@@ -426,65 +359,16 @@ def _injection_command_with_payload(inj: str, target: str, path: str, method: st
     Returns None when the injection type is not handled here.
     """
     if inj == "sqli":
-        if param_type == "path":
-            test_url = _resolve_url(target, path, param, param_type, "1*")
-            return f"kali(command=\"sqlmap -u '{test_url}' --batch --level=2\")"
-        return f"kali(command=\"sqlmap -u '{_resolve_url(target, path, param, param_type, 'test')}' --batch --level=2\")"
-    payloads = {
-        "xss": "<script>alert(1)</script>",
-        "ssti": _JINJA_SSTI_PROBE,
-        "cmdi": ";id",
-        "ssrf": "http://127.0.0.1:80",
-        "traversal": "....//....//etc/passwd",
-    }
-    _techs = _known_techs()
-    for _inj in ("ssti", "cmdi", "traversal"):
-        payloads[_inj] = _routed_payload(_inj, payloads[_inj], _techs)
-    if inj in payloads:
-        test_url = _resolve_url(target, path, param, param_type, payloads[inj])
+        return f"kali(command={json.dumps(payloads.sqlmap_command(target, path, param, param_type))})"
+    by_type = {**payloads.payloads_for(_known_technologies()), "ssrf": "http://127.0.0.1:80"}
+    if inj in by_type:
+        test_url = payloads.resolve_url(target, path, param, param_type, by_type[inj])
         return f"http(action='request', url='{test_url}', method='{method}')"
     if inj == "idor":
-        test_url = _resolve_url(target, path, param, param_type, "1")
-        test_url2 = _resolve_url(target, path, param, param_type, "2")
+        test_url = payloads.resolve_url(target, path, param, param_type, "1")
+        test_url2 = payloads.resolve_url(target, path, param, param_type, "2")
         return f"http(action='request', url='{test_url}', method='{method}') then compare with url='{test_url2}'"
     return None
-
-
-def build_probe(inj: str, target: str, path: str, method: str, param: str,
-                param_type: str = "query", operands: tuple[int, int] | None = None) -> dict | None:
-    """Structured probe for the server-side sweep (SM-5). Unlike
-    _concrete_test_command (a human-readable string), this returns the params the
-    sweep executes directly. ``None`` when the type isn't server-side sweepable.
-
-      {"kind": "http", "url", "method", "payload", "expected"}  # inject, read response
-      {"kind": "kali", "cmd", "payload": ""}                     # sqlmap runs its oracle
-
-    ``operands=(a, b)`` crafts an SSTI arithmetic probe for a*b (default 7*7) and
-    sets ``expected`` to the product — the sweep runs two with distinct operands
-    so the oracle can require the output to TRACK them (phantom-resistant).
-    """
-    techs = _known_techs()
-    if inj == "sqli":
-        seed = "1*" if param_type == "path" else "test"
-        url = _resolve_url(target, path, param, param_type, seed)
-        return {"kind": "kali", "payload": "",
-                "cmd": f"sqlmap -u '{url}' --batch --level=2"}
-    http_payloads = {
-        "xss": "<script>alert(1)</script>",
-        "ssti": _routed_payload("ssti", _JINJA_SSTI_PROBE, techs),
-        "cmdi": _routed_payload("cmdi", ";id", techs),
-        "traversal": _routed_payload("traversal", "....//....//etc/passwd", techs),
-    }
-    if inj in http_payloads:
-        payload = http_payloads[inj]
-        expected = None
-        if inj == "ssti":
-            a, b = operands or (7, 7)
-            payload = payload.replace("7*7", f"{a}*{b}")
-            expected = str(a * b)
-        return {"kind": "http", "method": method, "payload": payload, "expected": expected,
-                "url": _resolve_url(target, path, param, param_type, payload)}
-    return None  # ssrf/xxe/nosqli/idor/… need OOB / diffing / judgment — not swept
 
 
 def _injection_command_endpoint_level(inj: str, url: str) -> str | None:

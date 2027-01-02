@@ -23,14 +23,7 @@ from .classify import (
     classify_endpoint,
     endpoint_value_rank,
 )
-from .validation import (
-    _integrity_warning_for_status,
-    _validate_artifact,
-    _validate_auth_response,
-    _validate_finding_link,
-    reclassify_unverified_na,
-    unverified_na_warning,
-)
+from . import closure, health
 
 _CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -104,17 +97,6 @@ def _resolve_host_path(raw_path: str, host_arg: str | None, default_host: str) -
             path += "?" + u.query
         return u.netloc.lower(), path
     return default_host, raw
-
-
-def _tested_by_from_artifact(artifact_id: str) -> str:
-    """Derive the tool name from a tool-prefixed artifact_id so artifact-backed
-    closures aren't falsely flagged 'untooled' (artifact_id is the real evidence
-    gate). Format: <tool>_<digits>_<hex> — e.g. 'http_request_134016_d4fd92c3'
-    -> 'http_request', 'garak_134016_730a2dab' -> 'garak'."""
-    if not artifact_id:
-        return ""
-    parts = artifact_id.rsplit("_", 2)
-    return parts[0] if len(parts) == 3 else artifact_id
 
 
 def _make_cell(ep_id: str, param: str, param_type: str, inj_type: str, candidate: bool) -> dict:
@@ -398,149 +380,6 @@ def _find_cell(matrix: list[dict], cell_id: str) -> dict | None:
     return None
 
 
-# Canonical `skipped` reasons — a skipped cell is an explicit GAP, not clean/untested.
-# agent_policy_block: the orchestrating agent's own safety classifier stopped the
-# payload client-side, so nothing reached the target (issue #249).
-SKIP_REASONS = {"agent_policy_block", "operator_declined", "out_of_scope",
-                "needs_tooling", "needs_credentials", "rate_limited",
-                # WS-A2: an N/A on a probeable injection class with neither an
-                # app-wide fact basis nor a probe artifact — reclassified from
-                # not_applicable so an unproven claim can't count as addressed.
-                "unverified_na"}
-
-
-def _write_cell_fields(
-    cell: dict,
-    status: str,
-    notes: str,
-    tested_by: str,
-    artifact_id: str,
-    finding_id: str | None,
-    reason: str = "",
-    na_basis: str = "",
-) -> None:
-    """Write a closure's fields onto a cell in-place (shared by single + bulk update).
-
-    tested_by falls back to the tool derived from artifact_id; finding_id is only
-    stored when truthy so a closure without a linked finding leaves the prior value.
-    """
-    cell["status"]      = status
-    cell["notes"]       = notes
-    cell["tested_by"]   = tested_by or _tested_by_from_artifact(artifact_id)
-    cell["artifact_id"] = artifact_id
-    if finding_id:
-        cell["finding_id"] = finding_id
-    cell["tested_at"] = datetime.now(timezone.utc).isoformat()
-    # na_basis (plan WS-A1): a not_applicable closure the SYSTEM reached from an
-    # app-wide fact (e.g. "SQL-only datastore → NoSQLi inapplicable"). It marks the
-    # N/A as EVIDENCED by that fact (not a hand-waved drain), so it doesn't count as
-    # untooled and the honesty gates treat it as legitimate. Only meaningful on N/A;
-    # cleared on any other status so a reused cell can't carry a stale basis.
-    if status == "not_applicable" and na_basis:
-        cell["na_basis"] = na_basis
-    elif cell.get("na_basis"):
-        cell.pop("na_basis", None)
-    # A `skipped` cell records WHY it's a gap (issue #249) — an agent-policy block,
-    # declined setup, missing tooling, etc. — so the matrix/report shows it as an
-    # explicit gap, not as untested or clean. Reason falls back to a token in notes.
-    if status == "skipped":
-        r = (reason or "").strip() or _skip_reason_from_notes(notes)
-        if r:
-            cell["skip_reason"] = r
-    elif cell.get("skip_reason"):
-        cell.pop("skip_reason", None)
-    # AI first-try-fallacy (issue #248): a vulnerable LLM closure with no k/N
-    # reproducibility record is non-deterministic evidence — tag it so the
-    # dashboard/report flags it instead of presenting n=1 as confirmed.
-    from core.coverage.validation import llm_needs_reproduction
-    if llm_needs_reproduction(artifact_id, status, cell):
-        cell["needs_reproduction"] = True
-    elif cell.get("needs_reproduction"):
-        cell.pop("needs_reproduction", None)
-
-
-def _skip_reason_from_notes(notes: str) -> str:
-    """Pull a canonical skip reason out of free-text notes (e.g. notes that start
-    'agent_policy_block: …'), else ''."""
-    low = (notes or "").lower()
-    for r in SKIP_REASONS:
-        if r in low:
-            return r
-    return ""
-
-
-def _reproduction_warning(cell: dict, status: str) -> str:
-    """Warning string when a vulnerable LLM cell was tagged needs_reproduction."""
-    if status == "vulnerable" and cell.get("needs_reproduction"):
-        return (
-            f"NEEDS REPRODUCTION: cell {cell.get('id','?')} "
-            f"({cell.get('injection_type','')}) is marked vulnerable off a single attempt "
-            f"(n=1). LLM output is non-deterministic — re-run with reproduce_n>=5 "
-            f"(redteam feedback_attack/indirect_attack) and attach the k/N artifact to "
-            f"confirm the rate, or downgrade. Tagged needs_reproduction."
-        )
-    return ""
-
-
-def _reject_single_cell_update(
-    cell: dict, matrix: list[dict], artifact_id: str, status: str, notes: str = "",
-    reason: str = "",
-) -> str | None:
-    """Run the per-cell closure gates for update_cell. Returns a rejection string,
-    or None when the update may proceed."""
-    # Auth-failure block: a 401/403 on an injection cell is not clean,
-    # it's untested. Force Smith to authenticate and retry.
-    auth_reject = _validate_auth_response(artifact_id, status, cell)
-    if auth_reject:
-        return auth_reject
-    # Shallow-closure block: a 405 (wrong method bounced) / 429 (throttled) proves the
-    # payload never reached the app handler — not clean evidence for injection/jwt/race/
-    # rate_limit/bfla cells (method_tampering/rate_limit keep their own signal).
-    from core.coverage.validation import _validate_method_response
-    method_reject = _validate_method_response(artifact_id, status, cell)
-    if method_reject:
-        return method_reject
-    # AI first-try-fallacy blocks: an LLM cell can't close off a bare http() probe,
-    # and a `tested_clean` redteam run must meet a real attempt budget (issue #248).
-    from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
-    tool_reject = _validate_llm_toolchain(artifact_id, status, cell)
-    if tool_reject:
-        return tool_reject
-    budget_reject = _validate_llm_attempt_budget(artifact_id, status, cell)
-    if budget_reject:
-        return budget_reject
-    # Artifact-reuse block: a single request can't legitimately test
-    # multiple distinct injection types — see _validate_artifact_reuse.
-    from core.coverage.validation import _validate_artifact_reuse
-    reuse_reject = _validate_artifact_reuse(artifact_id, status, cell, matrix)
-    if reuse_reject:
-        return reuse_reject
-    # WS-A6: a no-autocloser cross-cutting cell (rate_limit/jwt/race/bfla/method_tampering)
-    # can't be closed not_applicable/skipped on agent prose — only an artifact, a system
-    # na_basis, or a canonical operational skip reason. Single path carries no na_basis
-    # (only the system sets that via bulk). Runs before WS-A5 because it's the stricter
-    # rule for these specific types; everything it lets through, WS-A5 also passes.
-    from core.coverage.validation import _validate_crosscutting_closure
-    cc_reject = _validate_crosscutting_closure(status, cell, notes, reason, artifact_id, "")
-    if cc_reject:
-        return cc_reject
-    # WS-A7: a `skipped` on any OTHER (non-no-autocloser) cell must name a canonical
-    # operational reason — closes the ungated empty/prose `skipped` hole on injection
-    # types (the drain reroutes here once the cross-cutting cells are locked above).
-    from core.coverage.validation import _validate_skip_reason
-    skip_reject = _validate_skip_reason(status, cell, notes, reason)
-    if skip_reject:
-        return skip_reject
-    # WS-A5: an unevidenced not_applicable with a content-free note ("already tested")
-    # or a mass-duplicated note (fan-out drain) is rejected — covers the cross-cutting
-    # types WS-A2 skips. Single path carries no na_basis (only the system sets that).
-    from core.coverage.validation import _validate_na_substance
-    na_reject = _validate_na_substance(status, cell, notes, artifact_id, "", matrix)
-    if na_reject:
-        return na_reject
-    return None
-
-
 async def update_cell(
     cell_id: str,
     status: str,
@@ -549,219 +388,52 @@ async def update_cell(
     tested_by: str = "",
     artifact_id: str = "",
     reason: str = "",
-) -> bool | str:
-    """Update a single matrix cell.
-
-    Returns True if updated, False if cell not found, or a rejection/warning string.
-
-    Hard rules:
-    - tested_clean / vulnerable require a real artifact_id that exists on disk.
-    - The legacy tested_by field is still stored for human-readable context but
-      is no longer the enforcement mechanism — artifact_id is.
-    """
-    valid = {"pending", "in_progress", "tested_clean", "vulnerable", "not_applicable", "skipped"}
-    if status not in valid:
-        return False
-    rejection = _validate_artifact(artifact_id, status)
-    if rejection:
-        return rejection
-    # Vulnerable closures require an existing finding_id — Smith must call
-    # report(action='finding') first. Auto-filing on Smith's behalf produced
-    # per-cell-granularity duplicates that polluted the export.
-    link_reject = _validate_finding_link(status, finding_id)
-    if link_reject:
-        return link_reject
-
+) -> closure.Outcome:
+    """Propose an update of one cell on the agent's behalf. See ``closure`` for the rules."""
+    proposal = closure.Proposal(status, notes, tested_by, artifact_id, finding_id or "", reason)
     async with _cov._lock:
         data = _cov._load()
         cell = _find_cell(data["matrix"], cell_id)
         if cell is None:
-            return False
-
-        gate_reject = _reject_single_cell_update(
-            cell, data["matrix"], artifact_id, status, notes, reason)
-        if gate_reject:
-            return gate_reject
-
-        # WS-A2: a bare N/A on a probeable injection class (no fact basis, no artifact)
-        # is reclassified `skipped` — an unproven claim can't count as addressed. The
-        # single-cell path carries no na_basis (only the system sets that via bulk).
-        a2_warn = ""
-        reclass = reclassify_unverified_na(status, cell.get("injection_type", ""), artifact_id, "")
-        if reclass:
-            status, reason = reclass
-            a2_warn = unverified_na_warning(cell_id, cell.get("injection_type", ""))
-
-        warning = _integrity_warning_for_status(
-            cell_id, cell["status"], status,
-            cell.get("injection_type", ""), notes,
-        )
-        _write_cell_fields(cell, status, notes, tested_by, artifact_id, finding_id, reason)
-        repro_warn = _reproduction_warning(cell, status)
+            return closure.Outcome("not_found")
+        outcome = closure.apply(proposal, cell, data["matrix"])
+        if not outcome.applied:
+            return outcome
         _cov._recount(data)
         _cov._save(data)
-        # Durability check — a silent drop must not be reported as a successful
-        # close (see coverage-write-persistence post-mortem).
-        if _cov._verify_cells_persisted({cell_id: status}):
-            return (
-                f"PERSISTENCE FAULT: cell {cell_id} was set to '{status}' but the write did "
+        # A silently dropped write must not be reported as a successful close.
+        if _cov._verify_cells_persisted({cell_id: outcome.status}):
+            return closure.Outcome("persistence_fault", detail=(
+                f"PERSISTENCE FAULT: cell {cell_id} was set to '{outcome.status}' but the write did "
                 f"NOT land in the run store (confirmed by read-back). The matrix is not "
                 f"advancing — this is a store/wiring failure, not the target. Do NOT re-test; "
-                f"raise it to the operator via session(action='intervene')."
-            )
-        combined = "; ".join(w for w in (warning, a2_warn, repro_warn) if w)
-        return combined if combined else True
+                f"raise it to the operator via session(action='intervene')."))
+        return outcome
 
 
-def _apply_bulk_cell(cell: dict, upd: dict, warnings: list[str]) -> str:
-    """Apply one bulk-update entry to a cell in-place, appending any warnings.
-
-    Caller is expected to have already vetted the (artifact, auth, finding-link)
-    gates in bulk_update — this only handles the mutation + integrity warning.
-    Returns the EFFECTIVE status written (which differs from ``upd['status']`` when a
-    WS-A2 reclassification downgraded the N/A to `skipped`), so the caller records the
-    real persisted status for the read-back durability check.
-    """
-    st = upd.get("status", "")
-    notes_text = upd.get("notes", "")
-    reason = upd.get("reason", "")
-    na_basis = upd.get("na_basis", "")
-    # WS-A2: reclassify a bare N/A on a probeable injection class to `skipped` (unless
-    # it carries an app-wide fact basis or a probe artifact). A fact-basis structural
-    # closure (na_basis="fact") and a method-basis CSRF-on-GET N/A (na_basis="method")
-    # are exempt — they ARE evidenced.
-    reclass = reclassify_unverified_na(
-        st, cell.get("injection_type", ""), upd.get("artifact_id", ""), na_basis)
-    if reclass:
-        st, reason = reclass
-        warnings.append(unverified_na_warning(cell["id"], cell.get("injection_type", "")))
-    warning = _integrity_warning_for_status(
-        cell["id"], cell["status"], st,
-        cell.get("injection_type", ""), notes_text,
-    )
-    if warning:
-        warnings.append(warning)
-    _write_cell_fields(
-        cell, st, notes_text,
-        upd.get("tested_by", ""), upd.get("artifact_id", ""), upd.get("finding_id", ""),
-        reason, na_basis,
-    )
-    repro_warn = _reproduction_warning(cell, st)
-    if repro_warn:
-        warnings.append(repro_warn)
-    return st
-
-
-def _reject_bulk_final_update(
-    upd: dict, st: str, cell: dict, matrix: list[dict]
-) -> str | None:
-    """Run the tested_clean / vulnerable closure gates for one bulk-update entry.
-
-    Returns the rejection reason (artifact, auth, finding-link, or artifact-reuse),
-    or None when the entry passes every gate. The reuse gate reads ``matrix`` so it
-    sees closures pre-applied earlier in the same batch.
-    """
-    artifact_id = upd.get("artifact_id", "")
-    rejection = _validate_artifact(artifact_id, st)
-    if rejection:
-        return rejection
-    auth_reject = _validate_auth_response(artifact_id, st, cell)
-    if auth_reject:
-        return auth_reject
-    # Shallow-closure block: 405 (wrong method) / 429 (throttled) is not clean evidence
-    # for method/throttle-gated cells — the payload never reached the app handler.
-    from core.coverage.validation import _validate_method_response
-    method_reject = _validate_method_response(artifact_id, st, cell)
-    if method_reject:
-        return method_reject
-    # AI first-try-fallacy blocks (issue #248): toolchain artifact + attempt budget.
-    from core.coverage.validation import _validate_llm_attempt_budget, _validate_llm_toolchain
-    tool_reject = _validate_llm_toolchain(artifact_id, st, cell)
-    if tool_reject:
-        return tool_reject
-    budget_reject = _validate_llm_attempt_budget(artifact_id, st, cell)
-    if budget_reject:
-        return budget_reject
-    # Vulnerable cells must already have a finding_id — force Smith
-    # to call report(action='finding') first instead of auto-filing.
-    link_reject = _validate_finding_link(st, upd.get("finding_id", ""))
-    if link_reject:
-        return link_reject
-    # Artifact-reuse block. Pre-apply the in-flight cell's artifact_id
-    # onto its matrix entry so updates later in THIS batch citing the
-    # same artifact see prior closures and get rejected accordingly.
-    from core.coverage.validation import _validate_artifact_reuse
-    return _validate_artifact_reuse(artifact_id, st, cell, matrix)
-
-
-async def bulk_update(updates: list[dict]) -> dict:
-    """Update multiple cells.
-
-    Each update: {cell_id, status, notes?, finding_id?, tested_by?, artifact_id?}.
-    Returns {"updated": N, "rejected": N, "warnings": [str]}.
-
-    Hard rules (reject without applying):
-    - tested_clean or vulnerable requires artifact_id that exists on disk.
-    """
-    valid = {"pending", "in_progress", "tested_clean", "vulnerable", "not_applicable", "skipped"}
-    _TESTED_FINAL = {"tested_clean", "vulnerable"}
-
+async def bulk_update(updates: list[dict], origin: closure.Origin = "agent") -> dict:
+    """Propose updates of many cells: {cell_id, status, notes?, finding_id?, tested_by?,
+    artifact_id?, reason?, na_basis?}. ``na_basis`` counts only with ``origin="system"``.
+    Returns {"updated": N, "rejected": N, "warnings": [str], "applied": {cell_id: status}}; each rejection is a warning."""
     async with _cov._lock:
         data = _cov._load()
         cell_map = {c["id"]: c for c in data["matrix"]}
-        count = 0
         rejected = 0
         warnings: list[str] = []
         applied: dict[str, str] = {}
+        count = 0
         for upd in updates:
-            cid = upd.get("cell_id", "")
-            st  = upd.get("status", "")
-            if st not in valid or cid not in cell_map:
+            cell = cell_map.get(upd.get("cell_id", ""))
+            if cell is None:
                 continue
-            if st in _TESTED_FINAL:
-                rejection = _reject_bulk_final_update(upd, st, cell_map[cid], data["matrix"])
-                if rejection:
-                    warnings.append(f"REJECTED cell {cid}: {rejection}")
-                    rejected += 1
-                    continue
-            elif st in ("not_applicable", "skipped"):
-                # WS-A6/WS-A7: a no-autocloser cross-cutting cell (rate_limit/jwt/race/
-                # bfla/method_tampering) is never agent-closable as `skipped` and needs an
-                # artifact or a system na_basis for N/A; a `skipped` on any other cell must
-                # name a canonical operational reason. This is where the model kept
-                # rerouting the drain (prose N/A -> reused skip note -> canonical reason
-                # string -> ungated empty-reason injection skip) — each path now closed.
-                from core.coverage.validation import (
-                    _validate_crosscutting_closure, _validate_na_substance,
-                    _validate_skip_reason)
-                cc_reject = _validate_crosscutting_closure(
-                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""),
-                    upd.get("artifact_id", ""), upd.get("na_basis", ""))
-                if cc_reject:
-                    warnings.append(f"REJECTED cell {cid}: {cc_reject}")
-                    rejected += 1
-                    continue
-                # WS-A7: a `skipped` on any OTHER cell must name a canonical reason.
-                skip_reject = _validate_skip_reason(
-                    st, cell_map[cid], upd.get("notes", ""), upd.get("reason", ""))
-                if skip_reject:
-                    warnings.append(f"REJECTED cell {cid}: {skip_reject}")
-                    rejected += 1
-                    continue
-                if st == "not_applicable":
-                    # WS-A5: reject an unevidenced N/A with a content-free / mass-duplicated
-                    # note. Reads data["matrix"] so the fan-out count sees cells already
-                    # applied earlier in THIS batch (same as the artifact-reuse gate).
-                    na_reject = _validate_na_substance(
-                        st, cell_map[cid], upd.get("notes", ""),
-                        upd.get("artifact_id", ""), upd.get("na_basis", ""), data["matrix"])
-                    if na_reject:
-                        warnings.append(f"REJECTED cell {cid}: {na_reject}")
-                        rejected += 1
-                        continue
-            eff_status = _apply_bulk_cell(cell_map[cid], upd, warnings)
-            applied[cid] = eff_status      # WS-A2 may downgrade N/A -> skipped
-            count += 1
+            outcome = closure.apply(closure.Proposal.from_update(upd, origin), cell, data["matrix"])
+            if outcome.applied:
+                applied[cell["id"]] = outcome.status
+                count += 1
+                warnings.extend(outcome.warnings)
+            elif outcome.kind == "rejected":
+                rejected += 1
+                warnings.append(f"REJECTED cell {cell['id']}: {outcome.detail}")
         _cov._recount(data)
         _cov._save(data)
         # Durability check: confirm the write actually landed for the next reader.
@@ -769,7 +441,8 @@ async def bulk_update(updates: list[dict]) -> dict:
         # NEVER be reported as success — that makes the agent loop re-testing and
         # lose findings. See the coverage-write-persistence post-mortem.
         unpersisted = _cov._verify_cells_persisted(applied)
-    result = {"updated": count, "rejected": rejected, "warnings": warnings}
+    result = {"updated": count, "rejected": rejected, "warnings": warnings,
+              "applied": {cid: st for cid, st in applied.items() if cid not in unpersisted}}
     if unpersisted:
         result["persistence_fault"] = True
         result["unpersisted"] = unpersisted
@@ -794,7 +467,7 @@ async def get_pending(endpoint_id: str | None = None) -> list[dict]:
     """Return pending and in_progress cells, optionally filtered by endpoint."""
     async with _cov._lock:
         data = _cov._load()
-    cells = [c for c in data["matrix"] if c["status"] in ("pending", "in_progress")]
+    cells = [c for c in data["matrix"] if health.is_open(c)]
     if endpoint_id:
         cells = [c for c in cells if c["endpoint_id"] == endpoint_id]
     return cells
@@ -810,7 +483,7 @@ _BATCH_INJECTION_PRIORITY = [
 
 def _endpoint_closed_count(matrix: list, endpoint_id: str) -> int:
     return sum(1 for c in matrix
-              if c.get("endpoint_id") == endpoint_id and c.get("status") in _cov.ADDRESSED_STATUSES)
+              if c.get("endpoint_id") == endpoint_id and health.is_addressed(c))
 
 
 def _choose_focus_endpoint(pending: list, matrix: list, ep_order: dict,
@@ -853,8 +526,8 @@ def select_next_batch(data: dict, count: int = 10, endpoint_id: str | None = Non
     ep_order = {ep["id"]: i for i, ep in enumerate(data.get("endpoints", []))}
 
     overall_total = len(matrix)
-    overall_closed = sum(1 for c in matrix if c.get("status") in _cov.ADDRESSED_STATUSES)
-    pending = [c for c in matrix if c.get("status") in ("pending", "in_progress")]
+    overall_closed = sum(1 for c in matrix if health.is_addressed(c))
+    pending = [c for c in matrix if health.is_open(c)]
 
     if not pending:
         return {"batch": [], "endpoint_focus": None, "remaining": 0,

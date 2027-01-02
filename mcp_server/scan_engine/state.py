@@ -31,7 +31,7 @@ def get_state() -> dict:
     if not current or current.get("status") != "running":
         return {"phase": "idle", "status": "no_active_scan"}
 
-    tools_run = set(current.get("tools_called", []))
+    tools_run = scan_session.tools_called()
     cov = get_matrix()
     meta = cov.get("meta", {})
     # Measure over CONFIRMED cells (issue #180) so the phase logic and the coverage
@@ -68,13 +68,9 @@ def get_state() -> dict:
 
     # Pending escalation leads count
     try:
-        from core.findings import findings_store
-        findings_data = findings_store._load()
-        pending_escalations = sum(
-            1 for f in findings_data.get("findings", [])
-            for lead in f.get("escalation_leads", [])
-            if lead.get("status") == "pending"
-        )
+        from core import findings
+        from core.session.completion_gates import pending_leads
+        pending_escalations = len(pending_leads(findings._load()))
     except Exception:
         pending_escalations = 0
 

@@ -9,6 +9,9 @@ Key concerns handled here:
 """
 import asyncio
 import logging
+import os
+
+import psutil
 import pytest
 import core.cost
 import core.session
@@ -26,6 +29,38 @@ from unittest.mock import patch as _patch
 from mcp.server.fastmcp import FastMCP as _FastMCP
 _mcp_tool_shim = _patch.object(_FastMCP, "tool", side_effect=lambda **kw: lambda f: f)
 _mcp_tool_shim.start()
+
+
+_real_kill, _real_killpg = os.kill, getattr(os, "killpg", None)
+
+
+def _is_ours(pid: int) -> bool:
+    """True for this test process and anything it started."""
+    if pid == os.getpid():
+        return True
+    try:
+        return os.getpid() in {p.pid for p in psutil.Process(pid).parents()}
+    except psutil.Error:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def _never_signal_foreign_processes(monkeypatch):
+    """The watchdog / force-stop code finds agents by scanning live processes and terminates
+    them. A test that forgets to stub that scan must not stop the developer's real agent, so a
+    signal to a process this suite did not start fails instead (signal 0, a probe, is fine)."""
+    def _kill(pid, sig):
+        if sig and not _is_ours(pid):
+            raise PermissionError(f"test tried to send signal {sig} to foreign process {pid}")
+        return _real_kill(pid, sig)
+
+    monkeypatch.setattr(os, "kill", _kill)
+    if _real_killpg is not None:
+        def _killpg(pgid, sig):
+            if sig and not _is_ours(pgid):
+                raise PermissionError(f"test tried to signal foreign process group {pgid}")
+            return _real_killpg(pgid, sig)
+        monkeypatch.setattr(os, "killpg", _killpg)
 
 
 @pytest.fixture(autouse=True)
@@ -129,9 +164,12 @@ def isolate_api_runtime_files(tmp_path, monkeypatch):
                         ("_STEERING_FILE", "steering_queue.json"),
                         ("_SMITH_PID_FILE", "smith.pid"),
                         ("_SMITH_CLIENT_FILE", "smith.client"),
-                        ("_SMITH_IDLE_FILE", "smith.idle")):
+                        ("_SMITH_IDLE_FILE", "smith.idle"),
+                        ("_METRICS_FILE", "pentest_metrics.jsonl")):
         if hasattr(_api, _name):
             monkeypatch.setattr(_api, _name, guard / _rel, raising=False)
+    import core.paths as _core_paths
+    monkeypatch.setattr(_core_paths, "RECOVERY_SNAP_FILE", guard / "recovery_latest.json")
     monkeypatch.setattr(_logger, "_LOG_DIR", guard, raising=False)
     monkeypatch.setattr(_coverage, "COVERAGE_FILE", tmp_path / "coverage_matrix.json", raising=False)
     monkeypatch.setattr(_findings, "FINDINGS_FILE", tmp_path / "findings.json", raising=False)

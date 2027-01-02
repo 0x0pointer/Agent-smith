@@ -38,8 +38,6 @@ from mcp_server.pivot.engine import (
     tunnel_up,
     tunnel_down,
     DEFAULT_INTERNAL_PORTS,
-    LOCAL_COLLISION_NETS,
-    host_in_collision_net,
 )
 
 __all__ = [
@@ -59,6 +57,4 @@ __all__ = [
     "tunnel_up",
     "tunnel_down",
     "DEFAULT_INTERNAL_PORTS",
-    "LOCAL_COLLISION_NETS",
-    "host_in_collision_net",
 ]

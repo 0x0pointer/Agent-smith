@@ -5,6 +5,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+import subprocess
+from control_plane import launch, processes, recovery, tooling, worker
 from control_plane import orchestrator
 from core.api_server import app
 from core import dashboard_auth
@@ -28,7 +30,7 @@ def test_create_run_inserts_row_and_starts_worker(monkeypatch, tmp_path):
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
-    with patch.object(orchestrator, "_worker_alive", return_value=True):
+    with patch.object(worker, "alive", return_value=True):
         listed = orchestrator.list_runs()
     assert created["run_id"].startswith("run-")
     assert listed[0]["run_id"] == created["run_id"]
@@ -132,7 +134,7 @@ def test_docker_failure_marks_failed_and_cleans(monkeypatch, tmp_path):
 
     # A launch failure is reported as a WorkerStartError with a fixed public reason.
     with patch("subprocess.Popen", side_effect=OSError("docker failed")):
-        with pytest.raises(orchestrator.WorkerStartError) as err:
+        with pytest.raises(worker.WorkerStartError) as err:
             orchestrator.create_run({"target": "https://broken.example", "depth": "recon"})
     assert "docker failed" not in err.value.public
 
@@ -183,7 +185,7 @@ def test_create_run_spawns_agent_driver_with_run_start_context(monkeypatch, tmp_
 
     env = captured["kwargs"]["env"]
     argv_text = "\n".join(str(part) for part in captured["args"])
-    options_path = Path(env["SMITH_WORKDIR"]) / orchestrator._RUN_START_OPTIONS_FILENAME
+    options_path = Path(env["SMITH_WORKDIR"]) / launch.START_OPTIONS_FILENAME
     assert captured["args"][:3] != [orchestrator.sys.executable, "-m", "mcp_server"]
     assert env["SMITH_RUN_ID"] == "run-context"
     assert Path(env["SMITH_WORKDIR"]).parts[-2:] == ("runs", "run-context")
@@ -205,7 +207,7 @@ def test_create_run_spawns_agent_driver_with_run_start_context(monkeypatch, tmp_
 def test_run_mcp_env_marks_run_operator_attended(tmp_path):
     # The per-run MCP server env carries SMITH_OPERATOR_RESUME_ONLY so the gate + resume
     # handler (which run in THAT process) know the worker must not self-resume an HIR.
-    env = orchestrator._run_mcp_env("run-x", tmp_path / "runs" / "run-x")
+    env = tooling.run_env("run-x", tmp_path / "runs" / "run-x")
     assert env["SMITH_OPERATOR_RESUME_ONLY"] == "1"
     assert env["SMITH_RUN_ID"] == "run-x"
 
@@ -222,14 +224,14 @@ def test_raise_run_intervention_writes_hir_into_run_session(monkeypatch, tmp_pat
     repo.upsert_run(run_id, {"run_id": run_id, "status": "running"}, str(workdir))
     repo.save_snapshot(run_id, "session", {"id": run_id, "status": "running"})
 
-    assert orchestrator.raise_run_intervention(
+    assert orchestrator.run_record.raise_intervention(
         run_id, "HIR_STALLED_DEPTH", "stuck", ["GO_DEEPER — x", "ABORT — y"]) is True
     doc = json.loads((workdir / "session.json").read_text())
     assert doc["status"] == "intervention_required"
     assert doc["intervention"]["code"] == "HIR_STALLED_DEPTH"
     assert repo.get_run(run_id)["status"] == "intervention_required"          # row flipped too
     # A DIFFERENT HIR already waiting is never overwritten.
-    assert orchestrator.raise_run_intervention(run_id, "HIR_OTHER", "x", ["A — a"]) is False
+    assert orchestrator.run_record.raise_intervention(run_id, "HIR_OTHER", "x", ["A — a"]) is False
     assert json.loads((workdir / "session.json").read_text())["intervention"]["code"] == "HIR_STALLED_DEPTH"
 
 
@@ -240,13 +242,13 @@ def test_stop_run_cleans_only_targeted_resources(monkeypatch, tmp_path):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
     with (
-        patch("control_plane.orchestrator._stop_worker", return_value=[] ) as stop_worker,
-        patch("control_plane.orchestrator._stop_run_tooling", return_value=[] ) as stop_tools,
+        patch("control_plane.worker.stop", return_value=[] ) as stop_worker,
+        patch("control_plane.tooling.stop", return_value=[] ) as stop_tools,
     ):
         stopped = orchestrator.stop_run(created["run_id"])
 
     assert stopped["status"] == "stopped"
-    assert stop_worker.call_args.args == (created["run_id"], 4321)
+    assert stop_worker.call_args.args == (created["run_id"],)
     assert stop_tools.call_args.args == (created["run_id"],)
 
 
@@ -264,8 +266,8 @@ def test_delete_run_tears_down_and_removes_workdir_and_rows(monkeypatch, tmp_pat
     repo.save_snapshot("run-del123", "coverage", {"endpoints": [1, 2]})
 
     with (
-        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
-        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+        patch("control_plane.worker.stop", return_value=[]) as stop_worker,
+        patch("control_plane.tooling.stop", return_value=[]) as stop_tools,
     ):
         result = orchestrator.delete_run("run-del123")
 
@@ -286,8 +288,8 @@ def test_resume_run_revives_a_stopped_run(monkeypatch, tmp_path):
     run_id = created["run_id"]
 
     with (
-        patch("control_plane.orchestrator._stop_worker", return_value=[]),
-        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]),
+        patch("control_plane.worker.stop", return_value=[]),
+        patch("control_plane.tooling.stop", return_value=[]),
     ):
         orchestrator.stop_run(run_id)
 
@@ -296,8 +298,8 @@ def test_resume_run_revives_a_stopped_run(monkeypatch, tmp_path):
     assert (_db.load_snapshot("session", run_id=run_id) or {}).get("status") == "stopped"
 
     with (
-        patch("control_plane.orchestrator._worker_alive", return_value=False),
-        patch("control_plane.orchestrator._spawn_worker", return_value=9999) as spawn,
+        patch("control_plane.worker.alive", return_value=False),
+        patch("control_plane.worker.start", return_value=9999) as spawn,
     ):
         res = orchestrator.resume_run(run_id)
 
@@ -317,8 +319,8 @@ def test_pause_run_stops_the_run_but_leaves_it_resumable(monkeypatch, tmp_path):
     run_id = created["run_id"]
 
     with (
-        patch("control_plane.orchestrator._stop_worker", return_value=[]) as stop_worker,
-        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]) as stop_tools,
+        patch("control_plane.worker.stop", return_value=[]) as stop_worker,
+        patch("control_plane.tooling.stop", return_value=[]) as stop_tools,
     ):
         paused = orchestrator.pause_run(run_id)
 
@@ -336,8 +338,8 @@ def test_pause_run_stops_the_run_but_leaves_it_resumable(monkeypatch, tmp_path):
 
     # Resume picks it straight back up.
     with (
-        patch("control_plane.orchestrator._worker_alive", return_value=False),
-        patch("control_plane.orchestrator._spawn_worker", return_value=9999) as spawn,
+        patch("control_plane.worker.alive", return_value=False),
+        patch("control_plane.worker.start", return_value=9999) as spawn,
     ):
         res = orchestrator.resume_run(run_id)
     assert res["resumed"] is True and res["pid"] == 9999
@@ -350,7 +352,6 @@ def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
     supervisor restart counters hit the lifetime ceiling would otherwise be
     re-capped on the next tick (Resume spawns a worker, the supervisor instantly
     re-stops it with supervisor_recovery_cap), so it could never be picked up."""
-    import control_plane.supervisor as supervisor
     from core import db as _db
 
     _configure_db(monkeypatch, tmp_path)
@@ -360,45 +361,32 @@ def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
     run_id = created["run_id"]
     with (
-        patch("control_plane.orchestrator._stop_worker", return_value=[]),
-        patch("control_plane.orchestrator._stop_run_tooling", return_value=[]),
+        patch("control_plane.worker.stop", return_value=[]),
+        patch("control_plane.tooling.stop", return_value=[]),
     ):
         orchestrator.stop_run(run_id)
 
     repo = _db.get_repository()
     # Simulate a run that exhausted its recovery budget before the operator paused it.
-    repo.save_snapshot(run_id, supervisor._SUP_SNAPSHOT, {
+    repo.save_snapshot(run_id, recovery.SNAPSHOT, {
         "restarts": 12, "total_restarts": 12,
         "last_action": "supervisor_recovery_cap", "last_restart_ts": 123.0,
         "last_progress_ts": 123.0,   # a non-reset key — must survive
     })
 
     with (
-        patch("control_plane.orchestrator._worker_alive", return_value=False),
-        patch("control_plane.orchestrator._spawn_worker", return_value=9999),
+        patch("control_plane.worker.alive", return_value=False),
+        patch("control_plane.worker.start", return_value=9999),
     ):
         res = orchestrator.resume_run(run_id)
     assert res["resumed"] is True
 
-    st = repo.load_snapshot(run_id, supervisor._SUP_SNAPSHOT) or {}
+    st = repo.load_snapshot(run_id, recovery.SNAPSHOT) or {}
     # Cap counters + markers cleared → fresh budget.
     for gone in ("restarts", "total_restarts", "last_action", "last_restart_ts"):
         assert gone not in st, f"{gone} should have been cleared on resume"
     # Progress baseline is left intact (not a recovery counter).
     assert st.get("last_progress_ts") == 123.0
-
-
-def test_reset_recovery_state_is_a_noop_when_there_is_nothing_to_clear(monkeypatch, tmp_path):
-    import control_plane.supervisor as supervisor
-    from core import db as _db
-
-    _configure_db(monkeypatch, tmp_path)
-    repo = _db.get_repository()
-    # No supervisor snapshot at all, and one with only non-recovery keys.
-    assert supervisor.reset_recovery_state(repo, "run-absent") is False
-    repo.save_snapshot("run-x", supervisor._SUP_SNAPSHOT, {"last_progress_ts": 1.0})
-    assert supervisor.reset_recovery_state(repo, "run-x") is False
-    assert (repo.load_snapshot("run-x", supervisor._SUP_SNAPSHOT) or {}).get("last_progress_ts") == 1.0
 
 
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
@@ -438,7 +426,7 @@ def test_start_control_plane_reports_unhealthy_without_minting_when_database_not
 def test_control_plane_status_reflects_real_health(monkeypatch):
     monkeypatch.setattr("core.db.get_repository", lambda: object())
     monkeypatch.setattr("control_plane.orchestrator._read_pid_file", lambda path: 123)
-    monkeypatch.setattr("control_plane.orchestrator._pid_alive", lambda pid: pid == 123)
+    monkeypatch.setattr("control_plane.processes.adapter.alive", lambda pid: pid == 123)
     monkeypatch.setattr("control_plane.orchestrator._dashboard_healthy", lambda: True)
     monkeypatch.setattr("control_plane.orchestrator._orchestrator_healthy", lambda: True)
 
@@ -455,7 +443,7 @@ def test_control_plane_status_reflects_real_health(monkeypatch):
 def test_control_plane_status_does_not_report_orchestrator_running_from_marker_pid(monkeypatch):
     monkeypatch.setattr("core.db.get_repository", lambda: object())
     monkeypatch.setattr("control_plane.orchestrator._read_pid_file", lambda path: 456)
-    monkeypatch.setattr("control_plane.orchestrator._pid_alive", lambda pid: True)
+    monkeypatch.setattr("control_plane.processes.adapter.alive", lambda pid: True)
     monkeypatch.setattr("control_plane.orchestrator._dashboard_healthy", lambda: False)
     monkeypatch.setattr("control_plane.orchestrator._orchestrator_healthy", lambda: False)
 
@@ -470,19 +458,19 @@ def test_pid_alive_probes_without_signalling():
     CTRL_C_EVENT, so the probe failed for a live dashboard (and could interrupt it)."""
     import os
     with patch("os.kill", side_effect=AssertionError("os.kill must not be used")):
-        assert orchestrator._pid_alive(os.getpid()) is True
-        assert orchestrator._pid_alive(2**22 + 12345) is False
-        assert orchestrator._pid_alive(None) is False
-        assert orchestrator._pid_alive(0) is False
+        assert processes.adapter.alive(os.getpid()) is True
+        assert processes.adapter.alive(2**22 + 12345) is False
+        assert processes.adapter.alive(None) is False
+        assert processes.adapter.alive(0) is False
 
 
 def test_worker_alive_works_without_waitpid_nohang(monkeypatch):
     """Windows has no os.WNOHANG; the liveness check must not crash there."""
     import os
     monkeypatch.delattr(os, "WNOHANG", raising=False)
-    assert orchestrator._worker_alive(os.getpid()) is True
-    assert orchestrator._worker_alive(2**22 + 12345) is False
-    assert orchestrator._worker_alive(None) is False
+    assert processes.adapter.alive(os.getpid()) is True
+    assert processes.adapter.alive(2**22 + 12345) is False
+    assert processes.adapter.alive(None) is False
 
 
 def test_pid_alive_treats_a_zombie_as_gone():
@@ -490,20 +478,20 @@ def test_pid_alive_treats_a_zombie_as_gone():
     proc = MagicMock()
     proc.status.return_value = psutil.STATUS_ZOMBIE
     with patch("psutil.Process", return_value=proc):
-        assert orchestrator._pid_alive(4321) is False
+        assert processes.adapter.alive(4321) is False
 
 
 def test_terminate_pid_uses_psutil_and_reports_missing_process():
     import psutil
     proc = MagicMock()
     with patch("psutil.Process", return_value=proc) as ctor:
-        assert orchestrator._terminate_pid(4321) is True
+        assert processes.adapter.terminate(4321) is True
     ctor.assert_called_once_with(4321)
     proc.terminate.assert_called_once_with()
 
     with patch("psutil.Process", side_effect=psutil.NoSuchProcess(4321)):
-        assert orchestrator._terminate_pid(4321) is False
-    assert orchestrator._terminate_pid(None) is False
+        assert processes.adapter.terminate(4321) is False
+    assert processes.adapter.terminate(None) is False
 
 
 def test_stop_worker_force_kills_a_worker_that_ignores_terminate(monkeypatch):
@@ -515,7 +503,7 @@ def test_stop_worker_force_kills_a_worker_that_ignores_terminate(monkeypatch):
     clock = iter([0.0, 10.0, 10.0, 10.0])
     monkeypatch.setattr(orchestrator.time, "time", lambda: next(clock, 10.0))
     with patch("psutil.Process", return_value=proc):
-        errors = orchestrator._stop_worker("run-abc", 4321)
+        errors = processes.adapter.stop_tree(4321)
 
     assert errors == []
     proc.terminate.assert_called_once_with()
@@ -531,9 +519,9 @@ def test_stop_worker_reports_a_kill_that_is_refused(monkeypatch):
     clock = iter([0.0, 10.0, 10.0, 10.0])
     monkeypatch.setattr(orchestrator.time, "time", lambda: next(clock, 10.0))
     with patch("psutil.Process", return_value=proc):
-        errors = orchestrator._stop_worker("run-abc", 4321)
+        errors = processes.adapter.stop_tree(4321)
 
-    assert len(errors) == 1 and errors[0].startswith("worker run-abc:")
+    assert len(errors) == 1 and "4321" in errors[0]
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
@@ -549,7 +537,7 @@ def test_dashboard_is_spawned_detached_from_the_starting_terminal(monkeypatch, t
     with patch("subprocess.Popen", side_effect=_capture):
         assert orchestrator._start_dashboard() == 4321
 
-    assert captured["stdin"] is orchestrator.subprocess.DEVNULL
+    assert captured["stdin"] is subprocess.DEVNULL
     if platform == "win32":
         assert "start_new_session" not in captured
         assert captured["creationflags"] & 0x00000200  # CREATE_NEW_PROCESS_GROUP
@@ -576,10 +564,10 @@ def test_create_run_passes_limits_and_notes_to_the_agent(monkeypatch, tmp_path):
         })
 
     workdir = Path(captured["env"]["SMITH_WORKDIR"])
-    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    options = json.loads((workdir / launch.START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
     assert options["max_time_minutes"] == 240 and options["max_cost_usd"] == 12.5
     assert "notes" not in options
-    notes_file = workdir / orchestrator._RUN_NOTES_FILENAME
+    notes_file = workdir / launch.NOTES_FILENAME
     assert notes_file.read_text(encoding="utf-8") == "Test account: demo\n"
     prompt = " ".join(captured["args"])
     assert str(notes_file) in prompt and "does not widen the scope" in prompt
@@ -598,9 +586,9 @@ def test_create_run_without_extras_keeps_the_plain_start(monkeypatch, tmp_path):
         orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
     workdir = Path(captured["env"]["SMITH_WORKDIR"])
-    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    options = json.loads((workdir / launch.START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
     assert set(options) == {"target", "depth", "scope", "out_of_scope"}
-    assert not (workdir / orchestrator._RUN_NOTES_FILENAME).exists()
+    assert not (workdir / launch.NOTES_FILENAME).exists()
     assert "operator left notes" not in " ".join(captured["args"])
 
 
@@ -639,15 +627,15 @@ def test_create_run_with_a_code_folder_starts_a_white_box_scan(monkeypatch, tmp_
         orchestrator.create_run({"target": "https://a.example", "depth": "standard", "codebase": f'  "{code}"  '})
 
     workdir = Path(captured["env"]["SMITH_WORKDIR"])
-    recorded = workdir / orchestrator._RUN_CODEBASE_FILENAME
+    recorded = workdir / launch.CODEBASE_FILENAME
     real = orchestrator.os.path.realpath(str(code))
     assert json.loads(recorded.read_text(encoding="utf-8")) == {"path": real}
-    assert orchestrator.run_codebase(workdir) == real
+    assert launch.codebase_of(workdir) == real
     prompt = " ".join(captured["args"])
     assert str(recorded) in prompt and "set_codebase" in prompt and "/codebase" in prompt
     assert "my app & code" not in prompt
     # session(start) options stay exactly what session(start) understands.
-    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    options = json.loads((workdir / launch.START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
     assert "codebase" not in options
 
 
@@ -672,8 +660,8 @@ def test_create_run_code_folder_only_no_target_starts_white_box(monkeypatch, tmp
     workdir = Path(captured["env"]["SMITH_WORKDIR"])
     # The code folder became the effective target (env + start options) and is recorded.
     assert captured["env"]["SMITH_RUN_TARGET"] == real
-    assert orchestrator.run_codebase(workdir) == real
-    options = json.loads((workdir / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
+    assert launch.codebase_of(workdir) == real
+    options = json.loads((workdir / launch.START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
     assert options["target"] == real
     prompt = " ".join(captured["args"])
     assert "set_codebase" in prompt and "/codebase" in prompt
@@ -701,7 +689,7 @@ def test_a_black_box_run_records_no_code_folder(monkeypatch, tmp_path):
         orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
     workdir = Path(captured["env"]["SMITH_WORKDIR"])
-    assert orchestrator.run_codebase(workdir) == "" and orchestrator.run_codebase(None) == ""
+    assert launch.codebase_of(workdir) == "" and launch.codebase_of(None) == ""
     assert "white-box" not in " ".join(captured["args"])
 
 
@@ -759,7 +747,7 @@ class _FakeWorker:
 
     def wait(self, timeout=None):
         if self._code is None:
-            raise orchestrator.subprocess.TimeoutExpired("claude", timeout)
+            raise subprocess.TimeoutExpired("claude", timeout)
         return self._code
 
     def poll(self):
@@ -769,7 +757,7 @@ class _FakeWorker:
 def test_worker_is_launched_by_its_full_path(monkeypatch, tmp_path):
     """On Windows the client is claude.CMD; a bare 'claude' is not found by subprocess."""
     _configure_db(monkeypatch, tmp_path)
-    monkeypatch.setattr(orchestrator.shutil, "which", lambda name: f"C:/npm/{name}.CMD")
+    monkeypatch.setattr(worker.shutil, "which", lambda name: f"C:/npm/{name}.CMD")
     captured = {}
 
     def _capture(args, **kwargs):
@@ -787,7 +775,7 @@ def test_a_client_that_cannot_be_launched_is_reported_plainly(monkeypatch, tmp_p
     _configure_db(monkeypatch, tmp_path)
 
     with patch("subprocess.Popen", side_effect=FileNotFoundError(2, "No such file")), \
-            pytest.raises(orchestrator.WorkerStartError) as err:
+            pytest.raises(worker.WorkerStartError) as err:
         orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
     assert "could not be started" in err.value.public and "No such file" not in err.value.public
@@ -802,7 +790,7 @@ def test_a_client_that_cannot_be_launched_is_reported_plainly(monkeypatch, tmp_p
 def test_a_worker_that_dies_at_once_fails_the_scan_with_the_reason(monkeypatch, tmp_path, log_line, expected):
     """A scan must not be reported as running when its agent never began."""
     _configure_db(monkeypatch, tmp_path)
-    monkeypatch.setattr(orchestrator, "_stop_run_tooling", lambda run_id: [])    # no Docker in this test
+    monkeypatch.setattr(tooling, "stop", lambda run_id: [])    # no Docker in this test
     seen = {}
 
     def _spawn(args, **kwargs):
@@ -812,7 +800,7 @@ def test_a_worker_that_dies_at_once_fails_the_scan_with_the_reason(monkeypatch, 
         return _FakeWorker(code=1)
 
     with patch("subprocess.Popen", side_effect=_spawn), \
-            pytest.raises(orchestrator.WorkerStartError) as err:
+            pytest.raises(worker.WorkerStartError) as err:
         orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
 
     assert expected in err.value.public
@@ -836,7 +824,7 @@ def test_stop_worker_also_stops_what_the_worker_started(monkeypatch):
 
     monkeypatch.setattr(orchestrator.time, "sleep", lambda s: None)
     with patch("psutil.Process", side_effect=_process):
-        errors = orchestrator._stop_worker("run-abc", 100)
+        errors = processes.adapter.stop_tree(100)
 
     assert errors == []
     assert all(procs[pid].terminate.called for pid in (100, 101, 102))
@@ -845,7 +833,7 @@ def test_stop_worker_also_stops_what_the_worker_started(monkeypatch):
 def test_stop_control_plane_terminates_services(monkeypatch):
     monkeypatch.setattr("control_plane.orchestrator._read_pid_file", lambda path: 123)
     with (
-        patch("control_plane.orchestrator._terminate_pid") as terminate,
+        patch("control_plane.processes.adapter.terminate") as terminate,
         patch("control_plane.orchestrator._stop_database") as stop_db,
         patch("pathlib.Path.unlink") as unlink,
     ):
@@ -920,17 +908,17 @@ def test_every_client_gets_a_private_per_run_tool_server(monkeypatch, tmp_path):
     # Each client reaches its OWN pentest-agent server — claude/codex via stdio,
     # opencode via a per-run SSE server (claude via --mcp-config, opencode/codex via
     # an env override). (Previously non-claude fell back to the shared :7778 server.)
-    monkeypatch.setattr(orchestrator, "_start_run_sse_server", lambda *a, **k: 9191)
+    monkeypatch.setattr(tooling, "_start_sse_server", lambda *a, **k: 9191)
     run_dir = tmp_path / "runs" / "run-x"
     run_dir.mkdir(parents=True)
 
-    oc_env, oc_args = orchestrator._run_agent_mcp("opencode", "run-x", run_dir)
+    oc_env, oc_args = tooling.connect_client("opencode", "run-x", run_dir, {})
     assert oc_args == [] and "OPENCODE_CONFIG" in oc_env
 
-    cx_env, cx_args = orchestrator._run_agent_mcp("codex", "run-x", run_dir)
+    cx_env, cx_args = tooling.connect_client("codex", "run-x", run_dir, {})
     assert cx_args == [] and "CODEX_HOME" in cx_env
 
-    cl_env, cl_args = orchestrator._run_agent_mcp("claude", "run-x", run_dir)
+    cl_env, cl_args = tooling.connect_client("claude", "run-x", run_dir, {})
     assert cl_env == {} and "--mcp-config" in cl_args and "--strict-mcp-config" in cl_args
 
 
@@ -942,7 +930,7 @@ def test_run_whose_agent_stopped_is_idle_and_can_be_resumed(monkeypatch, tmp_pat
         created = orchestrator.create_run({"target": "https://a.example", "depth": "recon"})
     run_id = created["run_id"]
 
-    with patch.object(orchestrator, "_worker_alive", return_value=False):
+    with patch.object(worker, "alive", return_value=False):
         assert orchestrator.list_runs()[0]["status"] == "idle"
         assert orchestrator.run_agent_state(run_id)["idle"] is True
 
@@ -960,9 +948,9 @@ def test_run_whose_agent_stopped_is_idle_and_can_be_resumed(monkeypatch, tmp_pat
     assert "session(action='recovery')" in prompt
     assert "--strict-mcp-config" in spawned["args"]          # same private tool server
     # The new worker is what stop/idle now track.
-    assert orchestrator._worker_pid(orchestrator._db.get_repository(), run_id) == 5555
+    assert worker.pid_of(run_id) == 5555
 
-    with patch.object(orchestrator, "_worker_alive", return_value=True), patch("subprocess.Popen") as popen:
+    with patch.object(worker, "alive", return_value=True), patch("subprocess.Popen") as popen:
         assert orchestrator.resume_run(run_id)["resumed"] is False
     popen.assert_not_called()
 
@@ -984,18 +972,18 @@ def test_resume_run_updates_session_worker_pid(monkeypatch, tmp_path):
     session_file["kept"] = {"from": "file"}
     session_path.write_text(json.dumps(session_file), encoding="utf-8")
 
-    with patch.object(orchestrator, "_worker_alive", return_value=False), \
-         patch.object(orchestrator, "_spawn_worker", return_value=5555):
+    with patch.object(worker, "alive", return_value=False), \
+         patch("subprocess.Popen", return_value=MagicMock(pid=5555)):
         result = orchestrator.resume_run(run_id)
 
     assert result == {"run_id": run_id, "resumed": True, "pid": 5555}
     saved = repo.load_snapshot(run_id, "session") or {}
     assert saved["worker_pid"] == 5555
-    assert saved["kept"] == {"from": "snapshot"}
+    assert saved["kept"] == {"from": "file"}      # the worker's file is the truth; the snapshot follows
     written = json.loads(session_path.read_text(encoding="utf-8"))
     assert written["worker_pid"] == 5555
     assert written["kept"] == {"from": "file"}
-    assert orchestrator._worker_pid(repo, run_id) == 5555
+    assert worker.pid_of(run_id) == 5555
 
 
 def test_worker_pid_survives_the_tool_server_rewriting_the_session(monkeypatch, tmp_path):
@@ -1007,11 +995,11 @@ def test_worker_pid_survives_the_tool_server_rewriting_the_session(monkeypatch, 
     repo = orchestrator._db.get_repository()
     repo.save_snapshot(created["run_id"], "session", {"status": "running", "target": "https://a.example"})
 
-    assert orchestrator._worker_pid(repo, created["run_id"]) == 4321
-    with patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
-         patch.object(orchestrator, "_stop_run_tooling", return_value=[]):
+    assert worker.pid_of(created["run_id"]) == 4321
+    with patch.object(worker, "stop", return_value=[]) as stop, \
+         patch.object(tooling, "stop", return_value=[]):
         orchestrator.stop_run(created["run_id"])
-    stop.assert_called_once_with(created["run_id"], 4321)
+    stop.assert_called_once_with(created["run_id"])
 
 
 def test_failed_run_cannot_be_resumed(monkeypatch, tmp_path):
@@ -1031,7 +1019,7 @@ def test_failed_run_cannot_be_resumed(monkeypatch, tmp_path):
     repo.upsert_run(run_id, doc, str(row.get("workdir") or ""))
     repo.save_snapshot(run_id, "session", doc)
 
-    with patch.object(orchestrator, "_worker_alive", return_value=False), patch("subprocess.Popen") as popen:
+    with patch.object(worker, "alive", return_value=False), patch("subprocess.Popen") as popen:
         assert orchestrator.resume_run(run_id)["resumed"] is False
     popen.assert_not_called()
 
@@ -1077,13 +1065,13 @@ def test_run_workdir_is_always_inside_the_runs_root(monkeypatch, tmp_path):
     root = Path(orchestrator.os.path.realpath(Path(orchestrator._paths.RUNTIME_ROOT) / "runs"))
 
     for hostile in ("../../etc", "..", "run-1/../../x", "/abs/path", "a\x00b", ""):
-        path = orchestrator._contained_workdir(hostile)
+        path = orchestrator.run_record.contained_workdir(hostile)
         assert path.parent == root, hostile
 
     # A recorded directory outside the root is ignored in favour of the derived one.
-    assert orchestrator._contained_workdir("run-abc", "/etc").parent == root
+    assert orchestrator.run_record.contained_workdir("run-abc", "/etc").parent == root
     inside = root / "run-abc"
-    assert orchestrator._contained_workdir("run-abc", str(inside)) == inside
+    assert orchestrator.run_record.contained_workdir("run-abc", str(inside)) == inside
 
 
 def test_resume_uses_the_stored_run_and_rejects_unknown_ids(monkeypatch, tmp_path):
@@ -1113,8 +1101,8 @@ def test_stop_keeps_the_recorded_workdir(monkeypatch, tmp_path):
     before = repo.get_run(created["run_id"])["workdir"]
     repo.save_snapshot(created["run_id"], "session", {"status": "running", "target": "https://a.example"})
 
-    with patch.object(orchestrator, "_stop_worker", return_value=[]), \
-         patch.object(orchestrator, "_stop_run_tooling", return_value=[]):
+    with patch.object(worker, "stop", return_value=[]), \
+         patch.object(tooling, "stop", return_value=[]):
         orchestrator.stop_run(created["run_id"])
 
     assert before and repo.get_run(created["run_id"])["workdir"] == before
@@ -1155,13 +1143,14 @@ def test_create_run_stores_operator_gated(monkeypatch, tmp_path):
 
 
 def test_create_run_stores_and_surfaces_client_and_model(monkeypatch, tmp_path):
+    monkeypatch.setattr(tooling, "_wait_for_sse", lambda port: True)      # no real server in this test
     _configure_db(monkeypatch, tmp_path)
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
         created = orchestrator.create_run({
             "target": "https://a.example", "depth": "recon",
             "client": "opencode", "model": "agent-smith-vllm/agent-smith",
         })
-    with patch.object(orchestrator, "_worker_alive", return_value=True):
+    with patch.object(worker, "alive", return_value=True):
         row = orchestrator.list_runs()[0]
     assert row["client"] == "opencode"
     assert row["model"] == "agent-smith-vllm/agent-smith"
@@ -1187,7 +1176,7 @@ def _capture_spawn(monkeypatch, tmp_path, payload, run_id="run-agent"):
 def test_opencode_run_is_isolated_with_per_run_sse_config(monkeypatch, tmp_path):
     # opencode points at a per-run SSE server, NOT stdio (it deadlocks on a stdio pipe
     # when a tool response is large). The server is stubbed so no real process starts.
-    monkeypatch.setattr(orchestrator, "_start_run_sse_server", lambda *a, **k: 9191)
+    monkeypatch.setattr(tooling, "_start_sse_server", lambda *a, **k: 9191)
     cap = _capture_spawn(monkeypatch, tmp_path, {
         "target": "https://t.example", "depth": "recon",
         "client": "opencode", "model": "prov/mdl",
@@ -1470,19 +1459,6 @@ def test_validate_scan_mode_and_extras_unlimited():
         {"max_cost_usd": 100.0, "max_time_minutes": 240}
 
 
-def test_write_run_start_options_carries_benchmark_scan_mode(tmp_path):
-    """#1: benchmark mode rides in the run start options so the worker's session(start)
-    runs autonomously; the default pentest mode leaves the options file unchanged."""
-    import json
-    from control_plane import orchestrator as o
-    bench = json.loads(o._write_run_start_options(
-        tmp_path, "http://t", "danger", ["http://t"], [], scan_mode="benchmark").read_text())
-    assert bench["scan_mode"] == "benchmark"
-    plain = json.loads(o._write_run_start_options(
-        tmp_path, "http://t", "standard", ["http://t"], []).read_text())
-    assert "scan_mode" not in plain
-
-
 def test_create_run_seeds_unlimited_limits_for_danger(monkeypatch, tmp_path):
     _configure_db(monkeypatch, tmp_path)
     with patch("subprocess.Popen", return_value=MagicMock(pid=4321)):
@@ -1510,7 +1486,7 @@ def test_create_run_seeds_a_complete_session_doc(monkeypatch, tmp_path):
         created = orchestrator.create_run({"target": "https://a.example", "depth": "danger"})
     doc = orchestrator._db.get_repository().load_snapshot(created["run_id"], "session")
     for key in ("skill_history", "tools_called", "known_assets", "scan_phase",
-                "gates", "limits", "surface_coverage", "complete_attempts"):
+                "gates", "limits", "surface_coverage", "completion"):
         assert key in doc, key
     assert doc["skill_history"] == []
     assert doc["known_assets"]["auth_tokens"] == []
@@ -1526,9 +1502,9 @@ def test_set_skill_does_not_crash_without_skill_history(monkeypatch):
 
 
 def test_opencode_config_is_remote_sse_and_stop_is_safe(tmp_path):
-    p = orchestrator._write_opencode_mcp_config(tmp_path, 8123)
+    p = tooling._write_opencode_mcp_config(tmp_path, 8123)
     server = json.loads(Path(p).read_text(encoding="utf-8"))["mcp"]["pentest-agent"]
     assert server["type"] == "remote"
     assert server["url"] == "http://127.0.0.1:8123/sse"
     # stopping a run that has no SSE server is a safe no-op (dashboard-restart path)
-    orchestrator._stop_run_sse_server("run-does-not-exist")
+    tooling._sse_server.stop("run-does-not-exist")

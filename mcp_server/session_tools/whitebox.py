@@ -5,7 +5,6 @@ from core import findings as findings_store
 from core import session as scan_session
 
 import mcp_server.session_tools as _st
-from ._common import _THOROUGH_MIN_ITERATIONS
 
 
 def _is_whitebox_scan() -> bool:
@@ -18,7 +17,7 @@ def _is_whitebox_scan() -> bool:
     """
     if os.environ.get("PENTEST_TARGET_PATH"):
         return True
-    effective = _st._effective_tools()
+    effective = scan_session.tools_called()
     if effective & {"semgrep", "trufflehog"}:
         return True
     current = scan_session.get() or {}
@@ -82,12 +81,13 @@ def _deepen_brief_whitebox(analysis_pass: int) -> str:
     finding_summary = f"{len(findings)} findings ({len(criticals)} critical, {len(highs)} high)"
 
     steps: list[str] = []
+    m = _st._min_iterations()     # passes numbered against the profile floor (C14: was 3)
 
     if analysis_pass == 1:
         # Pass 2: deeper cross-component tracing and ASVS gap coverage
         intro = (
-            f"⛔ WHITEBOX ITERATION GATE: Analysis pass 1/{_THOROUGH_MIN_ITERATIONS} done — "
-            f"thorough white-box review requires {_THOROUGH_MIN_ITERATIONS} passes. "
+            f"⛔ WHITEBOX ITERATION GATE: Analysis pass 1/{m} done — "
+            f"thorough white-box review requires {m} passes. "
             "Pass 2 must go deeper: cross-component data flow tracing, ASVS gap coverage, "
             "and second-order flaws. Execute ALL steps below before calling complete() again:"
         )
@@ -142,7 +142,7 @@ def _deepen_brief_whitebox(analysis_pass: int) -> str:
     elif analysis_pass == 2:
         # Pass 3: adversarial mindset — chained attacks, edge cases, maximum coverage
         intro = (
-            f"⛔ WHITEBOX ITERATION GATE: Analysis pass 2/{_THOROUGH_MIN_ITERATIONS} done — "
+            f"⛔ WHITEBOX ITERATION GATE: Analysis pass 2/{m} done — "
             "one final pass required at maximum adversarial depth. "
             "Pass 3 must find what passes 1 and 2 missed by combining findings and "
             "attacking edge cases. Execute ALL steps below before calling complete() again:"
@@ -188,7 +188,7 @@ def _deepen_brief_whitebox(analysis_pass: int) -> str:
 
     else:
         intro = (
-            f"⛔ WHITEBOX ITERATION GATE: Pass {analysis_pass}/{_THOROUGH_MIN_ITERATIONS} — "
+            f"⛔ WHITEBOX ITERATION GATE: Pass {analysis_pass}/{m} — "
             "quality gates still blocking. Re-run all code review activities at maximum depth."
         )
         steps.append(

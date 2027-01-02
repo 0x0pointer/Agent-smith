@@ -1,4 +1,5 @@
 """Three-phase scan model — saturation predicates (core/session/phases.py)."""
+import pytest
 import core.session.phases as ph
 
 
@@ -8,6 +9,12 @@ def _sess(**kw):
             "skill_history": [{"skill": "web-exploit", "worked": True}]}   # hunt genuinely ran
     base.update(kw)
     return base
+
+
+# A genuine primitive_unblock bridge: provider "p" unblocks the blocked finding "f1" (the default
+# _crit id) — what ph.bridge_items returns for an unattempted bridge between real findings.
+REAL_BRIDGE = {"kind": "primitive_unblock", "provider_id": "p", "blocked_id": "f1",
+               "primitive": "network"}
 
 
 def _crit(title="Confirmed SQLi", **kw):
@@ -56,25 +63,25 @@ class TestDepthSaturation:
         return {"findings": findings, "chains": chains or []}
 
     def test_no_recon_no_hunt_never_saturates(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         s = {"scan_phase": "exploit", "tool_invocations": [], "skill_history": []}
         assert ph.depth_saturated(s, self._fd([_crit()])) is False
 
     def test_hunt_rubber_stamp_does_not_count(self, monkeypatch):
         # set_skill without attributable work (worked flag unset) must NOT count as the hunt.
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         s = _sess(skill_history=[{"skill": "web-exploit"}])   # declared, never worked
         assert ph.depth_saturated(s, self._fd([])) is False
 
     def test_hardened_target_saturates_once_hunt_ran(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         # recon + hunt genuinely ran, no high-value findings → depth exhausted → advance
         assert ph.depth_saturated(_sess(), self._fd([{"id": "x", "severity": "low"}])) is True
 
     def test_non_web_target_can_saturate(self, monkeypatch):
         # REGRESSION (blocker): a network/AD/cloud/mobile scan runs no httpx and no web skill —
         # it must still be able to leave Phase A, not wedge forever.
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         s = {"scan_phase": "exploit", "tool_invocations": [{"tool": "nmap"}],
              "skill_history": [{"skill": "network-assess", "worked": True}]}
         assert ph.depth_saturated(s, self._fd([_crit(title="RCE via code execution")])) is True
@@ -83,26 +90,27 @@ class TestDepthSaturation:
     def test_owed_skill_gate_blocks_saturation(self, monkeypatch):
         # The deep hunt ran ONE skill (web-exploit) but a discovered surface opened a param-fuzz
         # gate that hasn't worked → depth is NOT exhausted, keep hunting (don't drift to breadth).
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
         s = _sess(gates=[{"id": "params", "status": "pending",
                           "required_skills": ["param-fuzz"], "satisfied_skills": []}])
         assert ph.depth_saturated(s, self._fd([])) is False
 
     def test_all_gate_skills_worked_saturates(self, monkeypatch):
-        # Every applicable skill did real work → the deep sweep is complete → advance. Reads the
-        # per-skill `worked` flag directly, so a gate still marked 'pending' (reconcile not yet run)
-        # does not falsely block.
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        # Every applicable skill did real work → the deep sweep is complete → advance. Judged by
+        # the per-skill bar itself (F4: gates.skill_worked_in — on the full profile a hunt skill
+        # must have MINED its surface, >=3 attributable calls), so a gate still marked 'pending'
+        # (reconcile not yet run) does not falsely block.
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
-        s = _sess(skill_history=[{"skill": "web-exploit", "worked": True},
-                                 {"skill": "param-fuzz", "worked": True}],
+        s = _sess(skill_history=[{"skill": "web-exploit", "worked": True, "tool_calls": 5},
+                                 {"skill": "param-fuzz", "worked": True, "tool_calls": 3}],
                   gates=[{"id": "params", "status": "pending",
                           "required_skills": ["param-fuzz"], "satisfied_skills": []}])
         assert ph.depth_saturated(s, self._fd([])) is True
 
     def test_satisfied_gate_never_blocks(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
         s = _sess(gates=[{"id": "g", "status": "satisfied",
                           "required_skills": ["reverse-shell"], "satisfied_skills": ["reverse-shell"]}])
@@ -111,32 +119,32 @@ class TestDepthSaturation:
     def test_weak_profile_keeps_single_skill_bar(self, monkeypatch):
         # On a weak local profile the full-sweep requirement is dropped (else the small model
         # game-then-stalls) — an owed gate does NOT hold Phase A.
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
         s = _sess(gates=[{"id": "params", "status": "pending",
                           "required_skills": ["param-fuzz"], "satisfied_skills": []}])
         assert ph.depth_saturated(s, self._fd([])) is True
 
     def test_unpursued_high_blocks_saturation(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         # a plain confirmed critical with no chain / lead / terminal text → still to pursue
         assert ph.depth_saturated(_sess(), self._fd([_crit()])) is False
 
     def test_pursued_via_terminal_text(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution on /x")])) is True
 
     def test_pursued_via_dismissed_lead(self, monkeypatch):
         # Generic criterion-3 discharge: a NON-foothold high is 'pursued' by a free-text dismissed
         # lead (lenient, so synthesis stays drainable). A foothold class has the stricter proof bar
         # (TestFootholdWeaponizationGate); use a non-foothold finding here to test the generic path.
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         f = _crit(title="IDOR on /account/{id}",
                   escalation_leads=[{"lead": "no further escalation path", "status": "dismissed"}])
         assert ph.depth_saturated(_sess(), self._fd([f])) is True
 
     def test_pursued_via_chain(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         # A NON-foothold high in a chain is pursued (criterion 3). A foothold-class finding
         # (SQLi/LFI/…) has a stricter bar — mere chain membership no longer discharges it; see
         # TestFootholdWeaponizationGate.
@@ -145,8 +153,11 @@ class TestDepthSaturation:
         assert ph.depth_saturated(_sess(), fd) is True
 
     def test_open_bridge_blocks_saturation(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 1)   # a provable bridge unattempted
-        assert ph.depth_saturated(_sess(), self._fd([_crit(title="RCE via code execution")])) is False
+        # a provable bridge (real provider → real blocked finding) left unattempted
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [REAL_BRIDGE])
+        fd = self._fd([_crit(title="RCE via code execution"),
+                       {"id": "p", "severity": "medium", "title": "SSRF in /fetch", "description": ""}])
+        assert ph.depth_saturated(_sess(), fd) is False
 
 
 class TestFootholdWeaponizationGate:
@@ -160,12 +171,12 @@ class TestFootholdWeaponizationGate:
 
     # ── pure classifier ──────────────────────────────────────────────────────
     def test_foothold_class_detection(self):
-        assert ph._foothold_class({"title": "SQL Injection in /login"}) == "sqli"
-        assert ph._foothold_class({"injection_type": "traversal", "title": "x"}) == "file_read"
-        assert ph._foothold_class({"injection_type": "ssti", "title": "x"}) == "ssti"
-        assert ph._foothold_class({"title": "Local File Inclusion via ?page"}) == "file_read"
-        assert ph._foothold_class({"title": "Reflected XSS in search"}) is None   # not a foothold class
-        assert ph._foothold_class({"title": "Wildcard CORS"}) is None
+        assert ph.foothold_class({"title": "SQL Injection in /login"}) == "sqli"
+        assert ph.foothold_class({"injection_type": "traversal", "title": "x"}) == "file_read"
+        assert ph.foothold_class({"injection_type": "ssti", "title": "x"}) == "ssti"
+        assert ph.foothold_class({"title": "Local File Inclusion via ?page"}) == "file_read"
+        assert ph.foothold_class({"title": "Reflected XSS in search"}) is None   # not a foothold class
+        assert ph.foothold_class({"title": "Wildcard CORS"}) is None
 
     def test_description_payload_enumeration_does_not_misclassify(self):
         # Regression (run-9170f613 deadlock): a Stored XSS finding whose DESCRIPTION enumerates
@@ -177,17 +188,17 @@ class TestFootholdWeaponizationGate:
              "title": "Stored XSS — Unsanitized Input in Transfer Description Field",
              "description": "XSS payloads (<script>alert(1)</script>), SSTI payloads ({{7*7}}), "
                             "and command injection payloads (;id) are all stored as-is."}
-        assert ph._foothold_class(f) is None
+        assert ph.foothold_class(f) is None
         assert ph.unweaponized_foothold_classes(self._fd([f])) == set()
 
     def test_title_foothold_marker_wins_over_nonfoothold_mention(self):
         # The title names a foothold (ssti) → ssti wins over the incidental "XSS" mention.
-        assert ph._foothold_class({"title": "SSTI leading to XSS in template name"}) == "ssti"
+        assert ph.foothold_class({"title": "SSTI leading to XSS in template name"}) == "ssti"
 
     def test_description_fallback_still_classifies_untitled_foothold(self):
         # A real foothold whose TITLE omits the class is still caught via the description fallback
         # (keeps the gate's teeth — this is the test_codeexec_chain_discharges_class finding shape).
-        assert ph._foothold_class({"title": "Remote Code Execution via COPY FROM PROGRAM",
+        assert ph.foothold_class({"title": "Remote Code Execution via COPY FROM PROGRAM",
                                    "description": "os command exec"}) == "cmdi"
 
     def test_unweaponized_fires_on_bare_sqli(self):
@@ -255,7 +266,7 @@ class TestFootholdWeaponizationGate:
 
     # ── integration with depth_saturated ─────────────────────────────────────
     def test_blocks_saturation_on_deep_profile(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
         # SQLi swept into an app-layer takeover chain → 'pursued' by criterion 3, but still owes
         # weaponization → Phase A stays open on the deep profile.
@@ -266,7 +277,7 @@ class TestFootholdWeaponizationGate:
         assert ph.depth_saturated(_sess(), fd) is False
 
     def test_weak_profile_does_not_enforce_foothold_gate(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: False)
         sqli = _crit(id="f1", title="SQL Injection in /login — admin takeover")
         admin = {"id": "f2", "severity": "critical", "title": "Admin account takeover", "description": ""}
@@ -275,7 +286,7 @@ class TestFootholdWeaponizationGate:
         assert ph.depth_saturated(_sess(), fd) is True   # weak profile keeps the lighter bar
 
     def test_weaponized_foothold_saturates(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
         sqli = _crit(id="f1", title="SQL Injection in /login")
         rce = {"id": "f2", "severity": "critical",
@@ -285,7 +296,7 @@ class TestFootholdWeaponizationGate:
         assert ph.depth_saturated(_sess(), fd) is True
 
     def test_non_foothold_high_unaffected(self, monkeypatch):
-        monkeypatch.setattr(ph, "open_bridges", lambda fd: 0)
+        monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
         monkeypatch.setattr(ph, "_enforce_deep_skills", lambda: True)
         # a non-foothold high (XSS) that's pursued via a lead → the foothold gate must not block
         f = _crit(title="Stored XSS in profile name",
@@ -442,17 +453,16 @@ class TestTransitions:
 
 class TestPhaseCompletionBlocker:
     def test_blocks_before_synthesis(self, monkeypatch):
-        from mcp_server.session_tools.completion_gates import _phase_completion_blocker
-        import core.session as sess
-        monkeypatch.setattr(sess, "maybe_advance_phase", lambda: None)
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "exploit"})
-        assert "PHASE A" in _phase_completion_blocker()
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "coverage"})
-        assert "PHASE B" in _phase_completion_blocker()
-        monkeypatch.setattr(sess, "get", lambda: {"scan_phase": "synthesis"})
-        assert _phase_completion_blocker() is None
-        monkeypatch.setattr(sess, "get", lambda: None)
-        assert _phase_completion_blocker() is None    # no session → no block
+        # C4: the typed phase row over a readiness (the string shim is gone). A pure read: it
+        # must never advance the phase itself (complete() advances once).
+        from core.session import readiness
+        from core.session.completion_gates import phase_open_rows
+        monkeypatch.setattr(readiness, "advance",
+                            lambda **k: pytest.fail("phase blocker must not advance"))
+        for phase, tag in (("exploit", "PHASE A NOT COMPLETE"),
+                           ("coverage", "PHASE B NOT COMPLETE"), ("synthesis", None)):
+            rows = phase_open_rows(readiness.Readiness(phase=phase, enforce_deep=True))
+            assert [b.tag for b in rows] == ([tag] if tag else [])
 
 
 class TestOpenBridgesWedgeCure:
@@ -510,3 +520,75 @@ class TestOpenBridgesWedgeCure:
                             "title": "SQLi to OS command execution", "description": ""}],
               "chains": []}
         assert ph.depth_saturated(sess, fd) is True
+
+
+class TestCredReuseBridge:
+    """cred_reuse bridges (a credential-LEAK finding + a confirmed same-host finding) are
+    obligated like the other bridges: prove the leak->authenticate->target chain, or dismiss it
+    with a documented dead-end. Only a HIGH/CRITICAL target is obligated (high-confidence), and
+    the target being pursued via some OTHER route does NOT discharge it — the teeth are 'prove
+    THIS cred chain, or say why not', the chaining discipline a breadth-first model skips."""
+
+    def _patch(self, monkeypatch, bridges):
+        import core.graph as g
+        monkeypatch.setattr(g, "build_graph", lambda *a, **k: object())
+        monkeypatch.setattr(g, "candidate_chains", lambda graph: bridges)
+
+    def _b(self, leaker="lk", target="tg"):
+        return {"kind": "cred_reuse", "leaker_id": leaker, "target_id": target,
+                "finding_ids": [leaker, target]}
+
+    def _fd(self, target_sev="critical", target_extra=None, leaker_extra=None, chains=None):
+        lk = {"id": "lk", "severity": "high", "title": "Secrets leak in /debug",
+              "description": "", "status": "confirmed"}
+        lk.update(leaker_extra or {})
+        tg = {"id": "tg", "severity": target_sev, "title": "Admin API",
+              "description": "", "status": "confirmed"}
+        tg.update(target_extra or {})
+        return {"findings": [lk, tg], "chains": chains or []}
+
+    def test_real_unproven_cred_chain_counts(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(self._fd()) == 1
+
+    def test_low_sev_target_not_obligated(self, monkeypatch):
+        # high-confidence only: a leaked cred into a low-sev surface never wedges the phase.
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(self._fd(target_sev="low")) == 0
+        assert ph.open_bridges(self._fd(target_sev="medium")) == 0
+
+    def test_filed_chain_over_both_ends_discharges(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "lk", "to_finding_id": "tg"}]}])
+        assert ph.open_bridges(fd) == 0
+
+    def test_dismissed_lead_on_either_end_discharges(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(
+            self._fd(leaker_extra={"escalation_leads": [{"status": "dismissed"}]})) == 0
+        assert ph.open_bridges(
+            self._fd(target_extra={"escalation_leads": [{"status": "done"}]})) == 0
+
+    def test_target_pursued_elsewhere_does_NOT_discharge(self, monkeypatch):
+        # the teeth: the target sits in a DIFFERENT filed chain (not with the leaker), so the
+        # leak->auth->target chain is still unproven → the obligation stands.
+        self._patch(monkeypatch, [self._b()])
+        fd = self._fd(chains=[{"steps": [{"from_finding_id": "other", "to_finding_id": "tg"}]}])
+        assert ph.open_bridges(fd) == 1
+
+    def test_phantom_or_false_positive_end_not_counted(self, monkeypatch):
+        self._patch(monkeypatch, [self._b()])
+        assert ph.open_bridges(
+            self._fd(leaker_extra={"status": "false_positive"})) == 0
+        self._patch(monkeypatch, [self._b(target="ghost")])
+        assert ph.open_bridges(self._fd()) == 0
+
+
+def test_cred_reuse_obligation_states_its_own_discharge_rule():
+    """It showed the generic bridge wording, which says pursuing the target is enough."""
+    from core.session import readiness as rd
+    fd = {"findings": [{"id": "lk", "severity": "low", "status": "confirmed"},
+                       {"id": "tg", "severity": "high", "status": "confirmed"}], "chains": []}
+    (o,) = rd._bridge_obligations(fd, [{"kind": "cred_reuse", "leaker_id": "lk", "target_id": "tg"}])
+    assert (o.why, o.discharged_by) == rd.CRED_REUSE_TEXT
+    assert {e.label for e in o.evidence} <= rd.EVIDENCE_LABELS

@@ -10,11 +10,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlparse
 
-from core.netextract import (
-    _IP_RE, _INTERNAL_NAME_RE, _META_HOSTS,
-    collapse_ports as _collapse_ports, internal_ip as _internal_ip,
-    mechanism_of as _mechanism_of,
-)
+from core.netextract import host_identity, mechanism_of, mentioned_hosts
 from . import model as m
 
 
@@ -24,6 +20,22 @@ def _host_of(url_or_target: str) -> str:
         return p.netloc or p.path.split("/")[0] or url_or_target
     except Exception:
         return url_or_target
+
+
+def _host_node(g, host: str) -> str:
+    """The node for a host, created when missing. A K8s service's short name and its FQDN are one
+    host, so a name that means a host already drawn on the same port gives that node."""
+    nid = f"host:{host}"
+    if nid not in g.nodes:
+        same = next((n.id for n in g.of_kind(m.HOST) if _same_host(n.id.partition(":")[2], host)), None)
+        if same:
+            return same
+        g.add_node(nid, m.HOST, host)
+    return nid
+
+
+def _same_host(a: str, b: str) -> bool:
+    return host_identity(a) == host_identity(b) and a.partition(":")[2] == b.partition(":")[2]
 
 
 def _clean_host(raw: str, root_host: str) -> str:
@@ -102,8 +114,7 @@ def _add_endpoint_nodes(g, matrix, root_host) -> tuple[dict, dict]:
             ep_by_path.setdefault(path, eid)
         host = _endpoint_host(path, root_host)
         if host:
-            g.add_node(f"host:{host}", m.HOST, host)  # materialize so the edge isn't dangling
-            g.add_edge(f"host:{host}", eid, m.HOSTS)
+            g.add_edge(_host_node(g, host), eid, m.HOSTS)
         for p in ep.get("params", []) or []:
             pid = f"param:{ep['id']}:{p.get('name','')}"
             g.add_node(pid, m.PARAM, p.get("name", ""), type=p.get("type", "query"))
@@ -237,8 +248,7 @@ def _add_found_on_edge(g, fid, anchor, fhost) -> None:
     if anchor:
         g.add_edge(fid, anchor, m.FOUND_ON)
     elif fhost:
-        g.add_node(f"host:{fhost}", m.HOST, fhost)  # materialize so the edge isn't dangling
-        g.add_edge(fid, f"host:{fhost}", m.FOUND_ON)
+        g.add_edge(fid, _host_node(g, fhost), m.FOUND_ON)
 
 
 def _add_leak_edges(g, fid, text, fhost) -> None:
@@ -251,8 +261,7 @@ def _add_leak_edges(g, fid, text, fhost) -> None:
         for cn in leaked:
             g.add_edge(fid, cn, m.LEAKS, what="credential-material")
     elif fhost:
-        g.add_node(f"host:{fhost}", m.HOST, fhost)
-        g.add_edge(fid, f"host:{fhost}", m.LEAKS, what="credential-material")
+        g.add_edge(fid, _host_node(g, fhost), m.LEAKS, what="credential-material")
 
 
 def _add_escalation_edges(g, fid, f) -> None:
@@ -316,12 +325,8 @@ def _add_primitive_edges(g, fid: str, f: dict) -> None:
 # finding --reaches[via=…]--> B. Hosts already modelled as real targets (root / scope
 # / endpoint hosts) are left untouched, so genuinely separate machines with no chain
 # between them stay as separate circles.
-# _IP_RE / _INTERNAL_NAME_RE / _META_HOSTS / _internal_ip / _collapse_ports now live in
-# core.netextract (shared with the deep-pivot asset promoter) and are imported above.
-# How a host was reached — cosmetic label on the REACHES edge, best-effort from text.
-# The classifier lives in core.netextract (imported above as _mechanism_of) so the graph layer
-# and the deep-pivot promoter share ONE marker set — the promoter uses the same classification to
-# decide whether a reflected loopback is a genuine target-localhost pivot surface.
+# Which hosts a text names, and when two names mean one host, is core.netextract's call —
+# shared with the deep-pivot promoter so the graph and the pivot name hosts alike.
 
 
 def _asset_host_values(ka) -> set:
@@ -336,66 +341,31 @@ def _asset_host_values(ka) -> set:
     return out
 
 
-def _asset_hits(low: str, asset_hosts: set) -> set:
-    """Recorded asset hostnames named in the text — matched on a word boundary with a
-    length floor. A raw substring test links short names ('api') into unrelated prose
-    ('rapid'), mirroring the same defect _leaked_cred_nodes guards against."""
-    return {a for a in asset_hosts
-            if a and len(a) >= 4 and re.search(rf"(?<![\w.-]){re.escape(a)}(?![\w.-])", low)}
-
-
-def _hosts_in_text(text: str, asset_hosts: set) -> set:
-    """Host identifiers named in a finding's evidence: INTERNAL IPs, internal/cloud DNS,
-    cloud-metadata endpoints, plus any hostname already on record as an asset. Public
-    dotted-quads are intentionally NOT trusted here (version-number false positives) —
-    they qualify only via the asset branch."""
-    low = text.lower()
-    # .rstrip('.') so a sentence-final host ("…10.0.0.9." / "…cluster.local.") normalizes.
-    out: set = {ip for ip in (mo.group(0).lower().rstrip(".") for mo in _IP_RE.finditer(text))
-                if _internal_ip(ip)}
-    out |= {mo.group(0).lower().rstrip(".") for mo in _INTERNAL_NAME_RE.finditer(text)}
-    # Cloud/k8s metadata hosts nest as substrings (kubernetes.default ⊂
-    # kubernetes.default.svc ⊂ …cluster.local) — keep only the maximal match so one host
-    # doesn't explode into several circles.
-    metas = [meta for meta in _META_HOSTS if meta in low]
-    out |= {mh for mh in metas if not any(mh != o and mh in o for o in metas)}
-    out |= _asset_hits(low, asset_hosts)
-    return _collapse_ports(out)
-
-
-def _existing_host_labels(g, root_host) -> set:
+def _existing_hosts(g, root_host) -> set:
     """Hosts already modelled as real target nodes (root / scope / endpoint hosts), each
-    in bare and host:port form — these are never re-materialized as 'discovered' pivots."""
-    existing: set = set()
-    for n in g.of_kind(m.HOST):
-        lab = (n.label or "").strip().lower()
-        if lab:
-            existing.add(lab)
-            existing.add(lab.split(":")[0])
-    if root_host:
-        existing.add(root_host.lower())
-        existing.add(root_host.lower().split(":")[0])
-    return existing
+    by host identity — these are never re-materialized as 'discovered' pivots."""
+    labels = [n.label for n in g.of_kind(m.HOST)] + [root_host]
+    return {host_identity(lab) for lab in labels if (lab or "").strip()}
 
 
 def _link_finding_discovered_hosts(g, f, asset_hosts, existing, discovered) -> None:
     """Materialize each NEW host named in one finding's evidence and draw its REACHES edge.
-    ``discovered`` (bare host -> node id) is shared across findings so bare+port forms reuse
-    ONE node, while each discovering finding still contributes its own edge."""
+    ``discovered`` (host identity -> node id) is shared across findings so bare+port and K8s
+    short-name/FQDN forms reuse ONE node, while each discovering finding still contributes its own edge."""
     fid = f"finding:{f.get('id','')}"
     if fid not in g.nodes:
         return
     text = " ".join(str(f.get(k, "")) for k in ("title", "description", "evidence", "target"))
-    via = _mechanism_of(text)
-    for h in _hosts_in_text(text, asset_hosts):
-        h = h.strip().rstrip(".")
-        bare = h.split(":")[0]
-        if not h or h in existing or bare in existing:
+    via = mechanism_of(text)
+    # Longest first, so a service named both ways in one finding is drawn as its FQDN.
+    for h in sorted(mentioned_hosts(text, asset_hosts), key=lambda h: (-len(h), h)):
+        identity = host_identity(h)
+        if identity in existing:
             continue
-        hn = discovered.get(bare)
+        hn = discovered.get(identity)
         if hn is None:
             hn = g.add_node(f"host:{h}", m.HOST, h, discovered=True, via=via)
-            discovered[bare] = hn
+            discovered[identity] = hn
         g.add_edge(fid, hn, m.REACHES, via=via)   # one edge per discovering finding
 
 
@@ -406,9 +376,9 @@ def _add_discovered_hosts(g, root_host, ka, findings=None) -> None:
     discovering finding contributes its own REACHES edge so multiple paths to the same
     pivot are all visible. ``findings`` scopes to explicit data (else the on-disk store)."""
     from core import findings as findings_store
-    existing = _existing_host_labels(g, root_host)
+    existing = _existing_hosts(g, root_host)
     asset_hosts = _asset_host_values(ka)
-    discovered: dict = {}   # bare host -> node id, so bare+port forms across findings reuse ONE node
+    discovered: dict = {}
     rows = findings if findings is not None else findings_store._load().get("findings", [])
     for f in rows:
         _link_finding_discovered_hosts(g, f, asset_hosts, existing, discovered)

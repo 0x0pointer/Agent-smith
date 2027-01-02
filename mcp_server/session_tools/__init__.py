@@ -4,10 +4,10 @@ Consolidated session tool — replaces scan.py and infra.py
 Split into a package for the <300-lines-per-file convention. This facade keeps
 the public import surface identical: `import mcp_server.session_tools` still
 registers the `@mcp.tool()` `session` dispatcher, and every name previously
-importable from the module is re-exported here. Mutable completion counters live
-here as module globals so external writers (core/session/__init__.py resets
-`_complete_attempts`) and unittest patches on `mcp_server.session_tools.<name>`
-target the same object the submodule functions read/write via `_st.`.
+importable from the module is re-exported here. The completion counters are NOT
+module state: they live in the session doc (``sess['completion']``), read only through
+``core.session.completion.Counters.from_doc`` and written only by
+``completion_run.apply`` (see docs/architecture.md, "Completion verdict").
 """
 import asyncio
 import json
@@ -20,33 +20,10 @@ from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
 from core.taxonomy import BYPASS_REQUIRED_TYPES as _BYPASS_REQUIRED_TYPES
-from mcp_server._app import mcp, _ensure_dict, _session_tools_called
+from mcp_server._app import mcp, _ensure_dict
 from mcp.server.fastmcp import Context
 
 _background_tasks: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive
-
-# Track completion attempts — after _MAX_COMPLETE_ATTEMPTS the scan escalates to the
-# HIR_FORCE_COMPLETE human-override valve. Kept low (4) so a genuinely-stuck scan
-# reaches a human quickly with the accept-gaps / skip-cells options, instead of the
-# agent silently giving up long before the valve (the observed failure: a findings-rich
-# run stopped at complete_attempts=2 and never escalated). The progress-aware refund
-# below means legitimate one-blocker-at-a-time fixing does NOT accumulate attempts, so
-# a low ceiling only bites truly non-progressing retries.
-_complete_attempts = 0
-_MAX_COMPLETE_ATTEMPTS = 4
-
-# Blocker count from the previous complete() attempt. Under condensed (small/
-# medium) profiles, blockers are surfaced ONE AT A TIME, so a model legitimately
-# fixing them across several complete() calls would otherwise trip the 8-attempt
-# HIR. When the count DROPS (progress), we refund the attempt budget. None = no
-# prior attempt this scan.
-_last_blocker_count: int | None = None
-
-# Counts complete() calls that passed ALL quality checks (no PoC gaps, no missing
-# reproductions, no coverage blockers). Separate from _complete_attempts so that
-# quality-fix attempts do NOT count as genuine analysis passes. The iteration gate
-# uses _analysis_passes, not _complete_attempts.
-_analysis_passes = 0
 
 _QA_STATE_FILENAME = "qa_state.json"
 
@@ -57,7 +34,6 @@ from ._common import (
     _min_iterations,
     _condensed_directives,
     _has_ctf_flag,
-    _effective_tools,
 )
 from .handshake import _client_from_ctx, _record_handshake_client
 from .start_helpers import (
@@ -68,40 +44,10 @@ from .start_helpers import (
     _start_first_move,
 )
 from .start import _start_response, _do_start, _do_start_async
-from .integrity_gates import (
-    _skipped_no_evidence_blocker,
-    _integrity_blockers,
-    _na_untooled_blocker,
-    _injection_breadth_blocker,
-    _suspect_na_cells,
-)
-from .coverage_gates import (
-    _floor_view,
-    _rich_exploitation,
-    _CROSSCUTTING_CELL_TYPES,
-    _INJECTION_FINDING_KEYWORDS,
-    _findings_mapped_blocker,
-    _completeness_blockers,
-    _coverage_blockers,
-)
-from .completion_gates import (
-    _qa_blockers,
-    _gate_blockers,
-    _escalation_lead_blockers,
-    _finding_quality_blockers,
-    _collect_completion_blockers,
-)
 from .whitebox import _is_whitebox_scan, _deepen_brief_condensed, _deepen_brief_whitebox
 from .deepen import _deepen_steps_pass1, _deepen_steps_pass2, _deepen_brief
-from .blocker_response import (
-    _pending_steer_block,
-    _BLOCKER_PRIORITY,
-    _blocker_priority,
-    _build_blocker_response,
-)
+from .blocker_response import _pending_steer_block
 from .complete import (
-    _persist_completion_counters,
-    _thorough_gate,
     _autoclose_crosscutting_best_effort,
     _do_complete,
 )
@@ -112,7 +58,6 @@ from .recovery import (
     _INJECTION_TOOL_MAP,
     _determine_resume_step,
     _check_coverage_integrity,
-    _TERMINAL_SCAN_STATUSES,
     _terminal_recovery_brief,
     _do_recovery,
 )
@@ -297,9 +242,12 @@ async def _dispatch_async_action(action: str, opts: dict) -> str | None:
         return await _do_setup_gate(opts)
     if action == "complete":
         # Async so we can propagate app-wide cross-cutting verdicts to their cells
-        # (best-effort) before the completion gate evaluates coverage.
-        await _autoclose_crosscutting_best_effort()
-        return _do_complete()
+        # (best-effort) before the completion gate evaluates coverage — only on a LIVE scan
+        # (C12): never a cell write on a finished, cleared or paused scan.
+        from .completion_run import accepting
+        if accepting():
+            await _autoclose_crosscutting_best_effort()
+        return _do_complete(opts.get("notes"))
     if action == "set_skill":
         return await _do_set_skill_async(opts)
     if action == "start":

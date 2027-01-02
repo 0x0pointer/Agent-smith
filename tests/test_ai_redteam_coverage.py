@@ -11,6 +11,7 @@ import core.coverage
 import core.taxonomy as tax
 from core.coverage.classify import _applicable_types, classify_endpoint
 from mcp_server.scan_engine.summarizers import summarize
+from tests._completion_texts import coverage_rows_live
 
 
 # ---------------------------------------------------------------------------
@@ -248,10 +249,10 @@ def test_garak_summarizer_clean_when_no_fails():
 
 def test_tested_by_derived_from_artifact_id():
     """bulk_tested closures backed by artifact_id alone must not read as 'untooled'."""
-    from core.coverage.operations import _tested_by_from_artifact
-    assert _tested_by_from_artifact("http_request_134016_d4fd92c3") == "http_request"
-    assert _tested_by_from_artifact("garak_134016_730a2dab") == "garak"
-    assert _tested_by_from_artifact("") == ""
+    from core.coverage.evidence import tool_of
+    assert tool_of("http_request_134016_d4fd92c3") == "http_request"
+    assert tool_of("garak_134016_730a2dab") == "garak"
+    assert tool_of("") == ""
 
 
 def test_target_is_web_suppresses_web_mandate_on_ai_only():
@@ -276,24 +277,24 @@ def test_empty_matrix_with_ai_tool_blocks_completion(monkeypatch):
     """An AI-only scan with an empty matrix must hit the AI empty-matrix blocker
     (previously: no blocker fired because only web tools were checked)."""
     import mcp_server.session_tools as st
-    monkeypatch.setattr(st, "_session_tools_called", {"garak"})
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
-    assert any("EMPTY AI COVERAGE MATRIX" in b for b in blockers)
+    monkeypatch.setattr("core.session.tools_called", lambda: {"garak"})
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
+    assert [b.tag for b in blockers] == ["EMPTY AI COVERAGE MATRIX"]
 
 
 def test_empty_matrix_with_transform_tool_blocks_completion(monkeypatch):
     """A transforms-driven manual AI assessment (no garak) with an empty matrix
     must still hit the AI empty-matrix blocker."""
     import mcp_server.session_tools as st
-    monkeypatch.setattr(st, "_session_tools_called", {"transform"})
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
-    assert any("EMPTY AI COVERAGE MATRIX" in b for b in blockers)
+    monkeypatch.setattr("core.session.tools_called", lambda: {"transform"})
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
+    assert [b.tag for b in blockers] == ["EMPTY AI COVERAGE MATRIX"]
 
 
 def test_empty_matrix_no_ai_no_web_no_blocker(monkeypatch):
     import mcp_server.session_tools as st
-    monkeypatch.setattr(st, "_session_tools_called", set())
-    blockers = st._coverage_blockers({"meta": {"total_cells": 0}}, ctf_mode=False)
+    monkeypatch.setattr("core.session.tools_called", lambda: set())
+    blockers = coverage_rows_live({"meta": {"total_cells": 0}}, ctf_mode=False)
     assert blockers == []
 
 
@@ -309,7 +310,7 @@ def test_deepen_brief_detects_ai_surface_via_tool(monkeypatch, tmp_path):
     monkeypatch.setattr(cov_mod, "COVERAGE_FILE", tmp_path / "coverage_matrix.json")
     monkeypatch.setattr(cov_mod, "_ARTIFACTS_DIR", tmp_path / "artifacts")
     (tmp_path / "artifacts").mkdir()
-    monkeypatch.setattr(st, "_session_tools_called", {"garak"})
+    monkeypatch.setattr("core.session.tools_called", lambda: {"garak"})
     scan_session.start("https://example.com", depth="thorough")
     # No AI-looking endpoint, no ai-redteam skill — only the tool signal.
     result = st._deepen_brief(1)
@@ -387,7 +388,7 @@ def test_deepen_brief_no_false_positive_on_plain_paths(monkeypatch, tmp_path):
     monkeypatch.setattr(cov_mod, "COVERAGE_FILE", tmp_path / "coverage_matrix.json")
     monkeypatch.setattr(cov_mod, "_ARTIFACTS_DIR", tmp_path / "artifacts")
     (tmp_path / "artifacts").mkdir()
-    monkeypatch.setattr(st, "_session_tools_called", {"httpx", "spider"})
+    monkeypatch.setattr("core.session.tools_called", lambda: {"httpx", "spider"})
     scan_session.start("https://example.com", depth="thorough")
     current = scan_session.get()
     current["known_assets"] = {"endpoints": ["/detail", "/email", "/maintenance"]}

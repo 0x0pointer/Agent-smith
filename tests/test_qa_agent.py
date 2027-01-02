@@ -6,6 +6,7 @@ No regex parsing of summary text.
 """
 import asyncio
 import json
+import time
 import pytest
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -638,13 +639,19 @@ async def test_cycle_skips_when_quick_log_is_empty(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cycle_skips_when_no_new_alerts(tmp_path, monkeypatch):
+async def test_cycle_with_no_alerts_writes_the_empty_state(tmp_path, monkeypatch):
+    """C5: an alert-free cycle RECORDS it — {alerts: [], updated_at} — so the completion gate
+    reads a fresh, empty QA state instead of a missing / stale one."""
+    from datetime import datetime
     qa_state = _setup_cycle_files(tmp_path, monkeypatch)
     monkeypatch.setattr(core.quick_log, "quick_log",
                         _mock_ql(entries=[_tool_entry(offset_min=2)]))
     daemon = QADaemon()
     await daemon._cycle()
-    assert not qa_state.exists()
+    data = json.loads(qa_state.read_text())
+    assert data["alerts"] == []
+    assert datetime.fromisoformat(data["updated_at"]).timestamp() == pytest.approx(
+        time.time(), abs=60)
 
 
 @pytest.mark.asyncio
@@ -836,21 +843,20 @@ async def test_cycle_handles_corrupt_qa_state_gracefully(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cycle_skips_write_when_alerts_unchanged(tmp_path, monkeypatch):
+async def test_cycle_clears_a_resolved_blocking_alert(tmp_path, monkeypatch):
+    """C5: the condition behind the previous cycle's blocking alert no longer holds — the cycle
+    clears it (alerts=[]) and keeps the history, instead of leaving it to block forever."""
     qa_state = _setup_cycle_files(tmp_path, monkeypatch)
-    existing_alert = {"code": "BULK_MARKING", "urgency": "high", "blocking": True,
-                      "message": "Bulk-marking detected: 15 N/A cells have no tested_by tool — run actual tools before marking N/A"}
     qa_state.write_text(json.dumps({
         "ts": "2026-01-01T00:00:00+00:00",
-        "alerts": [existing_alert],
-        "history": [],
+        "alerts": [{"code": "BULK_MARKING", "urgency": "high", "blocking": True, "message": "m"}],
+        "history": [{"ts": "2026-01-01T00:00:00+00:00", "alerts": []}],
     }))
     monkeypatch.setattr(core.quick_log, "quick_log",
                         _mock_ql(entries=[_tool_entry(offset_min=2)]))
-    daemon = QADaemon()
-    mtime_before = qa_state.stat().st_mtime
-    await daemon._cycle()
-    assert qa_state.stat().st_mtime == mtime_before
+    await QADaemon()._cycle()
+    data = json.loads(qa_state.read_text())
+    assert data["alerts"] == [] and len(data["history"]) == 1 and data["updated_at"]
 
 
 @pytest.mark.asyncio
@@ -1069,7 +1075,7 @@ def test_na_abuse_fires_high_na_rate(tmp_path, monkeypatch):
 
     matrix = (
         [{"status": "not_applicable"}] * 8 +
-        [{"status": "tested"}] * 2
+        [{"status": "tested_clean"}] * 2
     )
     alert = _check_na_abuse({"matrix": matrix})
     assert alert is not None
@@ -1086,7 +1092,7 @@ def test_na_abuse_directive_injected(tmp_path, monkeypatch):
 
     matrix = (
         [{"status": "not_applicable"}] * 8 +
-        [{"status": "tested"}] * 2
+        [{"status": "tested_clean"}] * 2
     )
     _check_na_abuse({"matrix": matrix})
     q = st_mod.SteeringQueue()

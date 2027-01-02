@@ -74,11 +74,9 @@
 
     // Build required-skills map: name → gate info
     const requiredMap = {};
-    for (const gate of (s.gates || [])) {
-      if (gate.status === 'pending') {
-        for (const skill of (gate.required_skills || [])) {
-          if (!requiredMap[skill]) requiredMap[skill] = gate;
-        }
+    for (const gate of ((window._phaseData || {}).gates || [])) {
+      for (const skill of gate.required_skills) {
+        if (!requiredMap[skill]) requiredMap[skill] = (s.gates || []).find(g => g.id === gate.id) || gate;
       }
     }
 

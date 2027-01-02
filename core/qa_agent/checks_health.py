@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 
 import core.qa_agent as _qa
 from core.session import deep_pivot_enabled
+from core.session.completion import hir_options as _hir_options
 from ._util import _ts_age_secs
 from .hir import _hir
 
@@ -173,12 +174,13 @@ def _check_budget_limit(session_data: dict, coverage_data: dict) -> dict | None:
             "The scan cannot complete all planned testing within the current budget."
         ),
         tried=[f"{calls_used} tool calls consumed"],
-        options=[
+        # C3b: stored == displayed em-dash options, so the dashboard's ACCEPT_PARTIAL is terminal
+        options=list(_hir_options([
             "EXTEND: Increase max_tool_calls — specify new limit and I will continue",
             "PRIORITIZE: Tell me which endpoint types or findings to focus on — I will test those and skip the rest",
             "ACCEPT_PARTIAL: Complete now with documented coverage gaps in the report",
             "ABORT: Stop the scan immediately",
-        ],
+        ])),
     )
     return {
         "code": "HIR_BUDGET_LIMIT", "urgency": "high", "blocking": False,

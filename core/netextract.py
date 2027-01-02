@@ -1,9 +1,10 @@
-"""Internal-host / IP extraction from free text (finding evidence, tool output).
+"""Host identity: which hosts a text names, which of them are internal, which are the
+scanner's own, which are worth pivoting to, and which names mean the same host.
 
-Shared by the knowledge-graph builder (draws REACHES pivot edges) and the
-deep-pivot asset promoter (``core.pivot`` — promotes SSRF/RCE-discovered internal
-hosts into ``known_assets.ips`` so they can be scanned). Pure stdlib, no side
-effects, no session state.
+Two questions are asked of the same text and deliberately answered differently:
+``extract_internal_hosts`` — hosts worth PROMOTING as pivot-scan targets (no loopback, no
+link-local) — and ``mentioned_hosts`` — hosts worth DRAWING in the knowledge graph (loopback
+and recorded assets included). Pure stdlib, no session state.
 
 Only INTERNAL addresses are trusted from prose without an asset record: a public
 dotted-quad is indistinguishable from a 4-part software version ("sqlmap 1.7.2.1"),
@@ -24,14 +25,34 @@ _INTERNAL_NAME_RE = re.compile(
     r"(?<![\w.-])[a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)*"
     r"\.(?:svc\.cluster\.local|cluster\.local|internal|consul)\.?(?![\w.-])", re.I)
 
-_META_HOSTS = ("metadata.google.internal", "169.254.169.254", "169.254.170.2",
-               "kubernetes.default.svc.cluster.local", "kubernetes.default.svc",
-               "kubernetes.default")
+# Tool output is often a JSON-encoded blob where a newline/tab is the TWO characters backslash+n
+# (or t/r/f/v), not a real control char. The `<label>.<suffix>` regex then matches across the
+# escape, gluing the escape letter onto the next host ("…local\nredis…" → "nredis…"). Normalise
+# these escape sequences to a space before extraction so host boundaries are clean.
+_ESCAPE_WS_RE = re.compile(r"\\[nrtfv]")
+
+# Bare DNS SEARCH-suffixes the `<label>.<suffix>` regex also matches when the "label" is itself a
+# suffix token (svc.cluster.local, cluster.local, default.svc.cluster.local). These are search
+# domains / namespace suffixes, never a scannable host — a real service always has a service label
+# in front (``<svc>.svc.cluster.local``). Dropped after extraction.
+_BARE_DNS_SUFFIXES = frozenset({
+    "svc.cluster.local", "cluster.local", "svc.cluster", "cluster.local.",
+    "default.svc.cluster.local", "svc", "local", "cluster",
+})
+
+_METADATA_HOSTS = ("metadata.google.internal", "169.254.169.254", "169.254.170.2",
+                   "kubernetes.default.svc.cluster.local", "kubernetes.default.svc",
+                   "kubernetes.default")
 
 # SCANNER-OWN infrastructure — reachable only because the scanner itself is containerized,
 # and NEVER a pentest target. Promoting these wastes the pivot on the Kali container's own
 # Docker bridge + the Docker Desktop gateway (the exact over-promotion seen in the field:
 # 172.17.0.2 = Kali's own eth0, 192.168.65.x / host.docker.internal = Docker Desktop vpnkit).
+_SCANNER_INFRA_NETS = ("172.17.", "172.18.", "192.168.65.")
+# Smith's user-defined pentest Docker networks. NOT excluded from promotion — a target's own
+# compose network commonly lands here — only flagged: a DIRECT Kali scan of such an address hits
+# Kali's own neighbour (the bogus 172.20.0.2:5000 the investigation caught).
+SMITH_COLLISION_NETS = ("172.19.", "172.20.")
 # Names: anything under the Docker Desktop internal domains.
 _SCANNER_INFRA_NAME_SUFFIXES = (".docker.internal",)
 _SCANNER_INFRA_NAMES = frozenset({
@@ -136,11 +157,7 @@ def _scanner_infra_ip(ip: str) -> bool:
     bare = ip.split(":", 1)[0]
     if bare in _SCANNER_OWN_IPS:
         return True
-    o = bare.split(".")
-    if len(o) != 4 or not all(p.isdigit() for p in o):
-        return False
-    a, b, c = int(o[0]), int(o[1]), int(o[2])
-    return (a == 172 and b in (17, 18)) or (a == 192 and b == 168 and c == 65)
+    return looks_like_ip(bare) and bare.startswith(_SCANNER_INFRA_NETS)
 
 
 def _scanner_infra_host(host: str) -> bool:
@@ -198,7 +215,7 @@ def internal_ip(ip: str) -> bool:
 def collapse_ports(hosts: set) -> set:
     """Drop a host:port form when its bare host is also present, so one host doesn't
     become two entries (10.0.0.5 + 10.0.0.5:8080)."""
-    bare = {h.split(":")[0] for h in hosts}
+    bare = {h for h in hosts if ":" not in h}
     return {h for h in hosts if ":" not in h or h.split(":")[0] not in bare}
 
 
@@ -209,14 +226,30 @@ def scannable_internal_ip(ip: str) -> bool:
     A reflected ``127.0.0.1`` is the target's (or, from the Kali container, the scanner's)
     OWN localhost, not a pivotable host; generic link-local is not a pivot target either.
     The two real cloud-metadata endpoints (169.254.169.254 / .170.2) are still caught by the
-    ``_META_HOSTS`` branch in ``extract_internal_hosts``, independent of this check. The
-    unrestricted ``internal_ip`` is kept for the knowledge-graph layer (visualization)."""
+    metadata branch of ``_named_hosts``, independent of this check. ``mentioned_hosts`` uses the
+    unrestricted ``internal_ip`` instead (visualization)."""
     if not internal_ip(ip):
         return False
     if _scanner_infra_ip(ip):          # the scanner's own Docker bridge / Desktop gateway
         return False
     a, b = (int(x) for x in ip.split(":", 1)[0].split(".")[:2])
     return not (a == 127 or (a == 169 and b == 254))
+
+
+def _named_hosts(text: str, accept_ip) -> set[str]:
+    """Hosts named in `text`: IPs passing `accept_ip` (any ``:port`` kept), internal/cloud DNS
+    names and metadata endpoints — minus the scanner's own fabric and bare DNS search suffixes."""
+    text = _ESCAPE_WS_RE.sub(" ", text or "")
+    low = text.lower()
+    # .rstrip('.') so a sentence-final host ("…10.0.0.9." / "…cluster.local.") normalizes.
+    out = {tok for tok in (mo.group(0).lower().rstrip(".") for mo in _IP_RE.finditer(text))
+           if accept_ip(tok)}
+    out |= {mo.group(0).lower().rstrip(".") for mo in _INTERNAL_NAME_RE.finditer(text)}
+    # Cloud/k8s metadata hosts nest as substrings (kubernetes.default ⊂ …svc ⊂ …cluster.local);
+    # keep only the maximal match so one host doesn't explode into several.
+    metas = [meta for meta in _METADATA_HOSTS if meta in low]
+    out |= {mh for mh in metas if not any(mh != o and mh in o for o in metas)}
+    return {h for h in out if not _scanner_infra_host(h) and h not in _BARE_DNS_SUFFIXES}
 
 
 def extract_internal_hosts(text: str) -> set[str]:
@@ -233,22 +266,53 @@ def extract_internal_hosts(text: str) -> set[str]:
     only ever dead-ends. A genuine SSRF-to-localhost reach is still captured as an SSRF *finding* and
     as the knowledge-graph REACHES edge (via mechanism_of) — just not as a pivot-scan target.
     """
-    if not text:
-        return set()
-    low = text.lower()
-    out: set = set()
-    for mo in _IP_RE.finditer(text):
-        tok = mo.group(0).lower().rstrip(".")
-        if scannable_internal_ip(tok):             # loopback / link-local / scanner-fabric excluded
-            out.add(tok.split(":", 1)[0])          # drop :port → bare IP
-    out |= {mo.group(0).lower().rstrip(".") for mo in _INTERNAL_NAME_RE.finditer(text)}
-    # Cloud/k8s metadata hosts nest as substrings (kubernetes.default ⊂ …svc ⊂ …cluster.local);
-    # keep only the maximal match so one host doesn't explode into several.
-    metas = [meta for meta in _META_HOSTS if meta in low]
-    out |= {mh for mh in metas if not any(mh != o and mh in o for o in metas)}
-    # Drop the scanner's own container/gateway infra (Docker bridge + Desktop vpnkit) — it's
-    # reachable only because the scanner is containerized, never a pivot target.
-    return {h for h in out if not _scanner_infra_host(h)}
+    return {h.split(":", 1)[0] for h in _named_hosts(text, scannable_internal_ip)}
+
+
+def mentioned_hosts(text: str, recorded=()) -> set[str]:
+    """The knowledge-graph variant: hosts named in a finding's evidence, INCLUDING loopback and
+    link-local (an SSRF that reached 127.0.0.1 is worth drawing, though never worth scanning),
+    with ports kept. Public names and IPs qualify only when already in `recorded` — matched on a
+    word boundary with a length floor, since a raw substring test links a short name ('api')
+    into unrelated prose ('rapid')."""
+    low = (text or "").lower()
+    out = _named_hosts(text, internal_ip)
+    out |= {a for a in recorded
+            if len(a) >= 4 and re.search(rf"(?<![\w.-]){re.escape(a)}(?![\w.-])", low)}
+    return collapse_ports(out)
+
+
+# A K8s service's short name and its FQDN are the SAME host.
+_CLUSTER_SUFFIXES = (".svc.cluster.local", ".cluster.local", ".svc")
+
+
+def host_identity(host: str) -> str:
+    """The key two names share when they mean the same host: no port, and a K8s service's
+    short-name / FQDN variants reduced to one form."""
+    h = (host or "").strip().lower().split(":", 1)[0].rstrip(".")
+    for suf in _CLUSTER_SUFFIXES:
+        if h.endswith(suf):
+            return h[: -len(suf)]
+    return "kubernetes.default" if h.startswith("kubernetes.default") else h
+
+
+def is_metadata_host(host: str) -> bool:
+    """True for a cloud/K8s metadata endpoint — reachable from any pod, so reaching one says
+    nothing about an internal network being exposed."""
+    return host in _METADATA_HOSTS
+
+
+def in_smith_network(host: str) -> bool:
+    """True when `host` sits in smith's own pentest Docker ranges (advisory flag only)."""
+    return (host or "").startswith(SMITH_COLLISION_NETS)
+
+
+_HOST_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,253})$")
+
+
+def valid_host(host) -> bool:
+    """True when `host` is a bare IP or hostname, safe to place in a shell command."""
+    return bool(_HOST_RE.match(str(host or "").strip()))
 
 
 def looks_like_ip(host: str) -> bool:

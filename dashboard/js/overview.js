@@ -8,14 +8,15 @@ function ovEsc(s) {
 }
 
 async function pollOverview() {
-  const [findings, coverage, session, graph] = await Promise.all([
+  const [findings, coverage, session, graph, usage] = await Promise.all([
     fetch(`/api/findings?_=${Date.now()}`).then(r => r.ok ? r.json() : {}).catch(() => ({})),
     fetch(`/api/coverage?_=${Date.now()}`).then(r => r.ok ? r.json() : {}).catch(() => ({})),
     fetch(`/api/session?_=${Date.now()}`).then(r => r.ok ? r.json() : {}).catch(() => ({})),
     fetch(`/api/graph?_=${Date.now()}`).then(r => r.ok ? r.json() : {}).catch(() => ({})),
+    fetch(`/api/skill-usage?_=${Date.now()}`).then(r => r.ok ? r.json() : {}).catch(() => ({})),
   ]);
   ovRenderKpis(findings.findings || [], coverage.meta || {}, session);
-  ovRenderAttention(session, findings.findings || []);
+  ovRenderAttention(session, findings.findings || [], usage);
   ovRenderChains(graph.candidate_chains || []);
   ovRenderTopFindings(findings.findings || []);
   ovRenderNext(graph);
@@ -47,17 +48,20 @@ function ovRenderKpis(findings, covMeta, session) {
     tile('Scan', ovEsc(status), 'ov-kpi-status');
 }
 
-function ovRenderAttention(session, findings) {
+function ovRenderAttention(session, findings, usage) {
   const el = document.getElementById('ov-attention'); if (!el) return;
   const items = [];
-  const gates = session.pending_gates || [];
+  const gates = (window._phaseData || {}).gates || [];
   gates.forEach(g => items.push({ icon: '⛔', text: `Gate: ${ovEsc(g.id || g)} — ${ovEsc((g.required_skills || []).join(', '))}`, cls: 'ov-att-gate' }));
   if (session.intervention_required) items.push({ icon: '⏸', text: 'Human intervention required — see the banner above', cls: 'ov-att-hir' });
+  // What the last completion attempt was blocked by, as completion itself decided it.
+  (session.completion_verdict?.blockers || []).slice(0, 5).forEach(b => items.push({
+    icon: '⛔', text: `Finishing was blocked: ${ovEsc(b.tag)} — ${ovEsc(b.why)}`, cls: 'ov-att-gate' }));
   // Deep-pivot (danger/benchmark): promoted internal hosts + their scan status.
-  const na = session.surface_coverage?.['network-assess'] || {};
+  const na = (usage || {})['network-assess'] || {};
   const disc = na.discovered || [], cov = na.covered || [], unr = na.unreachable || [];
   if (disc.length) {
-    const pend = disc.filter(h => !cov.includes(h) && !unr.includes(h));
+    const pend = na.pending || [];
     items.push({
       icon: pend.length ? '🧭' : '✓',
       text: `Deep-pivot: ${disc.length} internal host(s) — ${cov.length} scanned, `

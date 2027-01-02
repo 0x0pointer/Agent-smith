@@ -1,11 +1,13 @@
 """session(action='recovery') — compact resume brief after compaction."""
 import json
 
+from core.run_status import FINISHED
 from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
+from core.session.completion_gates import pending_leads
+from core.session.readiness import owed_gates
 
-import mcp_server.session_tools as _st
 from .recovery_build import (
     _build_recovery_result,
     _concrete_next_call,
@@ -53,10 +55,10 @@ def _check_coverage_integrity(matrix: list[dict], tools_run: set[str]) -> list[s
     warnings: list[str] = []
 
     # Cells marked tested/vulnerable that cite no test evidence (artifact_id)
-    from core.coverage import cell_has_test_evidence
+    from core.coverage.health import is_untooled
     by_type: dict[str, list[str]] = {}
     for c in matrix:
-        if c["status"] in ("tested_clean", "vulnerable") and not cell_has_test_evidence(c):
+        if is_untooled(c):
             by_type.setdefault(c["injection_type"], []).append(c["id"])
     for inj, ids in by_type.items():
         warnings.append(
@@ -78,11 +80,6 @@ def _check_coverage_integrity(matrix: list[dict], tools_run: set[str]) -> list[s
     return warnings
 
 
-_TERMINAL_SCAN_STATUSES = (
-    "complete", "incomplete_with_unresolved_blockers", "limit_reached",
-)
-
-
 def _terminal_recovery_brief(scan_status: str, current: dict) -> str | None:
     """Recovery brief for a STOPPED scan, or None when the scan isn't terminal.
 
@@ -91,14 +88,14 @@ def _terminal_recovery_brief(scan_status: str, current: dict) -> str | None:
         stopped scan (adjudicate every pending finding, then stop), and
       - the plain SCAN_COMPLETED brief otherwise (stop, the scan is over).
     """
-    if scan_status not in _TERMINAL_SCAN_STATUSES:
+    if scan_status not in FINISHED:
         return None
     if current.get("triage_requested"):
         try:
             from core.findings import _load as _load_findings
-            from core.adjunction import pending_findings
+            from core.adjunction import TRIAGE_SEVERITIES, pending_findings
             from core.adjunction.directive import build_adjudication_directive
-            pending = pending_findings(_load_findings())
+            pending = pending_findings(_load_findings(), severities=TRIAGE_SEVERITIES)
         except Exception:
             pending = []
         return json.dumps({
@@ -188,29 +185,17 @@ def _do_recovery():
         if c["status"] == "in_progress"
     ]
 
-    # Count only CLOSEABLE pending cells for the exit-ramp — the no-autocloser
-    # cross-cutting types (rate_limit/method_tampering/jwt/race/bfla) are excluded
-    # from the coverage floor too, so telling the agent to "drain ALL pending" over
-    # cells nothing can close contradicts the gate and sends it chasing uncloseable
-    # work. Aligns recovery with coverage_gates._floor_view.
-    from mcp_server.session_tools.coverage_gates import _NO_AUTOCLOSER_TYPES
-    pending_count = sum(
-        1 for c in cov.get("matrix", [])
-        if c["status"] == "pending" and c.get("injection_type") not in _NO_AUTOCLOSER_TYPES
-    )
+    # Count what Phase B still owes, so "drain ALL pending" never covers cells nothing can close.
+    from core.coverage import health
+    pending_count = health.counts(cov.get("matrix", []))["outstanding"]
 
     # Findings with pending escalation leads
     data = findings_store._load()
-    pending_escalations = []
-    for f in data.get("findings", []):
-        leads = [l for l in f.get("escalation_leads", [])
-                 if isinstance(l, dict) and l.get("status") == "pending"]
-        if leads:
-            pending_escalations.append({
-                "finding_id": f["id"],
-                "title": f["title"],
-                "pending_leads": [l.get("lead") for l in leads],
-            })
+    leads_by_finding: dict = {}
+    for f, lead in pending_leads(data):
+        leads_by_finding.setdefault(f["id"], {"finding_id": f["id"], "title": f["title"], "pending_leads": []}
+                                    )["pending_leads"].append(lead.get("lead"))
+    pending_escalations = list(leads_by_finding.values())
 
     # Saturation-driven phase transition (exploit → coverage → synthesis), then read the
     # current phase so the next-call + brief are phase-aware.
@@ -218,19 +203,12 @@ def _do_recovery():
     from core.session import phases as _phases
     phase = _phases.current_phase(scan_session.get() or current)
 
-    tools_run = _st._effective_tools()
+    tools_run = scan_session.tools_called()
     resume_step = _determine_resume_step(current, tools_run)
     integrity_warnings = _check_coverage_integrity(cov.get("matrix", []), tools_run)
 
     # Pending gates
-    unsatisfied_gates = [
-        {
-            "gate_id": g["id"],
-            "trigger": g["trigger"],
-            "missing_skills": sorted(set(g["required_skills"]) - set(g.get("satisfied_skills", []))),
-        }
-        for g in scan_session.pending_gates()
-    ]
+    unsatisfied_gates = owed_gates(scan_session.get() or current)
 
     # Profile-aware: limit cells shown in recovery for small models
     from mcp_server.scan_engine.budget import get_profile

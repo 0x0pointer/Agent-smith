@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 
-import core.session as _sess
+from core import paths as _paths
 from core.client_patterns import classify_client
 
 # MCP SSE listen port — must match start-mcp-server.sh. The caller-detection
@@ -158,15 +158,15 @@ def _resolve_client_for_pid(pid: int) -> str | None:
 
 
 def _persist_smith_caller(info: dict) -> None:
-    """Mirror the captured caller into logs/smith.pid + logs/smith.client so
+    """Mirror the captured caller into this scan's own logs/smith.pid + smith.client (a control-plane
+    worker's are in its run directory: writing the repo root's would replace the local scan's) so
     the dashboard's existing PID-file check picks it up unchanged. Failure
     is non-fatal — the in-memory smith_proc field is still authoritative."""
     if not info:
         return
     try:
-        log_dir = _sess._REPO_ROOT / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "smith.pid").write_text(str(info["pid"]))
-        (log_dir / "smith.client").write_text(info["client"])
+        _paths.SMITH_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _paths.SMITH_PID_FILE.write_text(str(info["pid"]))
+        _paths.SMITH_CLIENT_FILE.write_text(info["client"])
     except OSError:
         pass

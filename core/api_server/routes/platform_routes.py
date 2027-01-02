@@ -22,6 +22,8 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import core.api_server as _api
+from core.coverage import health
+from core.run_status import ACTIVE
 
 from ._common import router
 
@@ -30,7 +32,6 @@ _LOG = logging.getLogger(__name__)
 LOCAL_RUN_ID = "local"
 _MAX_RUNS = 300
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
-_ACTIVE = {"starting", "running", "intervention_required"}
 _OPEN_WISH = {"", "open", "pending", "requested"}
 
 
@@ -78,9 +79,8 @@ def _finding_counts(findings: list) -> dict:
 
 
 def _coverage_progress(coverage: dict | None) -> dict:
-    cells = (coverage or {}).get("matrix") or []
-    total = len(cells)
-    done = sum(1 for c in cells if isinstance(c, dict) and str(c.get("status") or "pending") != "pending")
+    n = health.counts((coverage or {}).get("matrix") or [])
+    total, done = n["total"], n["addressed"]
     return {"total": total, "done": done, "pct": round(100 * done / total) if total else 0}
 
 
@@ -93,7 +93,7 @@ def _needs_you(status: str, session: dict, wishlist: dict | None) -> list[str]:
     this guard those showed on the home "Needs you" panel forever (#4).
     """
     reasons: list[str] = []
-    if status not in _ACTIVE and status != "idle":
+    if status not in ACTIVE and status != "idle":
         return reasons
     from core.session import intervention_pending
     if status == "intervention_required" or intervention_pending(session):
@@ -117,7 +117,7 @@ def _run_summary(row: dict, session: dict, findings: dict, coverage: dict | None
         "target": target,
         "app": app_key(target),
         "status": status,
-        "active": status in _ACTIVE,
+        "active": status in ACTIVE,
         "depth": row.get("depth") or session.get("depth") or "",
         "created_at": row.get("created_at") or session.get("started") or "",
         "updated_at": row.get("updated_at") or session.get("finished") or "",
@@ -136,9 +136,9 @@ def _run_summary(row: dict, session: dict, findings: dict, coverage: dict | None
 
 def _is_whitebox(row: dict) -> bool:
     """True when the scan was started with a source-code folder."""
-    from control_plane import orchestrator
+    from control_plane import launch
 
-    return bool(orchestrator.run_codebase(row.get("workdir")))
+    return bool(launch.codebase_of(row.get("workdir")))
 
 
 def _local_run() -> tuple[dict, dict, dict] | None:

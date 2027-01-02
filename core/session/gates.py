@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import core.session as _sess
+from core.run_status import ACTIVE
 
 
 def trigger_gate(gate_id: str, trigger: str, required_skills: list[str]) -> dict | None:
@@ -266,12 +267,15 @@ _SKILL_DEEP_REQUIREMENTS = {
 }
 
 
-def _skill_did_tool(skill_name: str, tool_name: str) -> bool:
-    """True if ``tool_name`` fired while ``skill_name`` was the active skill."""
-    if not tool_name or _sess._current is None:
+def _skill_did_tool(skill_name: str, tool_name: str, sess: dict | None = None) -> bool:
+    """True if ``tool_name`` fired while ``skill_name`` was the active skill. ``sess`` defaults to
+    the live session (``_sess._current``)."""
+    if sess is None:
+        sess = _sess._current
+    if not tool_name or sess is None:
         return False
     return any(e.get("skill") == skill_name and tool_name in (e.get("tools") or [])
-               for e in _sess._current.get("skill_history", []))
+               for e in sess.get("skill_history", []) or [])
 
 
 # Fix 4 — the deep hunt skills. On the DEEP/enforcing profile each must have MINED its surface, not
@@ -288,7 +292,8 @@ _HUNT_MINE_MIN_CALLS = 3   # ≥3 attributable tool CALLS — distinguishes a re
                            # fires many more (an http-only SQLi hunt alone is dozens of calls).
 
 
-def _hunt_skill_mined(skill_name: str) -> bool:
+def _hunt_skill_mined(skill_name: str, sess: dict | None = None,
+                      enforce_deep: bool | None = None) -> bool:
     """Whether a hunt skill has done enough attributable work to count as a real deep pass (Fix 4).
     True (no extra bar) for non-hunt skills and on weak profiles. On the deep profile a hunt skill
     needs ≥``_HUNT_MINE_MIN_CALLS`` attributable tool CALLS, OR a 2nd re-invocation (its history has
@@ -296,16 +301,22 @@ def _hunt_skill_mined(skill_name: str) -> bool:
     single call. Keyed on the non-deduped ``tool_calls`` counter (NOT distinct tool names), so a
     deep single-tool hunt (dozens of http_request calls) is NEVER mistaken for a rubber-stamp and
     can't stall. Legacy entries without ``tool_calls`` fall back to 'has ≥1 tool' so an older
-    session is not retro-blocked. Fail-safe → True (never wedges a gate on a read error)."""
+    session is not retro-blocked. ``sess`` defaults to the live session and ``enforce_deep`` to
+    the global profile (``phases._enforce_deep_skills()``, resolved lazily at call time).
+    Fail-safe → True (never wedges a gate on a read error)."""
     try:
         if skill_name not in _HUNT_MINE_SKILLS:
             return True
-        from core.session.phases import _enforce_deep_skills
-        if not _enforce_deep_skills():
+        if enforce_deep is None:
+            from core.session.phases import _enforce_deep_skills
+            enforce_deep = _enforce_deep_skills()
+        if not enforce_deep:
             return True   # weak profile — single touch counts (avoid game-then-stall)
-        if _sess._current is None:
+        if sess is None:
+            sess = _sess._current
+        if sess is None:
             return True
-        entries = [e for e in _sess._current.get("skill_history", [])
+        entries = [e for e in sess.get("skill_history", []) or []
                    if e.get("skill") == skill_name and e.get("worked")]
         if len(entries) >= 2:
             return True   # the model came back to the skill a second time — a real pass
@@ -318,38 +329,43 @@ def _hunt_skill_mined(skill_name: str) -> bool:
         return True
 
 
-def _coverage_types_tested(types) -> bool:
+def _coverage_types_tested(types, matrix: dict | None = None) -> bool:
     """True if at least one matrix cell of these injection types was TESTED **with the
     attack toolchain** (closed with a redteam/transform/garak artifact, not a bare
     http() probe). Closing an LLM cell off one http() request is the first-try fallacy
-    (issue #248) — it must not satisfy the ai-redteam deep requirement. Deferred import
-    + fail-soft so a coverage read never breaks gate evaluation."""
+    (issue #248) — it must not satisfy the ai-redteam deep requirement. ``matrix`` defaults to
+    the on-disk coverage matrix. Deferred import + fail-soft so a coverage read never breaks
+    gate evaluation."""
     if not types:
         return False
     try:
-        import core.coverage as _cov
         from core import taxonomy as _tax
-        cells = _cov._load().get("matrix", [])
+        from core.coverage.health import is_tested
+        if matrix is None:
+            import core.coverage as _cov
+            matrix = _cov._load()
+        cells = (matrix or {}).get("matrix", []) or []
     except Exception:
         return False
     tset = set(types)
 
     def _toolchain_closed(c: dict) -> bool:
-        aid = c.get("artifact_id", "") or ""
-        tool = aid.rsplit("_", 2)[0] if aid.count("_") >= 2 else aid
-        return tool in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES
+        from core.coverage.evidence import tool_of
+        return tool_of(c.get("artifact_id") or "") in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES
 
     return any(c.get("injection_type") in tset
-               and c.get("status") in ("tested_clean", "vulnerable")
+               and is_tested(c)
                and _toolchain_closed(c)
                for c in cells)
 
 
-def _deep_requirement_met(skill_name: str, req: dict) -> bool:
+def _deep_requirement_met(skill_name: str, req: dict, sess: dict | None = None,
+                          matrix: dict | None = None) -> bool:
     """The skill's MANUAL layer ran: its required tool fired under it (A), OR the
-    coverage cells that layer produces are tested (B)."""
-    return (_skill_did_tool(skill_name, req.get("tool", ""))
-            or _coverage_types_tested(req.get("coverage_types", ())))
+    coverage cells that layer produces are tested (B). ``sess`` / ``matrix`` default to the
+    live session and the on-disk matrix."""
+    return (_skill_did_tool(skill_name, req.get("tool", ""), sess)
+            or _coverage_types_tested(req.get("coverage_types", ()), matrix))
 
 
 def skill_deep_requirement_hint(skill_name: str) -> str:
@@ -380,16 +396,29 @@ def skill_worked(skill_name: str) -> bool:
     A skill in ``_SKILL_DEEP_REQUIREMENTS`` (e.g. ai-redteam) needs MORE than "a tool
     fired": its MANUAL layer must be attributable to it too (see _deep_requirement_met),
     so firing garak once can no longer clear the ai-redteam gate — the redteam() attack
-    engine must run, or its LLM attack cells must be tested."""
-    if _sess._current is None:
+    engine must run, or its LLM attack cells must be tested.
+
+    Thin wrapper over the pure ``skill_worked_in`` evaluated against the live session, the
+    on-disk matrix and the global profile."""
+    return skill_worked_in(skill_name, _sess._current, None, None)
+
+
+def skill_worked_in(skill_name: str, sess: dict | None, matrix: dict | None = None,
+                    enforce_deep: bool | None = None) -> bool:
+    """The pure core of ``skill_worked``: evaluate the per-skill bar against an explicit
+    ``sess`` snapshot. ``matrix=None`` reads the on-disk coverage matrix (the ai-redteam deep
+    requirement's cell path) and ``enforce_deep=None`` resolves the global profile lazily — so
+    ``skill_worked(skill) == skill_worked_in(skill, _sess._current, None, None)`` exactly.
+    Never writes."""
+    if sess is None:
         return False
     if not any(e.get("skill") == skill_name and e.get("worked")
-               for e in _sess._current.get("skill_history", [])):
+               for e in sess.get("skill_history", []) or []):
         return False
     req = _SKILL_DEEP_REQUIREMENTS.get(skill_name)
-    if req and not _deep_requirement_met(skill_name, req):
+    if req and not _deep_requirement_met(skill_name, req, sess, matrix):
         return False
-    if not _hunt_skill_mined(skill_name):   # Fix 4 — frontier-only deep-pass bar
+    if not _hunt_skill_mined(skill_name, sess, enforce_deep):   # Fix 4 — frontier-only bar
         return False
     return True
 
@@ -450,11 +479,13 @@ def _phases_operator_gated(session: dict | None = None) -> bool:
 
 
 def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
-    """Move scan_phase forward one step and log it. ``actor`` is 'operator' (dashboard/steer) or
-    'auto/saturation' (saturation-driven). Shared by advance_phase() and maybe_advance_phase()."""
+    """Move scan_phase forward and log it. ``actor`` is 'operator' (dashboard/steer) or
+    'auto/saturation' (saturation-driven). Shared by advance_phase() and readiness.advance();
+    the state change itself is ``readiness.apply_transition`` (also used by the control-plane
+    writer), so every writer clears ``phase_advice`` the same way."""
     from core.session import phases as _phases
-    _sess._current["scan_phase"] = nxt
-    _sess._current["phase_advice"] = None
+    from core.session.readiness import apply_transition
+    apply_transition(_sess._current, nxt)
     _sess._flush()
     try:
         from core import logger as _log
@@ -464,39 +495,21 @@ def _apply_phase_transition(cur: str, nxt: str, actor: str) -> None:
 
 
 def maybe_advance_phase() -> str | None:
-    """AUTO-ADVANCE A→B→C when the CURRENT phase is genuinely SATURATED; return the new phase (or
-    None if it did not move). Saturation is measured by the dischargeable predicates in
-    ``core.session.phases`` (``depth_saturated`` / ``coverage_saturated`` / ``synthesis_saturated``).
-    Each always terminates — a disk-backed dead-end counts as discharged — so this can neither run
-    away nor deadlock, and it never cuts a phase short: ``next_phase()`` only returns a forward phase
-    once the current phase's OWN goal is exhausted (all applicable hunt skills MINED, every high/crit
-    pursued, every foothold class weaponized-or-dead-ended, no unattempted bridge for A; every
-    closeable cell tested for B). That strict Phase-A bar is what keeps the deep hunt long; advancing
-    on it is what lets the Phase-B sweep drain the matrix — without it an autonomous run is trapped in
-    Phase A and the recovery cap eventually kills it (the ``operator-gate-autonomous-trap`` finding).
+    """AUTO-ADVANCE one step when the CURRENT phase is genuinely SATURATED; return the new phase (or
+    None if it did not move). Alias of ``readiness.advance(max_steps=1)`` — the single automatic
+    writer of ``scan_phase`` / ``phase_advice``. Saturation is measured by the dischargeable
+    obligations in ``core.session.readiness`` (exposed through ``phases.next_phase``): each always
+    terminates — a disk-backed dead-end counts as discharged — so this can neither run away nor
+    deadlock, and it never cuts a phase short. That strict Phase-A bar is what keeps the deep hunt
+    long; advancing on it is what lets the Phase-B sweep drain the matrix — without it an
+    autonomous run is trapped in Phase A and the recovery cap eventually kills it (the
+    ``operator-gate-autonomous-trap`` finding).
 
-    The hint is ALSO recorded on the session as ``phase_advice`` for the dashboard 'ready to advance?'
-    prompt. When ``SMITH_OPERATOR_GATED_PHASES=1`` the phase is NOT moved here (advisory-only) — only
-    the operator advances via ``advance_phase()`` — so an interactive run can hold Phase A past
-    saturation."""
-    from core.session import phases as _phases
-    _sess._reconcile_if_external_write()
-    if _sess._current is None or _sess._current.get("status") != "running":
-        return None
-    cur = _phases.current_phase(_sess._current)
-    try:
-        from core import findings as _findings, coverage as _cov
-        advice = _phases.next_phase(cur, _sess._current, _findings._load(), _cov.get_matrix())
-    except Exception:
-        advice = None
-    if advice and not _phases_operator_gated(_sess._current):
-        _apply_phase_transition(cur, advice, actor="auto/saturation")
-        return advice
-    # Operator-gated (opt-out) or nothing saturated: record the advisory hint only.
-    if _sess._current.get("phase_advice") != advice:
-        _sess._current["phase_advice"] = advice
-        _sess._flush()
-    return None
+    The hint is ALSO recorded on the session as ``phase_advice`` for the dashboard 'ready to
+    advance?' prompt. When the run is operator-gated (``_phases_operator_gated``) the phase is NOT
+    moved here (advisory-only) — only the operator advances via ``advance_phase()``."""
+    from core.session import readiness as _readiness
+    return _readiness.advance(max_steps=1)
 
 
 def advance_phase(target: str | None = None) -> dict:
@@ -564,6 +577,11 @@ def _mark_active_skill_worked(tool_name: str = "") -> tuple[bool, bool]:
     return False, False
 
 
+def tools_called() -> set[str]:
+    """The tools this scan has called: the only record, so a restarted server sees the same set."""
+    return set((_sess.get() or {}).get("tools_called") or [])
+
+
 def add_tool_called(tool_name: str, target: str = "") -> None:
     """Persist a tool name to the tools_called list in session.json.
 
@@ -575,13 +593,17 @@ def add_tool_called(tool_name: str, target: str = "") -> None:
     the advisory surface-coverage ledger to attribute per-instance coverage to the
     active skill — it never affects the blocking gate flags above."""
     _sess._reconcile_if_external_write()
-    if not (_sess._current and _sess._current["status"] == "running"):
+    if not _sess._current or _sess._current.get("status") not in ACTIVE:
         return
     tools = _sess._current.setdefault("tools_called", [])
-    changed = False
-    if tool_name not in tools:
+    changed = tool_name not in tools
+    if changed:
         tools.append(tool_name)
-        changed = True
+    if _sess._current["status"] != "running":
+        # Waiting for the operator: the call still happened, but it earns no skill or gate credit.
+        if changed:
+            _sess._flush()
+        return
     marked_changed, newly_worked = _mark_active_skill_worked(tool_name)
     if marked_changed:
         changed = True

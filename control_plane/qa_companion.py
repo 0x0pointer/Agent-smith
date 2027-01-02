@@ -29,31 +29,19 @@ Lifecycle
 Polls every ``SMITH_QA_INTERVAL_S`` seconds (default 120). Self-terminates when
 the run reaches a terminal status, or when its ``session.json`` disappears after
 having been active (run deleted), so an orphan can't linger. The orchestrator
-also stops it explicitly in ``_stop_run_tooling``. Fail-soft: a bad cycle logs
+also stops it explicitly in ``control_plane.tooling.stop``. Fail-soft: a bad cycle logs
 and continues; it never crashes the loop or the worker.
 """
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
 
-_log = logging.getLogger("qa_companion")
+from core.run_status import ACTIVE, ENDED, normalize
 
-# A scan is OVER once any of these lands on disk. Superset of
-# core.session.persistence._TERMINAL_STATUSES plus the control-plane terminal
-# statuses (orchestrator writes "stopped"/"failed"); duplicated rather than
-# imported so this leaf process stays import-light.
-_TERMINAL_STATUSES = frozenset({
-    "complete", "completed", "incomplete_with_unresolved_blockers",
-    "limit_reached", "stopped", "failed", "error", "errored",
-    "cancelled", "canceled",
-})
-# Statuses that keep the companion alive. intervention_required is ACTIVE — the
-# operator may still resume — so the companion must NOT exit while paused.
-_ACTIVE_STATUSES = frozenset({"starting", "running", "intervention_required"})
+_log = logging.getLogger("qa_companion")
 
 _DEFAULT_INTERVAL_S = 120
 # If no active session ever appears within this window, a mis-spawned companion
@@ -71,17 +59,15 @@ def _session_status() -> str | None:
     ``core.paths.SESSION_FILE`` is this run's session.json because the process
     was started with ``SMITH_WORKDIR`` set to the run's workdir.
     """
+    from control_plane import run_record
     from core import paths as _paths
-    try:
-        data = json.loads(_paths.SESSION_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    status = data.get("status") if isinstance(data, dict) else None
+    status = run_record.read_workdir(_paths.SESSION_FILE.parent).get("status")
     return str(status) if status else None
 
 
 def _is_terminal(status: str | None) -> bool:
-    return status is not None and status in _TERMINAL_STATUSES
+    """Ended. A paused run (intervention_required) is not: the operator may still resume it."""
+    return normalize(status) in ENDED
 
 
 async def run(interval_s: int = _DEFAULT_INTERVAL_S) -> None:
@@ -93,7 +79,7 @@ async def run(interval_s: int = _DEFAULT_INTERVAL_S) -> None:
     consecutive_missing = 0
     while True:
         status = _session_status()
-        if status in _ACTIVE_STATUSES:
+        if status in ACTIVE:
             seen_active = True
             consecutive_missing = 0
         if _is_terminal(status):

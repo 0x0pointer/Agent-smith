@@ -37,9 +37,9 @@ def artifact_exists(artifact_id: str) -> bool:
     reproducibility verdicts and exploit-chain transitions are backed by a real
     artifact, not a placeholder string.
     """
-    if not artifact_id or not artifact_id.strip():
-        return False
-    return (_ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
+    from core.coverage.evidence import file_in
+    path = file_in(_ARTIFACTS_DIR, artifact_id)
+    return bool(path and path.exists())
 
 
 # Bounds for a SINGLE artifact retrieval, so one pull can't dominate/overflow the

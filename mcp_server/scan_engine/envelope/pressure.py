@@ -6,8 +6,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from core.coverage.health import is_open
 from mcp_server.scan_engine.budget import get_profile
-from mcp_server.scan_engine.envelope._common import Envelope, _REPO_ROOT, _RECOVERY_SNAP_FILE
+from mcp_server.scan_engine.envelope._common import Envelope, _RUNTIME_ROOT, _RECOVERY_SNAP_FILE
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +85,7 @@ def _maybe_write_recovery_snapshot(scan_session: Any) -> None:
         from mcp_server.session_tools import _do_recovery
         from core.coverage import get_matrix
         snap = _RECOVERY_SNAP_FILE.resolve()
-        if _REPO_ROOT.resolve() not in snap.parents:
+        if _RUNTIME_ROOT.resolve() not in snap.parents:
             return
 
         # Build structured checkpoint enriched with coverage state
@@ -95,7 +96,7 @@ def _maybe_write_recovery_snapshot(scan_session: Any) -> None:
 
         # Top 5 pending cells by injection priority for the checkpoint
         priority_order = ["sqli", "xss", "ssti", "cmdi", "ssrf", "idor"]
-        pending = [c for c in cov.get("matrix", []) if c["status"] in ("pending", "in_progress")]
+        pending = [c for c in cov.get("matrix", []) if is_open(c)]
         pending.sort(key=lambda c: (
             priority_order.index(c["injection_type"]) if c["injection_type"] in priority_order else 99,
             0 if c["status"] == "in_progress" else 1,

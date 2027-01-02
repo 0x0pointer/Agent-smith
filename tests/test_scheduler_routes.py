@@ -203,7 +203,7 @@ def test_run_now_launches_immediately(api, monkeypatch):
     client, token, repo = api["client"], api["token"], api["repo"]
     calls = []
     monkeypatch.setattr("control_plane.orchestrator.create_run",
-                        lambda payload: calls.append(payload) or {"run_id": "run-9"})
+                        lambda payload, **_kw: calls.append(payload) or {"run_id": "run-9"})
     sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
     r = client.post(f"/api/schedules/{sid}/run-now", headers=_h(token))
     assert r.status_code == 201 and r.json()["run_id"] == "run-9"
@@ -214,7 +214,7 @@ def test_run_now_launches_immediately(api, monkeypatch):
 
 def test_reschedule_relaunches_a_skipped_occurrence(api, monkeypatch):
     client, token, repo = api["client"], api["token"], api["repo"]
-    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda payload: {"run_id": "run-10"})
+    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda payload, **_kw: {"run_id": "run-10"})
     sid = client.post("/api/schedules", headers=_h(token), json=_weekly_body()).json()["id"]
     occ = repo.upsert_occurrence(sid, "2026-01-05T02:00:00+00:00")
     repo.set_occurrence(occ, status="skipped", skip_reason="missed window (> grace)")
@@ -403,3 +403,12 @@ def test_schedule_rejects_overlong_notes(api):
     client, token = api["client"], api["token"]
     assert client.post("/api/schedules", headers=_h(token),
                        json=_once_body(notes="x" * 100000)).status_code == 400
+
+
+def test_an_edit_with_an_invalid_status_stores_nothing(api):
+    client, token = api["client"], api["token"]
+    sid = client.post("/api/schedules", headers=_h(token), json=_once_body()).json()["id"]
+    r = client.patch(f"/api/schedules/{sid}", headers=_h(token), json={"target": "https://b.test", "status": "bogus"})
+    assert r.status_code == 400
+    sched = client.get(f"/api/schedules/{sid}", headers=_h(token)).json()["schedule"]
+    assert sched["payload"]["target"] != "https://b.test"

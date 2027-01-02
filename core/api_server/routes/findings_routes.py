@@ -39,16 +39,6 @@ def _scoped_data(request: Request, kind: str, path):
     return _api._read_json(path)
 
 
-def _clear_triage_fields(data: dict) -> None:
-    for key in (
-        "triage_requested",
-        "triage_requested_at",
-        "triage_progress_at",
-        "triage_pending_last",
-    ):
-        data.pop(key, None)
-
-
 def _cancel_triage_directive(run_id: str | None = None) -> None:
     try:
         from core.steering import steering_queue
@@ -62,7 +52,9 @@ def _cancel_triage_directive(run_id: str | None = None) -> None:
 
 def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     import time
+    from control_plane import run_record
     from core import db as _db
+    from core.session.lifecycle import mark_triage
     from core.adjunction import TRIAGE_SEVERITIES, pending_findings
 
     repo = _db.get_repository()
@@ -76,18 +68,13 @@ def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     pending = pending_findings(findings_data, severities=TRIAGE_SEVERITIES)
     data["pending_adjudication"] = len(pending)
     if not pending:
-        _clear_triage_fields(data)
-        repo.upsert_run(run_id, data, data.get("workdir", ""))
-        repo.save_snapshot(run_id, "session", data)
+        mark_triage(data, False)
+        run_record.set_triage(run_id, False)
         _cancel_triage_directive(run_id)
         return data
 
-    last = data.get("triage_pending_last")
-    if last is None or len(pending) < last:
-        data["triage_pending_last"] = len(pending)
-        data["triage_progress_at"] = time.time()
-        repo.upsert_run(run_id, data, data.get("workdir", ""))
-        repo.save_snapshot(run_id, "session", data)
+    stored = run_record.note_triage(run_id, len(pending))
+    data.update({k: stored[k] for k in ("triage_pending_last", "triage_progress_at") if k in stored})
     progressed_at = data.get("triage_progress_at") or data.get("triage_requested_at")
     if progressed_at:
         data["triage_idle_s"] = int(time.time() - progressed_at)
@@ -229,8 +216,9 @@ async def api_graph(request: Request) -> JSONResponse:
              "candidate_chains": [], "ranked_findings": [], "next_targets": []}
     try:
         from core import session as scan_session
-        from core.graph import build_graph, candidate_chains, next_targets, rank_findings, render_view
+        from core.graph import build_graph, next_targets, render_view
         from core.graph import model as gm
+        from core.session.phases import findings_to_deepen, proposable_chains
         _state = getattr(request, "state", None)
         run_id = getattr(_state, "run_id", None) if _state is not None else None
         if run_id:
@@ -245,6 +233,7 @@ async def api_graph(request: Request) -> JSONResponse:
         else:
             if scan_session.get() is None:
                 scan_session.load_from_disk()
+            fnd_snap = _api._read_json(_api._FINDINGS_FILE) or {}
             g = build_graph()
         qp = request.query_params
         show_untested = qp.get("show_untested") in ("1", "true", "yes")
@@ -253,14 +242,9 @@ async def api_graph(request: Request) -> JSONResponse:
         # Worklist semantics: "Proposed kill-chains" and "Deepen next" should DRAIN to
         # empty as work is proven — mirroring "next_targets", which empties when 0 cells
         # pend. Subtract chains already proven & filed via report(action='chain').
-        proven = _proven_fids()
-        cands = candidate_chains(g, proven)
-        # "Deepen next" = findings still in UNPROVEN work: source of an open candidate
-        # chain, or carrying a pending escalation lead. Everything worked → empty.
-        open_fids = {fid for c in cands for fid in (c.get("finding_ids") or [])}
-        open_fids |= {f.id.split(":", 1)[1] for f in g.of_kind(gm.FINDING)
-                      if g.out_edges(f.id, gm.ESCALATES_TO)}
-        ranked = [r for r in rank_findings(g) if r["finding_id"] in open_fids]
+        chained = _fids_from_proven_titles(fnd_snap.get("findings", []))
+        cands = proposable_chains(fnd_snap, g, chained=chained)
+        ranked = findings_to_deepen(fnd_snap, g, chained=chained)
 
         # Serialize the graph for the World Model tab via the interest-ranked render
         # projection (#182). The old code took an insertion-order list(g.nodes)[:500]
@@ -307,26 +291,6 @@ _PROVEN_CHAIN_TITLE = ("proven chain", "exploit chain proven", "full exploit cha
                        "chain proven")
 
 
-def _step_fids(step: dict) -> set:
-    """The non-sentinel from/to finding-ids of a single chain step."""
-    out: set = set()
-    for k in ("from_finding_id", "to_finding_id"):
-        v = step.get(k)
-        if v and v != "auto":
-            out.add(v)
-    return out
-
-
-def _fids_from_chain_steps(chains: list) -> set:
-    """Finding-ids referenced by any chain step's from/to (the formal findings.json
-    'chains'), excluding the 'auto' sentinel."""
-    out: set = set()
-    for ch in chains or []:
-        for s in ch.get("steps", []) or []:
-            out |= _step_fids(s)
-    return out
-
-
 def _fids_from_proven_titles(findings: list) -> set:
     """Finding-ids whose own title reads as a proven-chain narrative."""
     out: set = set()
@@ -334,21 +298,6 @@ def _fids_from_proven_titles(findings: list) -> set:
         title = (f.get("title") or "").lower()
         if f.get("id") and any(mk in title for mk in _PROVEN_CHAIN_TITLE):
             out.add(f["id"])
-    return out
-
-
-def _proven_fids() -> set:
-    """The flat set of finding-ids already worked into a proven chain — from the formal
-    findings.json 'chains' (steps → from/to_finding_id) AND from findings whose own title
-    reads as a proven chain. A candidate chain all of whose findings are in this set is
-    already done and drops off the worklist panel."""
-    out: set = set()
-    try:
-        data = _api._read_json(_api._FINDINGS_FILE)
-        out |= _fids_from_chain_steps(data.get("chains", []))
-        out |= _fids_from_proven_titles(data.get("findings", []))
-    except Exception:
-        pass
     return out
 
 

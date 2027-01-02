@@ -132,28 +132,14 @@ def _safe_findings_summary() -> dict[str, int]:
 
 
 def _safe_coverage_summary() -> dict[str, int]:
-    """Tally coverage cells by status. Never returns endpoint paths."""
-    out = {"total": 0, "tested": 0, "pending": 0}
+    """Coverage cell counts. Never returns endpoint paths."""
     try:
         from core import coverage as _coverage
-        matrix = _coverage._load()
+        from core.coverage import health
+        n = health.counts(_coverage._load().get("matrix") or [])
     except Exception:
-        return out
-
-    cells: list = []
-    if isinstance(matrix, dict):
-        for ep in matrix.get("endpoints", []) or []:
-            ep_cells = ep.get("cells") or []
-            cells.extend(ep_cells)
-    out["total"] = len(cells)
-    for c in cells:
-        status = (c.get("status") or "").strip().lower()
-        # Closed states count as "tested" regardless of finding outcome.
-        if status in ("tested_clean", "vulnerable", "not_applicable", "skipped"):
-            out["tested"] += 1
-        else:
-            out["pending"] += 1
-    return out
+        return {"total": 0, "tested": 0, "pending": 0}
+    return {"total": n["total"], "tested": n["addressed"], "pending": n["outstanding"]}
 
 
 def _skills_run_count(state: dict) -> int:

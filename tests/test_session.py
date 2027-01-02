@@ -873,9 +873,20 @@ def test_update_known_assets_multiple_types_independent():
     assert "Apache" in assets["technologies"]
 
 
-# ── _injection_breadth_blocker ────────────────────────────────────────────────
+# ── injection breadth / N/A-untooled rows (C4: typed rows; first blocker or None) ──
 
-from mcp_server.session_tools import _injection_breadth_blocker, _na_untooled_blocker
+from core.session import completion_gates as _rows
+from tests._completion_texts import coverage_rows_live
+
+
+def _injection_breadth_blocker(cells, coverage_enforced):
+    rows = _rows.injection_breadth_rows(cells, coverage_enforced)
+    return rows[0] if rows else None
+
+
+def _na_untooled_blocker(cells, bypass_types):
+    rows = _rows.integrity_na_untooled_rows(cells, bypass_types)
+    return rows[0] if rows else None
 
 
 def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", artifact_id=""):
@@ -893,12 +904,10 @@ def _cell(ep_id, param, param_type, inj_type, status="pending", tested_by="", ar
 
 def test_coverage_floor_decoupled_from_completion():
     """DEPTH-PRIMACY (2026-12-21): the coverage-% floor no longer blocks completion.
-    _completeness_blockers must NOT emit a low-coverage 'SCAN NOT COMPLETE' message
-    even at near-zero coverage — matrix % is advisory, not a completion gate."""
-    from mcp_server.session_tools import _completeness_blockers
+    The completeness row (findings-mapped) must NOT block at near-zero coverage — matrix % is
+    advisory, not a completion gate."""
     cov = {"matrix": [{"id": "c1", "status": "pending", "injection_type": "sqli"}]}
-    out = _completeness_blockers(cov, data={})
-    assert not any("SCAN NOT COMPLETE" in b for b in out)
+    assert _rows.findings_unmapped_rows(cov, {}) == []
 
 
 def _low_cov_matrix():
@@ -916,9 +925,8 @@ def test_coverage_blockers_no_floor_even_for_full_profile(monkeypatch):
     mapped + integrity, not by how many cells are closed."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": True})
-    from mcp_server.session_tools import _coverage_blockers
-    blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
+    blockers = coverage_rows_live(_low_cov_matrix(), data={}, ctf_mode=False)
+    assert blockers == []        # a pending cell at 2% coverage owes nothing to completion
 
 
 def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):
@@ -928,10 +936,9 @@ def test_coverage_blockers_floor_advisory_for_local_profile(monkeypatch):
     a forced floor against an unservable 700-cell matrix broke into game-or-stall)."""
     import mcp_server.scan_engine.budget as budget
     monkeypatch.setattr(budget, "get_profile", lambda *a, **k: {"enforce_coverage": False})
-    from mcp_server.session_tools import _coverage_blockers
-    blockers = _coverage_blockers(_low_cov_matrix(), data={}, ctf_mode=False)
-    assert not any("SCAN NOT COMPLETE" in b for b in blockers)
-    assert not any("INJECTION BREADTH" in b for b in blockers)
+    blockers = coverage_rows_live(_low_cov_matrix(), data={}, ctf_mode=False)
+    assert blockers == []
+    assert not any(b.kind == "injection_breadth" for b in blockers)
 
 
 def test_set_last_artifact_stashes_on_running_session(monkeypatch):
@@ -966,8 +973,8 @@ def test_injection_breadth_blocker_gap_enforced():
     cells = [_cell("ep1", "username", "body_json", "sqli")]
     result = _injection_breadth_blocker(cells, coverage_enforced=True)
     assert result is not None
-    assert "INJECTION BREADTH" in result
-    assert "username" in result
+    assert result.tag == "INJECTION BREADTH"
+    assert ("param", "username", True) in [(e.label, e.value, e.untrusted) for e in result.evidence]
 
 
 def test_injection_breadth_blocker_gap_not_enforced():
@@ -998,13 +1005,14 @@ def test_na_untooled_blocker_fires():
     cells = [_cell("ep1", "q", "query", "sqli", status="not_applicable", tested_by="")]
     result = _na_untooled_blocker(cells, {"sqli": "blind bypass"})
     assert result is not None
-    assert "INTEGRITY" in result
-    assert "artifact_id" in result
+    assert result.tag == "INTEGRITY" and result.kind == "integrity_na_untooled"
 
 
-def test_na_untooled_blocker_with_tested_by_ok():
+def test_na_untooled_blocker_free_text_tested_by_not_evidence():
+    # WS-A4: free-text tested_by on an N/A is a claim, not evidence — only an
+    # artifact or na_basis (na_is_evidenced) clears the gate.
     cells = [_cell("ep1", "q", "query", "sqli", status="not_applicable", tested_by="sqlmap")]
-    assert _na_untooled_blocker(cells, {"sqli": "blind bypass"}) is None
+    assert _na_untooled_blocker(cells, {"sqli": "blind bypass"}) is not None
 
 
 def test_na_untooled_blocker_with_artifact_only_ok():
@@ -1237,6 +1245,144 @@ def test_maybe_advance_phase_operator_gated_per_scan_flag(monkeypatch):
     assert core.session.maybe_advance_phase() is None
     assert core.session.get()["scan_phase"] == "exploit"             # held — per-scan operator-gated
     assert core.session.get().get("phase_advice") == "coverage"      # advisory recorded
+
+
+def _capture_phase_notes(monkeypatch):
+    from core import logger as _logger
+    notes = []
+    monkeypatch.setattr(_logger, "note", lambda m: notes.append(m))
+    return notes
+
+
+def test_readiness_advance_one_step_per_call(monkeypatch):
+    # max_steps=1 (the maybe_advance_phase alias) never moves more than one phase per call,
+    # even when every phase looks saturated.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance() == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+    assert core.session.maybe_advance_phase() == "synthesis"
+    assert core.session.maybe_advance_phase() is None                 # nothing past synthesis
+
+
+def test_readiness_advance_two_steps_logs_two_transitions(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    notes = _capture_phase_notes(monkeypatch)
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) == "synthesis"
+    assert core.session.get()["scan_phase"] == "synthesis"
+    assert core.session.get().get("phase_advice") is None
+    adv = [n for n in notes if n.startswith("PHASE_ADVANCE")]
+    assert len(adv) == 2
+    assert adv[0].startswith("PHASE_ADVANCE exploit → coverage (auto/saturation)")
+    assert adv[1].startswith("PHASE_ADVANCE coverage → synthesis (auto/saturation)")
+    # persisted, not just in memory
+    import json
+    on_disk = json.loads(core.session._SESSION_FILE.read_text())
+    assert on_disk["scan_phase"] == "synthesis" and on_disk.get("phase_advice") is None
+
+
+def test_readiness_advance_stops_when_next_phase_unsaturated(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase",
+                        lambda cur, *a, **k: "coverage" if cur == "exploit" else None)
+    assert readiness.advance(max_steps=2) == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+
+
+def test_readiness_advance_gated_only_records_advice(monkeypatch):
+    monkeypatch.setenv("SMITH_OPERATOR_GATED_PHASES", "1")
+    core.session.start("example.com")
+    notes = _capture_phase_notes(monkeypatch)
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) is None
+    assert core.session.get()["scan_phase"] == "exploit"
+    assert core.session.get()["phase_advice"] == "coverage"
+    assert not [n for n in notes if n.startswith("PHASE_ADVANCE")]
+
+
+def test_readiness_advance_flushes_advice_only_on_change(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.get()["operator_gated"] = True
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: "coverage")
+    readiness.advance()                                      # records the advice once
+    flushes = []
+    monkeypatch.setattr(core.session, "_flush", lambda *a, **k: flushes.append(1))
+    assert readiness.advance() is None
+    assert flushes == []                                     # unchanged advice → no write
+
+
+def test_readiness_advance_ignores_non_forward_advice(monkeypatch):
+    # A next_phase that offers the current (or an earlier / unknown) phase is not a move.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    core.session.advance_phase("coverage")
+    from core.session import phases as ph, readiness
+    for bogus in ("coverage", "exploit", "bogus"):
+        monkeypatch.setattr(ph, "next_phase", lambda *a, _b=bogus, **k: _b)
+        assert readiness.advance(max_steps=2) is None
+        assert core.session.get()["scan_phase"] == "coverage"
+        assert core.session.get().get("phase_advice") is None
+
+
+def test_readiness_advance_fail_soft_on_next_phase_error(monkeypatch):
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+
+    def boom(*a, **k):
+        raise RuntimeError("predicate exploded")
+    monkeypatch.setattr(ph, "next_phase", boom)
+    assert readiness.advance() is None
+    assert core.session.get()["scan_phase"] == "exploit"
+
+
+def test_readiness_advance_not_running_returns_none(monkeypatch):
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "next_phase", lambda cur, *a, **k: ph.forced_next(cur))
+    assert readiness.advance(max_steps=2) is None             # nothing started
+    core.session.start("example.com")
+    core.session.get()["status"] = "paused"
+    assert readiness.advance(max_steps=2) is None
+    assert core.session.get()["scan_phase"] == "exploit"
+
+
+def test_readiness_advance_on_real_saturation(monkeypatch):
+    # End-to-end through the real predicates (no next_phase stub): a run whose hunt ran, with no
+    # findings and no bridges, is saturated in A and moves to B; B (empty matrix) holds.
+    monkeypatch.delenv("SMITH_OPERATOR_GATED_PHASES", raising=False)
+    core.session.start("example.com")
+    from core.session import phases as ph, readiness
+    monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
+    s = core.session.get()
+    s["tools_called"] = ["httpx"]
+    s["skill_history"] = [{"skill": "web-exploit", "worked": True, "tools": ["http_request"],
+                           "tool_calls": 5}]
+    s["gates"] = []
+    assert readiness.advance(max_steps=2) == "coverage"
+    assert core.session.get()["scan_phase"] == "coverage"
+
+
+def test_apply_phase_transition_uses_apply_transition(monkeypatch):
+    core.session.start("example.com")
+    core.session.get()["phase_advice"] = "coverage"
+    from core.session import readiness
+    calls = []
+    real = readiness.apply_transition
+    monkeypatch.setattr(readiness, "apply_transition",
+                        lambda doc, nxt: calls.append(nxt) or real(doc, nxt))
+    assert core.session.advance_phase()["to"] == "coverage"
+    assert calls == ["coverage"]
+    assert core.session.get()["phase_advice"] is None
 
 
 def test_seed_session_doc_carries_operator_gated():

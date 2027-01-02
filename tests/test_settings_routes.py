@@ -639,7 +639,10 @@ def test_voice_max_turns_bounds(env):
     client, op = _client_and_operator(env)
     assert _save_voice(client, op, {"max_turns": "abc"}).status_code == 400
     assert _save_voice(client, op, {"max_turns": "0"}).status_code == 400
-    assert _save_voice(client, op, {"max_turns": "101"}).status_code == 400
+    assert _save_voice(client, op, {"max_turns": "1001"}).status_code == 400
+    # Same cap as the Voice Calls tab (which owns max_turns in the UI) — a value
+    # saved there must not make a later Settings save fail.
+    assert _save_voice(client, op, {"max_turns": "1000"}).status_code == 200
     assert _save_voice(client, op, {"max_turns": "10"}).status_code == 200
     assert env_file.read_env(env)["VOICE_MAX_TURNS"] == "10"
 
@@ -657,8 +660,16 @@ def test_voice_strings_set_and_clear(env):
     saved = env_file.read_env(env)
     assert saved["VOICE_OBJECTIVE"] == "map the IVR"
     assert saved["VOICE_TTS_VOICE"] == "Polly.Joanna"
-    assert _save_voice(client, op, {"objective": ""}).status_code == 200
-    assert "VOICE_OBJECTIVE" not in env_file.read_env(env)
+    assert _save_voice(client, op, {"tts_voice": ""}).status_code == 200
+    assert "VOICE_TTS_VOICE" not in env_file.read_env(env)
+    assert _save_voice(client, op, {"objective": ""}).status_code == 400
+
+
+def test_saving_says_what_needs_a_bridge_restart(env):
+    client, op = _client_and_operator(env)
+    r = _save_voice(client, op, {"backend": "codex", "auth_token": "t", "model": "m", "number": "+31201234567"})
+    assert r.json()["restart_bridge_for"] == ["backend", "auth_token"]
+    assert _save_voice(client, op, {"backend": "codex", "auth_token": ""}).json()["restart_bridge_for"] == []
 
 
 def test_voice_account_sid_clear_removes(env):

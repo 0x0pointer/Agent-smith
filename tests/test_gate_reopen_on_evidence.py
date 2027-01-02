@@ -118,10 +118,12 @@ def test_credential_primitive_classifier():
 # ── end-to-end: the completion blocker surfaces the escalation after reopen ───
 
 def test_completion_blocker_surfaces_escalation_after_reopen(running):
-    from mcp_server.session_tools.completion_gates import _gate_blockers
+    from core.session import completion_gates as G
+    from core.session import readiness as rd
+    from tests._completion_texts import texts
     _dismiss("post_exploit_rce", ["post-exploit", "reverse-shell"], "no code execution")
     escalation.reopen_gates_on_finding("SQL Injection on /api/transactions", "", "critical")
-    blockers = _gate_blockers()
+    blockers = texts(G.skill_gate_rows(scan_session.get().get("gates", []), rd.assess()))
     assert any("post_exploit_rce" in b and "COPY ... TO PROGRAM" in b for b in blockers)
 
 

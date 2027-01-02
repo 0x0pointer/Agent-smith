@@ -1,4 +1,6 @@
+from control_plane import tooling, worker
 import json
+import pytest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -75,6 +77,7 @@ def test_run_token_scopes_sessions_and_session_log_to_run_workdir(monkeypatch, t
     monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{db_path}")
     monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
     monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
 
     global_events = tmp_path / "global" / "logs" / "smith-events"
     _write_event_stream(global_events, "sess-a", "https://global-a.example", "GLOBAL A LEAK")
@@ -434,6 +437,7 @@ def test_run_token_triage_start_and_cancel_update_only_authenticated_run(monkeyp
         patch("core.adjunction.pending_findings", return_value=[{"id": "finding-a"}]),
         patch("core.adjunction.directive.build_adjudication_directive", return_value="ADJUDICATE A"),
         patch("core.adjunction.log.log_directive"),
+        patch.object(worker, "start", return_value=4321),       # no agent command needed here
     ):
         started = client.post("/api/triage", headers=_headers(token_a))
     cancelled = client.post("/api/triage-cancel", headers=_headers(token_a))
@@ -445,7 +449,7 @@ def test_run_token_triage_start_and_cancel_update_only_authenticated_run(monkeyp
     assert started.status_code == 200
     assert started.json()["status"] == "triaging"
     assert cancelled.status_code == 200
-    assert run_a_session["triage_requested"] is False
+    assert not run_a_session.get("triage_requested")
     assert "triage_requested" not in run_b_session
     assert run_a_steering["directives"][0]["status"] == "acknowledged"
     assert run_b_steering is None
@@ -613,8 +617,8 @@ def test_error_responses_never_carry_exception_or_process_text(monkeypatch, tmp_
 
     created = _create_run(client, operator_token, "https://a.example")
     secret = "docker: permission denied /var/run/docker.sock token=abc123"
-    with patch("control_plane.orchestrator._stop_worker", return_value=[secret]), \
-         patch("control_plane.orchestrator._stop_run_tooling", return_value=[]):
+    with patch("control_plane.worker.stop", return_value=[secret]), \
+         patch("control_plane.tooling.stop", return_value=[]):
         stopped = client.post(f"/api/runs/{created['run_id']}/stop", headers=h)
     assert stopped.json() == {"run_id": created["run_id"], "status": "stopped", "cleanup_incomplete": True}
     assert "docker" not in stopped.text
@@ -653,8 +657,8 @@ def _platform_with_one_scan(monkeypatch, tmp_path):
     monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
     monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
     stop_worker = MagicMock(return_value=[])
-    monkeypatch.setattr(orchestrator, "_stop_worker", stop_worker)
-    monkeypatch.setattr(orchestrator, "_stop_run_tooling", lambda run_id: [])
+    monkeypatch.setattr(worker, "stop", stop_worker)
+    monkeypatch.setattr(tooling, "stop", lambda run_id: [])
     client = TestClient(app)
     operator_token = dashboard_auth.mint_operator_token()
     created = _create_run(client, operator_token, "https://a.example")
@@ -927,12 +931,45 @@ def test_run_intervention_respond_terminal_ends_the_run(monkeypatch, tmp_path):
     _setup_run_with_session(monkeypatch, tmp_path, "run-hir4", dict(_HIR_DOC))
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._end_run", return_value={"status": "stopped"}) as end:
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "stopped"}) as end:
         r = client.post("/api/runs/run-hir4/intervention/respond",
                         json={"choice": "ABORT"}, headers=_headers(token))
     assert r.status_code == 200 and r.json()["completed"] is True
     end.assert_called_once()
     assert end.call_args.args[1:3] == ("stopped", "operator_abort")
+
+
+def test_run_intervention_respond_colon_accept_partial_is_terminal(monkeypatch, tmp_path):
+    """C3b: 'ACCEPT_PARTIAL:' (a colon-format option's derived choice) ends the run."""
+    _setup_run_with_session(monkeypatch, tmp_path, "run-hir-c3b", dict(_HIR_DOC))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "complete"}) as end:
+        r = client.post("/api/runs/run-hir-c3b/intervention/respond",
+                        json={"choice": "ACCEPT_PARTIAL:"}, headers=_headers(token))
+    assert r.json()["completed"] is True
+    assert end.call_args.args[1:3] == ("complete", "operator_accept_partial")
+
+
+_SIGNOFF_DOC = {"id": "sess-so", "status": "intervention_required",
+                "intervention": {"code": "HIR_COMPLETION_SIGNOFF", "situation": "ready",
+                                 "options": ["COMPLETE — finalize", "KEEP_GOING — resume"]}}
+
+
+def test_run_intervention_respond_signoff_complete_label(monkeypatch, tmp_path):
+    """C3c: COMPLETE on the sign-off HIR ends the run passed / operator_signoff."""
+    run_id = "run-so"
+    workdir = _setup_run_with_session(monkeypatch, tmp_path, run_id, json.loads(
+        json.dumps(_SIGNOFF_DOC)))
+    client = TestClient(app)
+    token = dashboard_auth.mint_operator_token()
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "complete"}) as end:
+        r = client.post(f"/api/runs/{run_id}/intervention/respond",
+                        json={"choice": "COMPLETE"}, headers=_headers(token))
+    assert r.json()["completed"] is True
+    doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+    assert end.call_args.args[1:3] == ("complete", "operator_signoff")
+    assert doc.get("quality_gate") == "passed"
 
 
 def test_run_intervention_respond_requires_choice_or_message(monkeypatch, tmp_path):
@@ -1008,8 +1045,8 @@ def test_run_report_404_on_unsafe_run_path(monkeypatch, tmp_path):
     from control_plane import orchestrator
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._contained_workdir",
-               side_effect=orchestrator.UnsafeRunPath("crafted")):
+    with patch("control_plane.run_record.contained_workdir",
+               side_effect=orchestrator.run_record.UnsafeRunPath("crafted")):
         r = client.get("/api/runs/run-rep4/report", headers=_headers(token))
     assert r.status_code == 404
     assert r.json() == {"error": "run not found"}
@@ -1026,3 +1063,16 @@ def test_run_report_masks_generation_failure(monkeypatch, tmp_path):
     assert r.status_code == 500
     assert r.json() == {"error": "report generation failed"}
     assert "boom" not in r.text
+
+
+def test_a_late_answer_does_not_restart_a_stopped_run(monkeypatch, tmp_path):
+    """Only an explicit Resume starts an ended run again; even ABORT used to respawn its agent."""
+    for i, choice in enumerate(("SKIP", "ABORT")):
+        rid = f"run-late{i}"
+        workdir = _setup_run_with_session(monkeypatch, tmp_path, rid, {**_HIR_DOC, "status": "stopped"})
+        with patch("control_plane.orchestrator.resume_run") as rr:
+            r = TestClient(app).post(f"/api/runs/{rid}/intervention/respond", json={"choice": choice},
+                                     headers=_headers(dashboard_auth.mint_operator_token()))
+        assert r.status_code == 200 and r.json()["resumed"] is False and not rr.called
+        doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+        assert doc["status"] == "stopped" and doc["intervention"] is None

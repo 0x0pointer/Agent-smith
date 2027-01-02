@@ -28,11 +28,8 @@ from ._common import (
     _AUTH_WEAKNESS_KEYWORDS,
     _CLOUD_KEYWORDS,
     _CLOUD_METADATA_PREFIX,
-    _GATE_BENIGN_MARKERS,
     _INTERNAL_NET_KEYWORDS,
     _K8S_KEYWORDS,
-    _RCE_KEYWORDS,
-    _SPECULATION_MARKERS,
 )
 from .gates import (
     _auto_trigger_finding_gates,

@@ -1,6 +1,7 @@
 """Scan completion + triage lifecycle routes."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import Request
@@ -11,23 +12,29 @@ import core.api_server.routes as _routes  # for _wake_smith_if_idle (patch-trans
 
 from ._common import router
 
+from core.run_status import FINISHED
+
 _log = logging.getLogger(__name__)
 _ERR_DB_UNAVAILABLE = "database unavailable"
-_TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "limit_reached")
 _TRIAGE_CANCELLED_REASON = "triage cancelled by operator"
 
 
-def _save_run_session(run_id: str, session_doc: dict) -> None:
+def _load_run_session(run_id: str):
+    """(doc, error) for a run via the run record. ``error`` is a JSONResponse when the DB is down or
+    the run_id fails the workdir containment check."""
+    from control_plane import run_record
     from core import db as _db
-    repo = _db.get_repository()
-    if repo is None:
-        raise RuntimeError(_ERR_DB_UNAVAILABLE)
-    repo.upsert_run(run_id, session_doc, session_doc.get("workdir", ""))
-    repo.save_snapshot(run_id, "session", session_doc)
+
+    if _db.get_repository() is None:
+        return {}, JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
+    try:
+        return run_record.load(run_id)[0], None
+    except run_record.UnsafeRunPath:
+        return {}, JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
 
 
 def _terminal_scan(sess: dict) -> bool:
-    return sess.get("status") in _TERMINAL_STATUSES
+    return sess.get("status") in FINISHED
 
 
 def _triage_closing_note(terminal: bool) -> str:
@@ -92,25 +99,40 @@ def _cancel_triage_directives(run_id: str | None = None) -> int:
 
 
 def _run_scoped_triage(run_id: str) -> JSONResponse:
+    """Blocking (it may start the run's agent): call it off the event loop."""
+    from control_plane import orchestrator, run_record, worker
     from core import db as _db
 
-    repo = _db.get_repository()
-    if repo is None:
-        return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
-    sess = repo.load_snapshot(run_id, "session") or {}
-    pending = _pending_triage_findings(repo.load_snapshot(run_id, "findings") or {"findings": []})
+    # The worker's terminal-scan gate reads triage_requested from its WORKDIR
+    # session.json, so the flag must land there (plus the runs row + snapshot).
+    sess, error = _load_run_session(run_id)
+    if error is not None:
+        return error
+    pending = _pending_triage_findings(_db.load_snapshot("findings", run_id=run_id) or {"findings": []})
     if not pending:
         return JSONResponse({"ok": True, "status": "nothing_to_triage", "pending_adjudication": 0})
     if not sess.get("target"):
         return JSONResponse({"ok": False, "error": "no scan to triage"}, status_code=409)
-    sess["triage_requested"] = True
-    _save_run_session(run_id, sess)
+    if run_record.is_ended(sess) and not _terminal_scan(sess):
+        # No agent is there to run the pass and none may be started on it as it stands.
+        return JSONResponse({"ok": False, "error": "this scan is stopped; resume it to triage its findings"},
+                            status_code=409)
+    run_record.set_triage(run_id, True)
     _enqueue_triage_directive(pending, terminal=_terminal_scan(sess), run_id=run_id)
+    try:
+        woken = orchestrator.wake_for_triage(run_id)
+    except Exception as exc:
+        # Without an agent the run would show "triaging" forever: undo the request and say why.
+        _log.exception("triage: could not start an agent")
+        _run_scoped_triage_cancel(run_id)
+        reason = exc.public if isinstance(exc, worker.WorkerStartError) else \
+            "the agent could not be started"
+        return JSONResponse({"ok": False, "error": reason}, status_code=503)
     return JSONResponse({
         "ok": True,
         "status": "triaging",
         "pending_adjudication": len(pending),
-        "smith_spawned": False,
+        "smith_spawned": woken,
     })
 
 
@@ -137,14 +159,12 @@ async def _single_run_triage() -> JSONResponse:
 
 
 def _run_scoped_triage_cancel(run_id: str) -> JSONResponse:
-    from core import db as _db
+    from control_plane import run_record
 
-    repo = _db.get_repository()
-    if repo is None:
-        return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
-    sess = repo.load_snapshot(run_id, "session") or {"run_id": run_id}
-    sess["triage_requested"] = False
-    _save_run_session(run_id, sess)
+    sess, error = _load_run_session(run_id)
+    if error is not None:
+        return error
+    run_record.set_triage(run_id, False)
     removed = 0
     try:
         removed = _cancel_triage_directives(run_id)
@@ -174,8 +194,6 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
     orchestrator, which stops that agent and records how the run ended. Runs off
     the event loop: it waits for the agent to exit and stops the run's containers.
     """
-    import asyncio
-
     from control_plane import orchestrator
 
     try:
@@ -183,6 +201,8 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
             result = await asyncio.to_thread(orchestrator.complete_run, run_id, notes)
         else:
             result = await asyncio.to_thread(orchestrator.stop_run, run_id)
+    except KeyError:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
     except RuntimeError:
         _log.exception("ending run failed")
         return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
@@ -192,6 +212,11 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
         await _api._cleanup_tunnels()
     except Exception:
         _log.exception("auto tunnel cleanup failed")
+    # Its agent is gone, so no triage pass can still be running.
+    try:
+        await asyncio.to_thread(_run_scoped_triage_cancel, run_id)
+    except Exception:
+        _log.exception("triage cleanup failed")
     body = {"ok": True, "status": str(result.get("status") or ""), "run_id": run_id}
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
@@ -200,10 +225,11 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
 
 @router.post("/api/complete")
 async def api_complete(request: Request) -> JSONResponse:
-    """Human-triggered scan completion.
+    """Human-triggered scan completion (the dashboard's Complete Scan button).
 
-    Only this endpoint (called from the dashboard) can mark a scan complete.
-    Smith cannot complete a scan autonomously — session(action='complete') is blocked.
+    The operator's unconditional finish. Smith can also finalize on its own: an unattended run
+    whose three phases are saturated self-completes from session(action='complete'), while an
+    operator-attended run (SMITH_OPERATOR_RESUME_ONLY) holds for this button / the sign-off.
     Body: {"notes": "optional completion notes"}
 
     Completion is unconditional — it does NOT run the adjudication pass. Triaging
@@ -261,7 +287,7 @@ async def api_triage(request: Request) -> JSONResponse:
     try:
         run_id = getattr(request.state, "run_id", None) or None
         if run_id:
-            return _run_scoped_triage(run_id)
+            return await asyncio.to_thread(_run_scoped_triage, run_id)
         return await _single_run_triage()
     except Exception:
         _log.exception("api_triage failed")
@@ -358,6 +384,8 @@ async def _pause_platform_run(run_id: str) -> JSONResponse:
 
     try:
         result = await asyncio.to_thread(orchestrator.pause_run, run_id)
+    except KeyError:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
     except RuntimeError:
         _log.exception("pausing run failed")
         return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)

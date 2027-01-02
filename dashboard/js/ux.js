@@ -132,7 +132,7 @@ const _SCAN_STEPS = [
 ];
 
 function _scanIsTerminal(status) {
-  return ['complete', 'incomplete_with_unresolved_blockers', 'limit_reached', 'stopped', 'failed'].includes(status);
+  return SCAN_ENDED.includes(status);
 }
 
 function renderScanProgress() {

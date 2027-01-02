@@ -6,7 +6,13 @@ import pytest
 
 import core.coverage
 from core.taxonomy import normalize_param_type as nz
-from mcp_server.session_tools.coverage_gates import _underregistered_endpoints_blocker
+from core.session.completion_gates import underregistered_rows
+
+
+def _underregistered_endpoints_blocker(cov, coverage_enforced):
+    """The under-registered row (C4: typed — the first blocker, or None)."""
+    rows = underregistered_rows(cov, coverage_enforced)
+    return rows[0] if rows else None
 
 
 # ── normalizer (pure) ─────────────────────────────────────────────────────────
@@ -82,7 +88,9 @@ def test_gate_flags_write_endpoint_with_no_params():
                  "injection_type": "cors"}],   # only cross-cutting, no per-param cell
     )
     b = _underregistered_endpoints_blocker(cov, coverage_enforced=True)
-    assert b and "POST /login" in b and "UNDER-REGISTERED" in b
+    assert b and b.tag == "UNDER-REGISTERED ENDPOINTS"
+    assert [(e.label, e.value, e.untrusted) for e in b.evidence] == [
+        ("endpoint", "POST /login", True)]
 
 
 def test_gate_ignores_static_get_with_no_params():

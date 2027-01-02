@@ -16,11 +16,11 @@ from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
 
-import mcp_server.session_tools as _st
 
-# Minimum complete() calls required before thorough scans are allowed to finish.
-# Each blocked call is one "iteration" — the model must go deeper and try again.
-# This is the FULL-profile default; _min_iterations() scales it down by profile.
+# Minimum analysis passes a thorough scan must be credited before it may finish. Every thorough
+# complete() call credits one pass (core.session.completion, D0) — it does NOT verify that the
+# pass's quality gates were clean. This is the FULL-profile default; _min_iterations() scales it
+# down by profile, and the deepen briefs number passes against _min_iterations().
 _THOROUGH_MIN_ITERATIONS = 3
 
 
@@ -66,14 +66,3 @@ def _has_ctf_flag(data: dict) -> bool:
         if _FLAG_RE.search(text):
             return True
     return False
-
-
-def _effective_tools() -> set[str]:
-    """Return the union of in-memory tracked tools and tools persisted in session.json.
-
-    Using only _session_tools_called loses tool history after an MCP process
-    restart; using only session.json misses tools added in the current process
-    before the next flush.  Merging both gives the correct picture in all cases.
-    """
-    current = scan_session.get() or {}
-    return _st._session_tools_called | set(current.get("tools_called", []))

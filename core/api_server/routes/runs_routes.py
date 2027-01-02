@@ -7,7 +7,7 @@ import logging
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from control_plane import orchestrator
+from control_plane import orchestrator, run_record, worker
 from core import run_context as _run_context
 
 from ._common import router
@@ -94,7 +94,7 @@ async def api_create_run(request: Request) -> JSONResponse:
         return JSONResponse({"error": "malformed json"}, status_code=400)
     except orchestrator.RunIdCollisionError:
         return JSONResponse({"error": "could not allocate a unique run id, try again"}, status_code=409)
-    except orchestrator.WorkerStartError as exc:
+    except worker.WorkerStartError as exc:
         # The agent could not be started or died at once; `public` is one of the
         # orchestrator's fixed plain-language reasons (never process output).
         _LOG.warning("runs route create: worker did not start: %s", exc.public)
@@ -132,7 +132,7 @@ async def api_resume_run(run_id: str, request: Request) -> JSONResponse:
         return JSONResponse(_public_resume_result(orchestrator.resume_run(run_id)))
     except KeyError:
         return JSONResponse({"error": "run not found"}, status_code=404)
-    except orchestrator.UnsafeRunPath:
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     except RuntimeError as exc:
         return _service_unavailable("resume", exc)
@@ -153,12 +153,12 @@ def _may_access_run(request: Request, run_id: str) -> bool:
 
 
 def _run_workdir(run_id: str):
-    """The run's contained workdir. Raises orchestrator.UnsafeRunPath on a crafted id."""
+    """The run's contained workdir. Raises run_record.UnsafeRunPath on a crafted id."""
     from core import db as _db
 
     repo = _db.get_repository()
     recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
-    return orchestrator._contained_workdir(run_id, recorded)
+    return run_record.contained_workdir(run_id, recorded)
 
 
 # ── Per-run Human-Intervention (HIR) render + respond ─────────────────────────
@@ -167,65 +167,7 @@ def _run_workdir(run_id: str):
 # into runs/<id>/session.json by the worker or the QA companion). These run-scoped
 # routes read/write THAT run's session — the worker's own source of truth, which it
 # reconciles on its next tool call, exactly like phase-advance (_advance_run_phase).
-_RUN_TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "limit_reached", "stopped", "failed")
 _TERMINAL_CHOICES = ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT")
-
-
-def _load_run_session(run_id: str):
-    """(session_doc, session_path) for a run. The workdir session.json is the worker's
-    live source of truth; the DB snapshot is the fallback. Raises UnsafeRunPath on a
-    crafted run_id (the orchestrator's containment check)."""
-    from core import db as _db
-
-    repo = _db.get_repository()
-    recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
-    workdir = orchestrator._contained_workdir(run_id, recorded)
-    path = workdir / "session.json"
-    doc: dict = {}
-    try:
-        if path.exists():
-            doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        doc = {}
-    if not isinstance(doc, dict) or not doc:
-        snap = _db.load_snapshot("session", run_id=run_id)
-        doc = snap if isinstance(snap, dict) else {}
-    return doc, path
-
-
-def _write_run_session(run_id: str, doc: dict, path) -> None:
-    """Persist a run's session doc to its workdir (worker reconciles) + the DB snapshot
-    AND the runs-table row, best-effort.
-
-    The runs-table row's ``status`` is what list_runs/get_run return — and the
-    supervisor keys its WORKING/DEAD/paused classification on exactly that. Writing only
-    session.json + the snapshot left the row stale: after an operator resolved an HIR
-    here (status → running in the doc), the row still said 'intervention_required', so
-    the supervisor routed the run to the paused branch and NEVER respawned its dead
-    worker — the resolved scan sat idle with its steering directive unread. upsert_run
-    keeps the row in lockstep with the doc so the supervisor sees the resume."""
-    from core import db as _db
-
-    # CWE-117 / Sonar S5145: run_id originates from a URL path param. Sanitize it to
-    # the run-id charset ([a-z0-9-]) before it reaches any log line or the run store,
-    # so a crafted value (encoded CR/LF, path chars) can't forge log entries. A real
-    # run-<hex> id is unchanged.
-    run_id = _run_context.sanitize_run_id(run_id)
-    try:
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh)
-    except OSError:
-        _LOG.exception("run intervention: could not write session.json for %s", run_id)
-    repo = _db.get_repository()
-    if repo is not None:
-        try:
-            repo.upsert_run(run_id, doc, str(getattr(path, "parent", "") or ""))
-        except Exception:
-            _LOG.debug("run intervention: run-row update failed for %s", run_id, exc_info=True)
-        try:
-            repo.save_snapshot(run_id, "session", doc)
-        except Exception:
-            _LOG.debug("run intervention: snapshot mirror failed for %s", run_id, exc_info=True)
 
 
 @router.get("/api/runs/{run_id}/intervention")
@@ -237,8 +179,8 @@ async def api_run_intervention(run_id: str, request: Request) -> JSONResponse:
     if not _may_access_run(request, run_id):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
-        doc, _ = _load_run_session(run_id)
-    except orchestrator.UnsafeRunPath:
+        doc, _ = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
         return JSONResponse({"active": False})
     # Keyed on the UNRESOLVED prompt (intervention_pending), NOT status=='intervention_required'.
     # The worker/supervisor race can leave status=='running' with the prompt still waiting, so a
@@ -262,8 +204,6 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"error": "forbidden"}, status_code=403)
     # CWE-117 / Sonar S5145: neutralize the path param before it feeds logs / the run store.
     run_id = _run_context.sanitize_run_id(run_id)
-    from datetime import datetime, timezone
-
     from core.steering import RESUME_REQUIRED, steering_queue
 
     try:
@@ -276,42 +216,38 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"ok": False, "error": "choice or message required"}, status_code=400)
 
     try:
-        doc, path = _load_run_session(run_id)
-    except orchestrator.UnsafeRunPath:
+        doc, _ = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     if not doc:
         return JSONResponse({"error": "run not found"}, status_code=404)
 
-    # Resolve the intervention in the run's own doc (mirrors core.session.resolve_intervention).
     iv = doc.get("intervention")
-    history = doc.setdefault("intervention_history", [])
-    history[:] = [h for h in history if h is not None]
-    if isinstance(iv, dict):
-        iv["resolved_at"] = datetime.now(timezone.utc).isoformat()
-        iv["resolution"] = {"choice": choice, "message": message}
-        history.append(iv)
-    doc["intervention"] = None
-
-    choice_u = choice.upper().replace(" ", "_")
+    pending_code = str(iv.get("code") or "") if isinstance(iv, dict) else ""
+    # C3b: hir_choice also strips a trailing ':' (a colon-format option's choice).
+    from core.session.completion import FINALIZE_SIGNOFF, hir_choice, operator_signoff
+    choice_u = hir_choice(choice)
     terminal_choice = choice_u in _TERMINAL_CHOICES
-    already_terminal = doc.get("status") in _RUN_TERMINAL_STATUSES
-    if not terminal_choice and not already_terminal:
-        doc["status"] = "running"
-    _write_run_session(run_id, doc, path)
+    already_terminal = run_record.is_ended(doc)
+    signoff = terminal_choice and operator_signoff(pending_code, choice)
+    run_record.answer_intervention(run_id, choice, message, resume=not terminal_choice,
+                                   quality_gate=FINALIZE_SIGNOFF[0] if signoff else "")   # C3c
 
     human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
     if terminal_choice and not already_terminal:
         aborted = choice_u == "ABORT"
+        reason = ("operator_abort" if aborted else
+                  FINALIZE_SIGNOFF[1] if signoff else "operator_accept_partial")
         try:
-            orchestrator._end_run(
-                run_id,
-                "stopped" if aborted else "complete",
-                "operator_abort" if aborted else "operator_accept_partial",
-            )
+            orchestrator.end_run(run_id, "stopped" if aborted else "complete", reason)
         except Exception as exc:
             return _service_unavailable("intervention_terminal", exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc)))
         return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
+
+    if already_terminal:
+        # A late answer is recorded, but only an explicit Resume starts an ended run again.
+        return JSONResponse({"ok": True, "resumed": False, "status": doc["status"], "instruction": human_instruction})
 
     # Non-terminal: a RUN-SCOPED directive (steering_queue is already run-aware).
     steering_queue.add_directive(
@@ -381,11 +317,13 @@ async def api_stop_run(run_id: str, request: Request) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         result = orchestrator.stop_run(run_id)
+    except KeyError:
+        return JSONResponse({"error": "run not found"}, status_code=404)
     except RuntimeError as exc:
         return _service_unavailable("stop", exc)
     # Cleanup failures carry process/docker error text: report only that cleanup
     # was incomplete (the details are in the server log).
-    body = {"run_id": str(result.get("run_id") or ""), "status": "stopped"}
+    body = {"run_id": str(result.get("run_id") or ""), "status": str(result.get("status") or "stopped")}
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
     return JSONResponse(body)
@@ -421,7 +359,7 @@ async def api_run_report(run_id: str, request: Request):
 
     try:
         workdir = _run_workdir(run_id)
-    except orchestrator.UnsafeRunPath:
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     try:
         html = await asyncio.to_thread(reporting.build_report_html, run_id, workdir)

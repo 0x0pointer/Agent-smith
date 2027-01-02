@@ -261,7 +261,7 @@ class TestLazyPidRefresh:
 
     @pytest.fixture
     def isolated(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", tmp_path)
+        _logs_under(monkeypatch, tmp_path)
         monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
         scan_session._current = None
         scan_session._last_local_write_mtime = 0.0
@@ -349,10 +349,16 @@ class TestLazyPidRefresh:
 # _persist_smith_caller — file writes
 # ---------------------------------------------------------------------------
 
+def _logs_under(monkeypatch, root):
+    from core import paths
+    monkeypatch.setattr(paths, "SMITH_PID_FILE", root / "logs" / "smith.pid")
+    monkeypatch.setattr(paths, "SMITH_CLIENT_FILE", root / "logs" / "smith.client")
+
+
 class TestPersistSmithCaller:
 
     def test_writes_pid_and_client_files(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", tmp_path)
+        _logs_under(monkeypatch, tmp_path)
         scan_session._persist_smith_caller({"pid": 1234, "client": "opencode"})
         assert (tmp_path / "logs" / "smith.pid").read_text() == "1234"
         assert (tmp_path / "logs" / "smith.client").read_text() == "opencode"
@@ -360,7 +366,7 @@ class TestPersistSmithCaller:
     def test_overwrites_stale_pid(self, tmp_path, monkeypatch):
         """Previous scan left a stale smith.pid behind; the new scan must
         replace it cleanly, not append."""
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", tmp_path)
+        _logs_under(monkeypatch, tmp_path)
         (tmp_path / "logs").mkdir()
         (tmp_path / "logs" / "smith.pid").write_text("9999")
         scan_session._persist_smith_caller({"pid": 1234, "client": "claude"})
@@ -369,7 +375,7 @@ class TestPersistSmithCaller:
     def test_no_caller_is_noop(self, tmp_path, monkeypatch):
         """When detection returns None, we don't touch the files — the
         legacy heuristic still wins."""
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", tmp_path)
+        _logs_under(monkeypatch, tmp_path)
         scan_session._persist_smith_caller(None)
         assert not (tmp_path / "logs" / "smith.pid").exists()
 
@@ -379,7 +385,7 @@ class TestPersistSmithCaller:
         """Audit-log style: file errors never propagate into scan logic."""
         unwritable = tmp_path / "ro"
         unwritable.mkdir(); unwritable.chmod(0o500)
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", unwritable)
+        _logs_under(monkeypatch, unwritable)
         scan_session._persist_smith_caller({"pid": 1, "client": "opencode"})
         unwritable.chmod(0o700)
 
@@ -392,7 +398,7 @@ class TestStartIntegration:
 
     @pytest.fixture
     def isolated_session(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(scan_session, "_REPO_ROOT", tmp_path)
+        _logs_under(monkeypatch, tmp_path)
         monkeypatch.setattr(scan_session, "_SESSION_FILE", tmp_path / "session.json")
         scan_session._current = None
         yield tmp_path

@@ -32,12 +32,12 @@ import logging
 import os
 import threading
 import time
-from pathlib import Path
 from urllib import request as urllib_request
 
 from core import db as _db
+from core.run_status import ACTIVE
 
-from . import orchestrator
+from . import launch, orchestrator, worker
 
 _log = logging.getLogger(__name__)
 
@@ -48,22 +48,20 @@ _HTTP_TIMEOUT_S = 4
 _lock = threading.Lock()        # one tick at a time in this process
 
 
+# The kind of item a person queued. Only those renew a run's recovery budget: a watched Source
+# that keeps producing items must not keep a broken run alive.
+MANUAL = "manual"
+
+
 def enabled() -> bool:
     return os.environ.get("SMITH_WORK_QUEUE_DISABLED", "").strip().lower() not in ("1", "true", "yes")
 
 
 # ── Source watching ──────────────────────────────────────────────────────────
 
-def _run_source(row: dict) -> dict | None:
+def run_source(row: dict) -> dict | None:
     """The Source this run was started with ({name, url}), or None."""
-    workdir = row.get("workdir")
-    if not workdir:
-        return None
-    try:
-        opts = json.loads((Path(workdir) / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    name = str(opts.get("source") or "").strip()
+    name = launch.source_of(row.get("workdir"))
     if not name:
         return None
     from core.sources import list_sources
@@ -101,10 +99,10 @@ def poll_sources() -> int:
         return 0
     queued = 0
     for row in repo.list_runs():
-        if str(row.get("status") or "") not in orchestrator._ACTIVE_STATUSES:
+        if str(row.get("status") or "") not in ACTIVE:
             continue
         run_id = str(row["run_id"])
-        source = _run_source(row)
+        source = run_source(row)
         if not source:
             continue
         notes = _fetch_notes(source["url"])
@@ -201,17 +199,17 @@ def dispatch() -> int:
     started = 0
     for row in repo.list_runs():
         status = str(row.get("status") or "")
-        if status not in orchestrator._ACTIVE_STATUSES or status == "intervention_required":
+        if status not in ACTIVE or status == "intervention_required":
             continue                               # ended, or paused for the operator's decision
         run_id = str(row["run_id"])
-        if orchestrator._worker_alive(orchestrator._worker_pid(repo, run_id)):
+        if worker.alive(run_id):
             continue                               # busy: its items wait
         _close_finished(repo, run_id)
         item = repo.lease_next_work(run_id)
         if not item:
             continue
         try:
-            result = orchestrator.resume_run(run_id, prompt=work_prompt(item))
+            result = orchestrator.resume_run(run_id, prompt=work_prompt(item), by_operator=item.get("kind") == MANUAL)
         except Exception as exc:                   # spawn failed: give the item back
             repo.finish_work(item["id"], False, f"could not start the agent: {exc}"[:300])
             _log.exception("work item %s of %s: could not start the agent", item["id"], run_id)
@@ -260,4 +258,4 @@ def enqueue_manual(run_id: str, title: str, text: str) -> int | None:
     title = str(title or "").strip()[:200] or "Operator work item"
     text = str(text or "").strip()[:8000]
     key = "manual:" + hashlib.sha256(f"{title}\n{text}".encode()).hexdigest()[:32]
-    return repo.enqueue_work(run_id, "manual", key, title, {"text": text})
+    return repo.enqueue_work(run_id, MANUAL, key, title, {"text": text})

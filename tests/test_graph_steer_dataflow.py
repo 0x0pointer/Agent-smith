@@ -12,6 +12,12 @@ def _pending_edge(g, ep_id, inj="ssti"):
     g.add_edge(ep_id, f"inj:{inj}", m.TESTED_FOR, status="pending")
 
 
+def _file_findings(monkeypatch, **statuses):
+    from core import findings
+    rows = [{"id": i, "title": i, "severity": "high", "status": statuses.get(i, "confirmed")} for i in ("prov", "blk")]
+    monkeypatch.setattr(findings, "_load", lambda: {"findings": rows, "chains": []})
+
+
 # ── Fix 1: dataflow steers ───────────────────────────────────────────────────
 
 def test_auth_dataflow_steer():
@@ -111,8 +117,7 @@ def test_dataflow_failsoft_on_bad_graph():
 # ── Fix 2: primitive_unblock bridge ──────────────────────────────────────────
 
 def test_bridge_steer(monkeypatch):
-    import mcp_server.report_tools.diagrams as diag
-    monkeypatch.setattr(diag, "_proven_chain_fids", lambda: set())
+    _file_findings(monkeypatch)
     g = m.Graph()
     g.add_node("finding:prov", m.FINDING, "SQLi file read", severity="high")
     g.add_node("prim:rce", m.PRIMITIVE, "code_exec")
@@ -121,6 +126,8 @@ def test_bridge_steer(monkeypatch):
     g.add_edge("finding:blk", "prim:rce", m.REQUIRES)
     lines = planner._graph_bridge_steer(g)
     assert any("Chain bridge" in l and "code_exec" in l for l in lines)
+    _file_findings(monkeypatch, prov="false_positive")
+    assert planner._graph_bridge_steer(g) == []
 
 
 def test_bridge_failsoft_on_bad_graph():
@@ -131,8 +138,7 @@ def test_bridge_failsoft_on_bad_graph():
 
 def test_add_graph_steer_budget_capped(monkeypatch):
     import core.graph as cg
-    import mcp_server.report_tools.diagrams as diag
-    monkeypatch.setattr(diag, "_proven_chain_fids", lambda: set())
+    _file_findings(monkeypatch)
 
     g = m.Graph()
     # a bridge + an auth dataflow + a ranked finding all present

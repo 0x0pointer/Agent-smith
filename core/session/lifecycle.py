@@ -201,7 +201,8 @@ def start(
         # otherwise the meter reads ~10% while the window is near full and the
         # recovery directive never fires in time on a small model.
         "context_chars_sent": _sess._fixed_context_overhead_chars(),
-        "complete_attempts":  0,        # incremented each time session(complete) is called
+        # The completion counters (core.session.completion.Counters, C3a: the ONE store).
+        "completion":         _sess._fresh_completion_counters(),
     }
     # Single-init-path: when the control plane seeded this run's document before the
     # worker called start(), ADOPT it (keep its id + any pre-start accumulation) rather
@@ -209,6 +210,14 @@ def start(
     _seed = _adoptable_control_plane_seed(target)
     if _seed:
         _adopt_seed_into_current(_seed)
+    else:
+        # No adoptable seed, but this may be a worker RESTART of an already-seeded run
+        # (the seed is consumed — control_plane_seed popped — on the first start()). The
+        # fresh literal above does not carry operator_gated, so without this the flag would
+        # silently revert to auto-advance on restart and every gated completion fix no-ops.
+        # Recover it from the prior persisted doc of the SAME run_id only (a genuinely new
+        # run has a new run_id, so this can never wrongly gate a fresh scan).
+        _carry_operator_gated_across_restart()
     # Operator-provided reverse-shell listener (SMITH_LHOST="host[:port]") — a routable attacker
     # endpoint the target can call back to. Stored as a known asset so /reverse-shell uses a REAL
     # LHOST instead of a placeholder; when unset, the skill falls back to the OOB collaborator as
@@ -312,56 +321,42 @@ def _schedule_source_digest_writeback(current: dict) -> None:
         pass
 
 
-def set_triage_requested(value: bool = True) -> None:
-    """Mark/clear that a standalone triage (adjudication) pass is in flight.
+def mark_triage(doc: dict, requested: bool) -> None:
+    """Record on a session document that an operator's triage (adjudication) pass is in flight, or
+    that it is over. Allowed on an ended scan too: triage is a post-scan step.
 
-    Drives the dashboard's adjudication banner. Set when the operator triggers
-    POST /api/triage; cleared (by api_session self-heal) once every in-scope
-    finding carries a verdict. Triage never completes the scan, so there is no
-    force_complete coupling — completion stays an independent operator action.
-    """
+    The stall clock starts now and restarts whenever a verdict lands (``note_triage``): a progress
+    signal that, unlike the MCP heartbeat, isn't fooled by an agent busy with unrelated testing."""
+    for key in ("triage_requested", "triage_requested_at", "triage_progress_at", "triage_pending_last"):
+        doc.pop(key, None)
+    if requested:
+        now = time.time()
+        doc.update(triage_requested=True, triage_requested_at=now, triage_progress_at=now)
+
+
+def note_triage(doc: dict, pending: int) -> bool:
+    """Restart the stall clock when the number of findings without a verdict drops (or is seen for
+    the first time). True when the document changed."""
+    last = doc.get("triage_pending_last")
+    if not doc.get("triage_requested") or (last is not None and pending >= last):
+        return False
+    doc.update(triage_pending_last=pending, triage_progress_at=time.time())
+    return True
+
+
+def set_triage_requested(value: bool = True) -> None:
+    """``mark_triage`` on this process's own scan. Drives the dashboard's adjudication banner;
+    completion stays an independent operator action."""
     _sess._reconcile_if_external_write()
-    if not _sess._current:
+    if not _sess._current or (value and not _sess._current.get("status")):
         return
-    if value:
-        # Triage is a post-scan step now: the flag must be settable on a STOPPED
-        # scan (status complete/limit_reached/...), not only while running. Any
-        # live session can carry it; completion never clears it.
-        if _sess._current.get("status"):
-            _sess._current["triage_requested"] = True
-            # Stall clock: stamped now and re-stamped whenever a verdict lands
-            # (see note_triage_progress). The dashboard flips the banner to a
-            # "stalled" warning when this stops advancing — a progress signal
-            # that, unlike the MCP heartbeat, isn't fooled by Smith staying
-            # busy on unrelated testing while the triage pass is abandoned.
-            now = time.time()
-            _sess._current["triage_requested_at"] = now
-            _sess._current["triage_progress_at"] = now
-            _sess._current.pop("triage_pending_last", None)
-            _sess._flush()
-    else:
-        _sess._current.pop("triage_requested", None)
-        _sess._current.pop("triage_requested_at", None)
-        _sess._current.pop("triage_progress_at", None)
-        _sess._current.pop("triage_pending_last", None)
-        _sess._flush()
+    mark_triage(_sess._current, value)
+    _sess._flush()
 
 
 def note_triage_progress(pending_count: int) -> None:
-    """Advance the triage stall clock when the pending-verdict count drops.
-
-    Called from the /api/session self-heal with the live pending count. The
-    clock resets only on real progress (count decreased, or first observation),
-    so a slow-but-advancing pass never looks stalled, while a pass that stops
-    making verdicts — whether Smith went idle or wandered off to other work —
-    trips the dashboard's stalled warning after the threshold.
-    """
-    if not _sess._current or not _sess._current.get("triage_requested"):
-        return
-    last = _sess._current.get("triage_pending_last")
-    if last is None or pending_count < last:
-        _sess._current["triage_pending_last"] = pending_count
-        _sess._current["triage_progress_at"] = time.time()
+    """``note_triage`` on this process's own scan (the /api/session self-heal calls it)."""
+    if _sess._current and note_triage(_sess._current, pending_count):
         _sess._flush()
 
 
@@ -485,6 +480,35 @@ def _adopt_seed_into_current(seed: dict) -> None:
     if cur.get("source_instance") is None and seed.get("source_instance") is not None:
         cur["source_instance"] = seed["source_instance"]
     cur.pop("control_plane_seed", None)   # the seed has been adopted; it is a live doc now
+
+
+def _carry_operator_gated_across_restart() -> None:
+    """Preserve ``operator_gated`` across a worker restart when the control-plane seed has
+    already been consumed.
+
+    ``operator_gated`` is per-run intent the control plane sets once, carried into the live
+    doc by ``_adopt_seed_into_current`` on the FIRST ``start()``. That adoption pops
+    ``control_plane_seed``, so a second ``start()`` (a worker restart / doc rebuild for the
+    same run) finds no adoptable seed and the freshly built literal omits the flag —
+    silently reverting a gated run to auto-advance and no-opping every gated completion path.
+
+    Recover it from the prior persisted doc of the SAME ``run_id`` only. A genuinely new run
+    carries a new ``run_id`` (from ``run_context``), so this can never wrongly gate a fresh
+    scan of the same target. Fail-soft: any error leaves the flag untouched (default False).
+    """
+    cur = _sess._current
+    if not isinstance(cur, dict) or cur.get("operator_gated"):
+        return
+    try:
+        if not run_context.multi_run_mode():
+            return
+        rid = run_context.run_id()
+        prior = _load_db_session() or _load_session_file()
+        if isinstance(prior, dict) and str(prior.get("run_id") or "") == rid \
+                and prior.get("operator_gated"):
+            cur["operator_gated"] = True
+    except Exception:
+        return
 
 
 def _force_load_from_disk() -> dict | None:

@@ -4,6 +4,9 @@ import json
 from core import cost as cost_tracker
 from core import findings as findings_store
 from core import session as scan_session
+from core.coverage import health
+from core.session.completion_gates import _AI_TOOLS, _WEB_TOOLS, empty_matrix_rows
+from core.session.readiness import owed_gates
 
 import mcp_server.session_tools as _st
 from .blocker_response import _pending_steer_block
@@ -17,17 +20,20 @@ def _phase_label(current: dict) -> str:
 def _do_status():
     summary = cost_tracker.get_summary()
     data = findings_store._load()
-    scan_session.maybe_advance_phase()   # saturation-driven exploit → coverage → synthesis
+    # READ-ONLY (F3): status never advances the phase or writes phase_advice — it reports the
+    # live phase readiness instead. The phase moves only on write paths (complete, recovery,
+    # the Phase-A drain gate) via core.session.readiness.advance.
     current = scan_session.get() or {}
     remaining = scan_session.remaining(summary) if current else {}
     from core.coverage import get_matrix
     cov = get_matrix()
     result = _build_status_base(current, summary, remaining, cov, data)
+    _add_status_phase_readiness(result, current)
     _add_status_work_queue(result, cov)
     _add_status_uncovered_surface(result)
     _add_status_qa_alerts(result)
     payload = json.dumps(result, indent=2)
-    # Same envelope-bypass story as _build_blocker_response: session()
+    # Same envelope-bypass story as the completion reply: session()
     # responses don't pass through the steering injector, so status calls
     # made while Smith is in a complete()/resume() loop never see pending
     # HUMAN_STEER. Status is the natural "what's going on" call Smith
@@ -46,7 +52,7 @@ def _build_status_base(
     data: dict,
 ) -> dict:
     """Build the core status dict (base fields, coverage, gates, recovery hint)."""
-    all_tools = sorted(_st._effective_tools())
+    all_tools = sorted(scan_session.tools_called())
     meta = cov.get("meta", {})
     result: dict = {
         "target": current.get("target", ""),
@@ -76,9 +82,10 @@ def _build_status_base(
             "candidate_endpoints": meta.get("candidate_endpoints", 0),
         },
     }
-    web_work_done = any(t in _st._effective_tools() for t in ("httpx", "spider", "ffuf", "nuclei"))
-    ai_work_done = any(t in _st._effective_tools() for t in ("garak", "transform"))
-    if meta.get("total_cells", 0) == 0 and web_work_done and not _st._has_ctf_flag(data):
+    empty = {b.kind for b in empty_matrix_rows(
+        ctf=_st._has_ctf_flag(data), web_work=bool(set(_WEB_TOOLS) & set(all_tools)),
+        ai_work=bool(set(_AI_TOOLS) & set(all_tools)))} if meta.get("total_cells", 0) == 0 else set()
+    if "coverage_empty_matrix" in empty:
         result["coverage_warning"] = (
             "MATRIX EMPTY: web tools have run but no endpoints are registered. "
             "Register every discovered endpoint with report(action='coverage', "
@@ -87,7 +94,7 @@ def _build_status_base(
             "per-cell testing and prevents you from forgetting which params you tested. "
             "complete_scan will be blocked until at least one endpoint is registered."
         )
-    elif meta.get("total_cells", 0) == 0 and ai_work_done and not _st._has_ctf_flag(data):
+    elif "coverage_empty_ai_matrix" in empty:
         result["coverage_warning"] = (
             "MATRIX EMPTY: AI red-team tools have run but no LLM/MCP endpoint is registered. "
             "Register the chat/LLM endpoint with report(action='coverage', data={'type':'endpoint', "
@@ -113,16 +120,9 @@ def _build_status_base(
             ),
         }
 
-    unsatisfied = _st.scan_session.pending_gates()
-    if unsatisfied:
-        result["pending_gates"] = [
-            {
-                "gate_id": g["id"],
-                "trigger": g["trigger"],
-                "missing_skills": sorted(set(g["required_skills"]) - set(g.get("satisfied_skills", []))),
-            }
-            for g in unsatisfied
-        ]
+    owed = owed_gates(current)
+    if owed:
+        result["pending_gates"] = owed
     if current.get("skill") and current.get("status") == "running":
         step = current.get("current_step", "")
         step_msg = f" Resume at step: {step}." if step else ""
@@ -135,11 +135,26 @@ def _build_status_base(
     return result
 
 
+def _add_status_phase_readiness(result: dict, current: dict) -> None:
+    """Append the live (never persisted) phase readiness: what the current phase still owes,
+    whether it is ready to advance, residue from earlier phases. Output field only; fail-soft.
+    Only for a RUNNING scan: ``assess()`` evaluates nothing otherwise (e.g. paused under an HIR),
+    and an empty Readiness would falsely report 'nothing owed / ready to advance'."""
+    if not current or current.get("status") != "running":
+        return
+    try:
+        from core.session import readiness as _readiness
+        from . import readiness_render as _render
+        result["phase_readiness"] = _render.status_block(_readiness.assess())
+    except Exception:
+        pass
+
+
 def _add_status_work_queue(result: dict, cov: dict) -> None:
     """Append next_work queue to the status result dict (in-place)."""
     all_cells = cov.get("matrix", [])
     ep_map = {ep["id"]: ep["path"] for ep in cov.get("endpoints", [])}
-    pending_cells = [c for c in all_cells if c["status"] == "pending"]
+    pending_cells = [c for c in all_cells if c["status"] == "pending" and health.is_outstanding(c)]
     in_progress_cells = [c for c in all_cells if c["status"] == "in_progress"]
     if not in_progress_cells and not pending_cells:
         return
@@ -180,12 +195,12 @@ def _add_status_uncovered_surface(result: dict) -> None:
     completion and never blocks. Fail-soft."""
     try:
         from core.session import surface_ledger as _ledger
-        from core.session import deep_pivot_enabled, get as _get
+        from core.session import deep_pivot_enabled, get as _get, host_reach
         overview = _ledger.pending_overview()
         if overview:
             # Under deep-pivot (danger/benchmark) the network-assess host instances are NOT
-            # advisory — they HARD-BLOCK completion (_deep_pivot_host_blocker). Label honestly.
-            host_blocks = bool(deep_pivot_enabled(_get()) and _ledger.pending("network-assess"))
+            # advisory — they HARD-BLOCK completion (the DEEP-PIVOT wall). Label honestly.
+            host_blocks = bool(deep_pivot_enabled(_get()) and host_reach.pending())
             note = ("ADVISORY only — cover in priority order; skipping is allowed, "
                     "completion is never blocked by uncovered surface.")
             if host_blocks:
@@ -205,7 +220,8 @@ def _add_status_uncovered_surface(result: dict) -> None:
 def _add_status_qa_alerts(result: dict) -> None:
     """Append QA alerts and active steering directives to the status result dict."""
     import os as _os
-    _qa_path = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))), _st._QA_STATE_FILENAME)
+    from .completion_gates import _qa_state_path
+    _qa_path = _qa_state_path()
     try:
         if _os.path.exists(_qa_path):
             with open(_qa_path) as _fh:

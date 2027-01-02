@@ -135,3 +135,15 @@ def test_start_still_honours_caps_on_capped_depths(depth):
     assert sess["limits"]["max_time_minutes"] == 20
     assert sess["limits"]["max_tool_calls"] == 5
     assert sess["ignored_limits"] is None
+
+
+def test_recovery_iter_status_reads_counters_from_doc(monkeypatch):
+    # S12: the pass count comes from Counters.from_doc (the sub-dict, max'd with a legacy
+    # analysis_passes key on an old doc), never a process global.
+    from mcp_server.session_tools import recovery_build as rb
+    monkeypatch.setattr(rb._st, "_min_iterations", lambda: 3)
+    assert rb._recovery_iter_status(
+        {"depth": "thorough", "completion": {"passes": 2}}).startswith("Analysis pass 2/3")
+    assert rb._recovery_iter_status(
+        {"depth": "thorough", "analysis_passes": 1}).startswith("Analysis pass 1/3")
+    assert rb._recovery_iter_status({"depth": "thorough"}).startswith("Analysis pass 0/3")

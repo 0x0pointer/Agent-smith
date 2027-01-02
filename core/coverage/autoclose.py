@@ -210,36 +210,18 @@ def plan_structural_na_closures(
     return closures
 
 
-def parse_artifact_headers(artifact_text: str) -> tuple[int | None, dict]:
-    """Extract ``(status, headers)`` from a stored http_request artifact (JSON)."""
-    import json
+async def close_structural_na(technologies, artifact_id: str = "") -> dict:
+    """Plan WS-A1 — close the pending injection cells whose CLASS the confirmed tech stack rules
+    out app-wide (SQL-only datastore → NoSQLi inapplicable; non-JS runtime → prototype pollution
+    unreachable) as not_applicable WITH A FACT BASIS, through bulk_update's honesty gates.
+
+    Returns ``{applied, planned, ruled_out}``; a no-op when the stack is unknown. Fail-soft."""
+    import core.coverage as _cov
+    from core import taxonomy
     try:
-        d = json.loads(artifact_text)
-        if isinstance(d, dict) and isinstance(d.get("headers"), dict):
-            return d.get("status"), d["headers"]
+        ruled_out = taxonomy.stack_ruled_out_types(technologies or [])
+        closures = plan_structural_na_closures(_cov.get_matrix().get("matrix", []), ruled_out, artifact_id)
+        applied = (await _cov.bulk_update(closures, origin="system")).get("updated", 0) if closures else 0
+        return {"applied": applied, "planned": len(closures), "ruled_out": ruled_out}
     except Exception:
-        pass
-    return None, {}
-
-
-def pick_representative_artifact(artifacts_dir) -> tuple[str | None, dict]:
-    """Newest http_request artifact that is a 200 with headers — app-wide evidence.
-
-    Returns ``(artifact_id, headers)`` or ``(None, {})``. The artifact_id is the
-    filename without its ``.txt`` suffix, matching how cells cite artifacts.
-    """
-    import os
-    try:
-        names = sorted(
-            (f for f in os.listdir(artifacts_dir)
-             if f.startswith("http_request") and f.endswith(".txt")),
-            reverse=True,
-        )
-        for fn in names:
-            with open(os.path.join(artifacts_dir, fn)) as fh:
-                status, headers = parse_artifact_headers(fh.read())
-            if headers and status == 200:
-                return fn[:-4], headers
-    except Exception:
-        pass
-    return None, {}
+        return {"applied": 0, "planned": 0, "ruled_out": {}}

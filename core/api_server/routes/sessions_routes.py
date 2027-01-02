@@ -32,10 +32,13 @@ def _run_paths(request: Request) -> tuple[Path, Path] | None:
     from core import db as _db
 
     row = _db.get_run(run_id)
-    workdir = (row or {}).get("workdir")
-    if not workdir:
+    if not (row or {}).get("workdir"):
         return None
-    root = Path(workdir)
+    from control_plane import run_record
+    try:
+        root = run_record.contained_workdir(run_id, row["workdir"])
+    except run_record.UnsafeRunPath:
+        return None
     return root / "logs" / "smith-events", root / "session.json"
 
 

@@ -11,6 +11,9 @@ Verdicts
                 → cell stays pending; the model confirms, files a finding, closes
   blocked       401/403 — auth blocked the payload, the server never evaluated it
                 → cell stays pending (matches the injection-cell closure gate)
+  unevaluated   405/429 — the probe was bounced (wrong method / throttled) before
+                the app's handler ran it; for sqli, sqlmap's own output reports
+                405/429 HTTP errors → cell stays pending (a bounce is not clean)
   inconclusive  couldn't judge honestly (5xx, empty body, unhandled type)
                 → cell stays pending; no false-clean is emitted
 
@@ -22,6 +25,8 @@ oracle for a positive claim" caution. Everything uncertain stays pending.
 from __future__ import annotations
 
 import re
+
+from core.coverage import evidence
 
 # Injection types this oracle can adjudicate. Others (ssrf/xxe/nosqli/idor/…)
 # need OOB, multi-request diffing, or human judgment — the sweep leaves them for
@@ -46,6 +51,13 @@ def _eval_sqli(body: str) -> dict:
     """sqlmap carries its own verdict in stdout — trust it over a hand oracle."""
     if _SQLMAP_VULN_RE.search(body):
         return _verdict("candidate", "sqlmap reported the parameter injectable")
+    codes = evidence.sqlmap_blocked_codes(body)
+    if set(codes) & set(evidence.AUTH_BLOCKED):
+        return _verdict("inconclusive", "sqlmap was auth-blocked — its verdict is not evidence")
+    if codes:
+        return _verdict("unevaluated",
+                        f"sqlmap requests bounced (HTTP {'/'.join(map(str, codes))}) before the "
+                        f"app evaluated them — a 'not injectable' verdict is not evidence")
     if _SQLMAP_CLEAN_RE.search(body):
         return _verdict("clean", "sqlmap: no parameter appears injectable")
     return _verdict("inconclusive", "sqlmap output inconclusive")
@@ -78,9 +90,16 @@ def evaluate_ssti_differential(probes: list[dict]) -> dict:
       inconclusive  exactly one product appears (coincidence or filtered), or no
                     usable pair (5xx / empty) → stays pending, the model decides.
       blocked       any probe auth-blocked (401/403).
+      unevaluated   any probe bounced with 405/429 — the payload never ran.
     """
-    if any(p.get("status") in (401, 403) for p in probes):
+    if any(p.get("status") in evidence.AUTH_BLOCKED for p in probes):
         return _verdict("blocked", "auth blocked a differential probe")
+    bounced = sorted({p.get("status") for p in probes
+                      if p.get("status") in evidence.BOUNCED})
+    if bounced:
+        return _verdict("unevaluated",
+                        f"differential probe bounced (HTTP {'/'.join(map(str, bounced))}) "
+                        f"before the app evaluated it")
     usable = [p for p in probes
               if 0 < p.get("status", 0) < 500 and p.get("body")]
     if len(usable) < 2:
@@ -124,8 +143,11 @@ def evaluate_probe(inj_type: str, payload: str, status: int, body: str) -> dict:
         return _eval_sqli(body)
 
     # HTTP-payload oracles below need a response to judge.
-    if status in (401, 403):
+    if status in evidence.AUTH_BLOCKED:
         return _verdict("blocked", f"auth blocked the payload (HTTP {status})")
+    if status in evidence.BOUNCED:
+        return _verdict("unevaluated",
+                        f"probe bounced (HTTP {status}) before the app evaluated it")
     if status >= 500 or not body:
         return _verdict("inconclusive", f"no usable response (HTTP {status})")
 
@@ -167,7 +189,7 @@ def evaluate_method_tampering(status: int) -> dict:
     blocked       401/403 — auth gated the request.
     inconclusive  3xx / 5xx / 0 — no clean signal, stays pending.
     """
-    if status in (401, 403):
+    if status in evidence.AUTH_BLOCKED:
         return _verdict("blocked", f"auth blocked the method probe (HTTP {status})")
     if status in (400, 405, 501):
         return _verdict("clean", f"server rejects the unexpected method (HTTP {status})")
@@ -186,8 +208,10 @@ def evaluate_rate_limit(statuses: list[int], headers_list: list[dict]) -> dict:
     blocked       any 401/403 — auth gated the burst.
     inconclusive  no usable responses (all 5xx / 0) → stays pending.
     """
-    if any(s in (401, 403) for s in statuses):
+    if any(s in evidence.AUTH_BLOCKED for s in statuses):
         return _verdict("blocked", "auth blocked the rate-limit burst")
+    if statuses and all(s == 405 for s in statuses):
+        return _verdict("blocked", "the endpoint refused the method, so nothing was throttled or let through")
     if any(s == 429 for s in statuses):
         return _verdict("clean", "429 returned — rate limiting enforced")
     for h in headers_list:

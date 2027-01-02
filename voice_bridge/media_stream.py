@@ -17,28 +17,10 @@ import os
 import wave
 from pathlib import Path
 
-REC_DIR = Path(__file__).resolve().parent / "recordings"
-REC_DIR.mkdir(exist_ok=True)
+import call_record
+import voice_settings
 
-# Cap total captured audio per call so a flood of frames (e.g. an unauthenticated WS
-# client, or a very long call) cannot fill the disk. 8 kHz * 2 bytes = 16 KB/s, so the
-# ~28 MB default is ~30 min of audio. Set VOICE_MAX_RECORDING_BYTES=0 to disable.
-try:
-    _MAX_PCM_BYTES = int(os.getenv("VOICE_MAX_RECORDING_BYTES", str(30 * 60 * 16000)))
-except ValueError:
-    _MAX_PCM_BYTES = 30 * 60 * 16000
-
-
-def _safe(s: str) -> str:
-    return "".join(c for c in (s or "") if c.isalnum() or c in "-_") or "unknown"
-
-
-def wav_path(callsid: str) -> Path:
-    return REC_DIR / f"{_safe(callsid)}.wav"
-
-
-def txt_path(callsid: str) -> Path:
-    return REC_DIR / f"{_safe(callsid)}.txt"
+_MAX_PCM_BYTES = voice_settings.whole_number("max_recording_bytes", os.environ)
 
 
 class CallAudio:
@@ -57,7 +39,8 @@ class CallAudio:
     def save(self) -> Path | None:
         if not self._pcm:
             return None
-        p = wav_path(self.callsid)
+        p = call_record.recording_path(self.callsid)
+        p.parent.mkdir(exist_ok=True)
         with wave.open(str(p), "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
@@ -74,7 +57,7 @@ def _get_model():
     global _model
     if _model is None:
         from faster_whisper import WhisperModel
-        size = os.getenv("VOICE_WHISPER_MODEL", "base")
+        size = voice_settings.value("whisper_model", os.environ)
         _model = WhisperModel(size, device="cpu", compute_type="int8")
     return _model
 
@@ -100,10 +83,10 @@ def _wav_to_float32_16k(path: Path):
 
 def transcribe(callsid: str, language: str | None = None) -> dict:
     """Transcribe the call's WAV with Whisper. Caches to a .txt next to the WAV."""
-    p = wav_path(callsid)
+    p = call_record.recording_path(callsid)
     if not p.exists():
         return {"ok": False, "error": "no audio captured for this call"}
-    tp = txt_path(callsid)
+    tp = call_record.whisper_path(callsid)
     if tp.exists():
         return {"ok": True, "text": tp.read_text(encoding="utf-8"), "cached": True}
     try:

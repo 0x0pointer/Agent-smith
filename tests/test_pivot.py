@@ -12,12 +12,15 @@ import json
 
 import pytest
 
+from core import netextract
+from core.session import host_reach
 import core.session as scan_session
 import core.wishlist as wl
 from core.session import surface_ledger as ledger
 from mcp_server import pivot as engine
 from mcp_server.pivot.engine import _ssrf_mapping
-from mcp_server.pivot_tools import pivot, _is_dead_end
+from mcp_server.pivot.reach import probe_verdict
+from mcp_server.pivot_tools import pivot
 
 
 # ── foothold parsing / validation ────────────────────────────────────────────────
@@ -136,11 +139,11 @@ def test_classify_ssrf_elapsed_is_filtered():
 
 def test_classify_ssrf_baseline_differential():
     baseline = {"status": 200, "body": "CANT CONNECT TO HOST"}
-    # same status + near-identical body length as the known-closed baseline ⇒ closed,
-    # defeating a wrapper that returns 200 for everything.
+    # same status + near-identical body length as the known-closed baseline ⇒ no signal: the
+    # wrapper answers the same for a host that does not exist.
     v = engine.classify_ssrf({"status": 200, "body": "CANT CONNECT TO PORT"},
                              timeout_s=15, baseline=baseline)
-    assert v == "closed"
+    assert v == "error"
 
 
 # ── exec_cmd / blind_recon / ssrf_scan (async, stubbed senders) ─────────────────────
@@ -263,18 +266,18 @@ async def test_tunnel_down_is_fail_soft():
 
 # ── dead-end classification helper ──────────────────────────────────────────────────
 
-def test_is_dead_end():
-    assert _is_dead_end({"reached": False, "timeout": [22], "open": []}) is True
-    assert _is_dead_end({"reached": False, "filtered": [22]}) is True
-    assert _is_dead_end({"reached": True, "timeout": [22]}) is False      # reached wins
-    assert _is_dead_end({"reached": False, "error": [22]}) is False       # template error, not dead-end
-    assert _is_dead_end({"reached": False}) is False                      # no evidence either way
+def test_probe_verdict():
+    assert probe_verdict({"reached": False, "timeout": [22], "open": []}) == "dead_end"
+    assert probe_verdict({"reached": False, "filtered": [22]}) == "dead_end"
+    assert probe_verdict({"reached": True, "timeout": [22]}) == "reached"      # reached wins
+    assert probe_verdict({"reached": False, "error": [22]}) == "unknown"       # template error, not dead-end
+    assert probe_verdict({"reached": False}) == "unknown"                      # no evidence either way
 
 
 def test_host_in_collision_net():
-    assert engine.host_in_collision_net("172.20.0.2") is True
-    assert engine.host_in_collision_net("172.19.0.5:5000") is True
-    assert engine.host_in_collision_net("10.150.0.158") is False
+    assert netextract.in_smith_network("172.20.0.2") is True
+    assert netextract.in_smith_network("172.19.0.5:5000") is True
+    assert netextract.in_smith_network("10.150.0.158") is False
 
 
 # ── dispatcher: gate + reach crediting ──────────────────────────────────────────────
@@ -318,7 +321,6 @@ async def test_pivot_validation_error_is_returned_not_raised(danger_session):
 
 
 async def test_pivot_ssrf_scan_credits_reach(danger_session, monkeypatch):
-    from core import pivot as _corepivot
 
     async def stub_probe(url, method="GET", headers=None, body=None, timeout_s=20):
         if "10.150.0.158" in url:
@@ -334,10 +336,37 @@ async def test_pivot_ssrf_scan_credits_reach(danger_session, monkeypatch):
     assert "10.150.0.158" in out["credited"]["reached"]
     assert "10.150.0.99" in out["credited"]["dead_end"]
     # the reached host flips pivot_reachable → the deep-pivot completion blocker can drain
-    assert _corepivot.pivot_reachable(scan_session.get()) is True
-    assert "10.150.0.158" not in ledger.host_scan_pending()  # covered, no longer owed a scan
+    assert host_reach.route_exists(scan_session.get()) is True
+    assert "10.150.0.158" not in host_reach.pending()  # covered, no longer owed a scan
 
 
 async def test_pivot_status_reports_reachability(danger_session, monkeypatch):
     out = json.loads(await pivot("status", options={}))
     assert out["deep_pivot_enabled"] is True and "internal_hosts_pending" in out
+
+
+@pytest.mark.parametrize("error, verdict", [
+    ("Failed to connect to 10.0.0.5 port 80: No route to host", "filtered"), ("Network is unreachable", "filtered"),
+    ("Could not resolve host: redis", "error"), ("could not connect", "error"), ("Connection refused", "closed")])
+def test_a_host_that_never_answered_is_not_reached(error, verdict):
+    assert engine.classify_ssrf({"status": 200, "body": error}, timeout_s=15) == verdict
+
+
+def test_blind_recon_tells_a_refusal_from_no_route():
+    res = engine.parse_blind_recon("PIVOTNOROUTE 10.0.0.5:22\nPIVOTERROR nosuch:22\n")
+    assert not res["10.0.0.5"]["reached"] and not res["nosuch"]["reached"]
+    assert probe_verdict(res["10.0.0.5"]) == "dead_end" and probe_verdict(res["nosuch"]) == "unknown"
+
+
+@pytest.mark.parametrize("body", ["12 filtered results", "Session timeout: 30 minutes", "How name resolution works"])
+def test_a_live_page_is_open_whatever_words_it_uses(body):
+    assert engine.classify_ssrf({"status": 200, "body": body}, timeout_s=15) == "open"
+
+
+@pytest.mark.parametrize("body, verdict", [
+    ("dial tcp 10.0.0.5:80: i/o timeout", "filtered"), ('{"error":"timeout of 5000ms exceeded"}', "filtered"),
+    ("Timeout was reached", "filtered"), ("context deadline exceeded (Client.Timeout exceeded)", "filtered"),
+    ("timeout", "filtered"), ("10.0.0.5 refused to connect.", "closed")])
+@pytest.mark.parametrize("status", [200, 400])
+def test_a_fetchers_own_error_is_not_an_answer(body, verdict, status):
+    assert engine.classify_ssrf({"status": status, "body": body}, timeout_s=15) == verdict

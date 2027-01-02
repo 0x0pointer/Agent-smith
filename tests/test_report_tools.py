@@ -419,15 +419,6 @@ def test_loads_lenient_total_garbage_reports_error():
 
 # ── P1.3a: the chain-suggest panel is fed the proven set so it DRAINS ─────────
 
-def test_proven_chain_fids_reads_filed_chains(monkeypatch):
-    import mcp_server.report_tools.diagrams as dg
-    monkeypatch.setattr(dg.findings_store, "_load", lambda: {"chains": [
-        {"steps": [{"from_finding_id": "A", "to_finding_id": "B"}]},
-        {"steps": [{"from_finding_id": "B", "to_finding_id": "C"}]},
-    ]})
-    assert dg._proven_chain_fids() == {"A", "B", "C"}
-
-
 def test_suggest_chains_feeds_proven_set(monkeypatch):
     import mcp_server.report_tools.diagrams as dg
     import core.graph as cg
@@ -847,13 +838,13 @@ async def test_coverage_drain_allowed_in_coverage_phase(monkeypatch):
 
 def test_phase_a_redirect_names_remaining_deepwork(monkeypatch):
     # The Phase-A DRAIN refusal must POINT BACK to the specific deep work owed — un-pursued high
-    # findings + un-run applicable skills + unattempted bridges — not a bare 'go deeper'. This is
-    # what keeps Phase A productive (and stops /param-fuzz-style skills starving) while the refusal
-    # itself keeps Phase A long. Objective depth-exhaustion advances the phase, never this nudge.
+    # findings + owed skills of pending gates + unattempted bridges — not a bare 'go deeper'. It is
+    # rendered from the readiness obligations: target text fenced, no tool or recipe named.
     from mcp_server.report_tools import coverage as covmod
     import core.session as sess
     import core.findings as findings
     from core.session import phases as ph
+    from core.prompt_fence import fence
     monkeypatch.setattr(sess, "get", lambda: {
         "scan_phase": "exploit",
         "skill_history": [{"skill": "web-exploit", "worked": True}],
@@ -862,11 +853,16 @@ def test_phase_a_redirect_names_remaining_deepwork(monkeypatch):
     })
     monkeypatch.setattr(findings, "_load", lambda: {"findings": [
         {"id": "f1", "severity": "critical", "title": "Confirmed SQLi in /login",
-         "description": "", "status": "confirmed"}], "chains": []})
-    monkeypatch.setattr(ph, "open_bridges", lambda fd: 2)
+         "description": "", "status": "confirmed"},
+        {"id": "f2", "severity": "high", "title": "Upload blocked", "status": "confirmed"},
+        {"id": "f3", "severity": "high", "title": "LFI", "status": "confirmed"}], "chains": []})
+    monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [
+        {"kind": "primitive_unblock", "provider_id": "f3", "blocked_id": "f2",
+         "primitive": "file_read"},
+        {"kind": "lateral_pivot", "finding_ids": ["f1", "f3"], "reached_host": "10.0.0.5"}])
     out = covmod._phase_a_deepwork_redirect("sweep")
     assert "DEFERRED" in out and "PHASE A" in out
-    assert "Confirmed SQLi in /login" in out            # names the un-pursued finding
-    assert "1 high/critical finding(s)" in out
-    assert "/param-fuzz" in out                          # names the owed applicable skill
-    assert "2 provable exploit bridge" in out            # names the unattempted bridges
+    assert fence("Confirmed SQLi in /login") in out      # names the un-pursued finding, fenced
+    assert "param-fuzz" in out                           # names the owed applicable skill
+    assert out.count("A provable bridge between confirmed findings is unattempted.") == 2
+    assert "report(" not in out and "(action=" not in out

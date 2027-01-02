@@ -180,8 +180,7 @@ async def _autolink_finding_to_cell(finding_id: str, title: str, description: st
             notes=f"Auto-linked from finding: {title[:80]}",
             finding_id=finding_id, artifact_id=artifact_id,
         )
-        updated = res is True or (isinstance(res, str) and not res.startswith("REJECTED"))
-        return cell["id"] if updated else None
+        return cell["id"] if res.applied else None
     except Exception:
         return None
 

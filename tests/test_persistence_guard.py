@@ -55,8 +55,8 @@ async def test_update_cell_returns_fault_string_when_write_dropped(coverage_file
     cid = await _one_cell()
     monkeypatch.setattr(core.coverage, "_save", lambda data: None)
     res = await core.coverage.update_cell(cell_id=cid, status="in_progress")
-    assert isinstance(res, str)
-    assert "PERSISTENCE FAULT" in res
+    assert res.kind == "persistence_fault" and not res.applied
+    assert "PERSISTENCE FAULT" in res.message
 
 
 @pytest.mark.asyncio

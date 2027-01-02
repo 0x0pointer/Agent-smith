@@ -181,6 +181,13 @@ def compute_limits(depth: str | None, scan_mode: str = "pentest",
     return limits, ignored
 
 
+def _fresh_completion_counters() -> dict:
+    """Zeroed ``sess['completion']`` (core.session.completion.Counters, lazily imported)."""
+    from dataclasses import asdict
+    from core.session.completion import Counters
+    return asdict(Counters())
+
+
 def seed_session_doc(run_id: str, target: str, depth: str = "standard",
                      scope: list[str] | None = None, out_of_scope: list[str] | None = None,
                      *, limits: dict | None = None, scan_mode: str = "pentest",
@@ -250,7 +257,7 @@ def seed_session_doc(run_id: str, target: str, depth: str = "standard",
             "oob_interactions": [], "devices": [],
         },
         "context_chars_sent": 0,
-        "complete_attempts":  0,
+        "completion":         _fresh_completion_counters(),
         # Control-plane run metadata (absent from a single-run session.json).
         "workdir": workdir,
         "client":  client,
@@ -413,6 +420,7 @@ from .gates import (  # noqa: E402
     set_step,
     skill_deep_requirement_hint,
     skill_worked,
+    tools_called,
     trigger_gate,
 )
 from . import phases  # noqa: E402  (three-phase scan model)
@@ -442,3 +450,4 @@ from .setup_gates import (  # noqa: E402
 # submodule so callers use ``core.session.surface_ledger.<fn>``; it reads/writes
 # ``_current`` at call time exactly like the other submodules (no import cycle).
 from . import surface_ledger  # noqa: E402,F401
+from . import host_reach  # noqa: E402,F401

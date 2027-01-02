@@ -12,12 +12,7 @@ from .coverage_extra import (
     _do_coverage_next_batch,
     _do_coverage_list,
 )
-
-# Scheme for the OOB blind-SSRF payload URL. Collaborators (interactsh / the HTTP
-# logger) listen on plain HTTP, and this is an SSRF *payload* we want the target to
-# fetch — not a client connection of ours to protect — so HTTPS is inapplicable
-# here. Kept as a constant so the payload isn't a bare "http://" literal (S5332).
-_OOB_PAYLOAD_SCHEME = "http"
+from .sweeps import _do_coverage_id_sweep, _do_coverage_sweep
 
 
 def _coerce_endpoint_params(raw_params: Any) -> list[dict]:
@@ -91,7 +86,7 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
         artifact_id=data.get("artifact_id", ""),
         reason=data.get("reason", ""),
     )
-    if result is False:
+    if result.kind in ("not_found", "invalid_status"):
         # Common after context compaction: Smith carried the cell ID across a
         # turn boundary, the matrix on disk still has the cell, but the
         # in-context ID was lost OR Smith reconstructed it incorrectly. Point
@@ -105,41 +100,31 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
             "the response. DO NOT re-register endpoints; the cells are still "
             "on disk."
         )
-    if isinstance(result, str):
-        return result  # passes through REJECTED messages directly
+    if not result.applied:
+        return result.message
     # smith-event: coverage transition (training-data Plane A) — fire-and-forget, fail-soft
     try:
         from mcp_server.scan_engine.smith_events import emit_coverage_transition
-        emit_coverage_transition({k: data.get(k) for k in
-                                  ("cell_id", "status", "finding_id", "artifact_id",
-                                   "injection_type", "param_name", "endpoint_path", "method")})
+        emit_coverage_transition({**{k: data.get(k) for k in
+                                     ("cell_id", "finding_id", "artifact_id",
+                                      "injection_type", "param_name", "endpoint_path", "method")},
+                                  "status": result.status})     # as stored, not as proposed
     except Exception:
         pass
-    return f"Cell updated: {data.get('cell_id')}"
+    return result.message or f"Cell updated: {data.get('cell_id')}"
 
 
 async def _do_coverage_bulk(data: dict, cov: Any) -> str:
     """Handle coverage type='bulk_tested': update multiple cells at once."""
-    # WS-A6: `na_basis` marks an N/A as EVIDENCED by an app-wide fact and is the widest
-    # drain path — an agent that supplies a plausible-but-false na_basis closes a whole
-    # class with no artifact and no fan-out check (na_is_evidenced short-circuits WS-A5).
-    # na_basis is a SYSTEM-derived field (autoclose sets "method"/"fact" via its own
-    # bulk_update call, which doesn't pass through here); it is NOT an agent parameter.
-    # Strip it from every agent-supplied update so only the system can set it.
-    raw = data.get("updates", [])
-    updates = [
-        {k: v for k, v in u.items() if k != "na_basis"} if isinstance(u, dict) else u
-        for u in (raw or [])
-    ]
-    result = await cov.bulk_update(updates)
+    result = await cov.bulk_update([u for u in (data.get("updates") or []) if isinstance(u, dict)])
     await _emit_coverage_event()
     # smith-event: one coverage transition per updated cell — fire-and-forget, fail-soft
     if result.get("updated"):
         try:
             from mcp_server.scan_engine.smith_events import emit_coverage_transition
             for u in (data.get("updates") or []):
-                if isinstance(u, dict):
-                    emit_coverage_transition(u)
+                if isinstance(u, dict) and u.get("cell_id") in result.get("applied", {}):
+                    emit_coverage_transition({**u, "status": result["applied"][u["cell_id"]]})
         except Exception:
             pass
     if result.get("persistence_fault"):
@@ -334,34 +319,14 @@ def _merge_prior_assets(prior: dict, notes: list) -> int:
     return merged
 
 
-def _restore_prior_surface_coverage(prior: dict, notes: list) -> int:
+def _restore_prior_surface_coverage(prior: dict, notes: list, mode: str = "resume") -> int:
     """Restore the prior store's per-instance surface ledger (deep-pivot network-assess host
     coverage, AI endpoints, etc.) into the live session, set-union per skill, so a resumed
     scan CONTINUES the pivot obligation instead of silently dropping every prior-discovered
-    internal host (the blocker reads host_scan_pending() off this). Fail-soft."""
-    sc = prior.get("surface_coverage") or {}
-    if not sc:
-        return 0
+    internal host. ``host_reach`` decides what a host entry keeps. Fail-soft."""
     try:
-        import core.session as _sess
-        if not _sess._current:
-            return 0
-        live = _sess._current.setdefault("surface_coverage", {})
-        restored = 0
-        for skill, e in sc.items():
-            if not isinstance(e, dict):
-                continue
-            le = live.setdefault(skill, {"unit": e.get("unit"), "discovered": [], "covered": []})
-            if e.get("unit") and not le.get("unit"):
-                le["unit"] = e["unit"]
-            for key in ("discovered", "covered", "unreachable"):
-                cur = le.setdefault(key, [])
-                for v in (e.get(key) or []):
-                    if v not in cur:
-                        cur.append(v)
-                        restored += 1
-        _sess._flush()
-        return restored
+        from core.session import host_reach
+        return host_reach.restore(prior.get("surface_coverage") or {}, resuming=mode == "resume")
     except Exception as ex:
         notes.append(f"surface-coverage restore partial ({ex})")
         return 0
@@ -509,7 +474,7 @@ async def _do_coverage_import_prior(data, cov: Any) -> str:
 
     notes: list[str] = []
     merged = _merge_prior_assets(prior, notes)
-    restored_sc = _restore_prior_surface_coverage(prior, notes)
+    restored_sc = _restore_prior_surface_coverage(prior, notes, mode)
     if restored_sc:
         notes.append(f"restored {restored_sc} prior surface-coverage instance(s) — "
                      "deep-pivot obligation carried forward (resumed scan continues the pivot)")
@@ -519,559 +484,70 @@ async def _do_coverage_import_prior(data, cov: Any) -> str:
         prior, path, mode, note_auto, merged, registered, skipped, notes)
 
 
-async def _fire_oob_ssrf_probes(target, eps, ssrf_cells, base, mode) -> list:
-    """Mint a unique OOB callback per ssrf cell, embed it in the param, fire the
-    probe. Returns [(cell, correlation_id)] for the poll pass."""
-    import json as _json
-    import uuid
-    from datetime import datetime, timezone
+def _phase_a_drain_gate(cov_type: str) -> str | None:
+    """The Phase-A refusal of a breadth DRAIN op, with the wedge guard. Returns the refusal text,
+    or None when the drain may proceed.
 
-    from core import oob as _oob
-    from core.session import assets as _sess_assets
-    from mcp_server.http_tools import http_probe
-    from mcp_server.scan_engine.artifacts import store_artifact
-    from mcp_server.scan_engine.planner import _resolve_url
-
-    fired = []  # (cell, correlation_id)
-    for c in ssrf_cells:
-        ep = eps.get(c["endpoint_id"], {})
-        cid = uuid.uuid4().hex[:12]
-        callback = (_oob.mint_http_callback(base, cid) if mode == "http"
-                    else _oob.mint_subdomain(base, cid))
-        _sess_assets.update_known_assets("oob_interactions", [{
-            "subdomain": callback, "correlation_id": cid, "linked_cell_id": c["id"],
-            "minted_at": datetime.now(timezone.utc).isoformat(), "polled": False, "hits": 0}])
-        url = _resolve_url(target, ep.get("path", ""), c.get("param", ""),
-                           c.get("param_type", "query"), f"{_OOB_PAYLOAD_SCHEME}://{callback}/")
-        try:
-            resp = await http_probe(url, ep.get("method", "GET"))
-            store_artifact("sweep_oob", _json.dumps(resp)[:8000])
-        except Exception:
-            pass
-        fired.append((c, cid))
-    return fired
-
-
-async def _poll_oob_ssrf_callbacks(fired, listener, mode, eps, candidates) -> tuple[int, int]:
-    """Best-effort poll of each fired probe's collaborator (callbacks lag). A hit
-    appends an ssrf CANDIDATE (artifact-backed). Returns (confirmed, pending)."""
-    import json as _json
-    from core import oob as _oob
-    from core.session import assets as _sess_assets
-    from mcp_server.scan_engine.artifacts import store_artifact
-    from tools import kali_runner
-
-    confirmed = pending = 0
-    for c, cid in fired:
-        try:
-            if mode == "http":
-                purl = _oob.http_poll_url(listener.get("poll_url", ""), cid)
-                raw = await kali_runner.exec_command(_oob.build_http_poll_command(purl), timeout=20) if purl else ""
-                hits = _oob.parse_http_hits(raw, cid) if raw else []
-            else:
-                raw = await kali_runner.exec_command(
-                    _oob.build_poll_command(listener.get("out_file", _oob.OOB_OUT_FILE)), timeout=20)
-                hits = _oob.parse_interactions(raw, cid)
-        except Exception:
-            hits = []
-        _sess_assets.mark_oob_polled(cid, len(hits))
-        if hits:
-            aid = store_artifact("oob_interaction", _json.dumps(hits, indent=2))
-            ep = eps.get(c["endpoint_id"], {})
-            candidates.append({"cell_id": c["id"], "injection": "ssrf",
-                               "endpoint": ep.get("path", ""), "param": c.get("param", ""),
-                               "artifact_id": aid,
-                               "basis": "OOB callback received — blind SSRF CONFIRMED"})
-            confirmed += 1
-        else:
-            pending += 1
-    return confirmed, pending
-
-
-async def _sweep_oob_ssrf(target, matrix, eps, ep_filter, max_cells, candidates) -> str:
-    """CH-9: fire OOB-bearing blind-SSRF probes at pending ssrf cells and confirm
-    via collaborator callback. No-op (returns '') when no OOB listener is active.
-    Best-effort poll; confirmed → candidate, un-confirmed → surfaced to re-poll."""
-    from core.session import assets as _sess_assets
-
-    listener = _sess_assets.get_oob_listener()
-    if not listener:
-        return ""
-    base, mode = listener.get("base_domain", ""), listener.get("mode", "interactsh")
-    if not base:
-        return ""
-    ssrf_cells = [c for c in matrix.get("matrix", [])
-                  if c.get("status") == "pending" and c.get("injection_type") == "ssrf"
-                  and (not ep_filter or c.get("endpoint_id") == ep_filter)][:max_cells]
-    if not ssrf_cells:
-        return ""
-
-    fired = await _fire_oob_ssrf_probes(target, eps, ssrf_cells, base, mode)
-    confirmed, pending = await _poll_oob_ssrf_callbacks(fired, listener, mode, eps, candidates)
-
-    note = f"OOB blind-SSRF: fired {len(fired)} probe(s), {confirmed} confirmed via callback"
-    if pending:
-        note += (f", {pending} awaiting a callback (they lag — re-run the sweep or "
-                 "session(action='oob_poll') to re-check; no callback = not reaching an SSRF sink)")
-    return note + "."
-
-
-def _sweep_auth_headers() -> dict:
-    """Auth material to RETRY a probe with when it hits 401/403 — the freshest captured
-    JWT (``Authorization: Bearer``) and/or session cookies from known_assets. Empty when
-    the scan holds no auth (an unauthenticated run stays unauthenticated)."""
-    headers: dict = {}
+    Outside Phase A: None (proceed). In Phase A of a RUNNING scan, the live readiness decides:
+      * something blocking is still owed in Phase A → the deep-work redirect (never an empty list);
+      * nothing is owed → reaching for a drain op means depth is done, so this write path is an
+        advance point: ``readiness.advance(max_steps=1)``. Moved → proceed with the drain (now in
+        Phase B). Did not move (operator-gated run) → a notice that Phase A is saturated and
+        awaits the operator, instead of a refusal that names nothing owed.
+    A scan that is not running keeps the legacy redirect (there is no live readiness to read)."""
+    from core import session as _sess
+    from core.session import phases as _phases
+    cur = _sess.get()
+    if _phases.current_phase(cur) != _phases.EXPLOIT:
+        return None
+    r = None
     try:
-        from core import session as scan_session
-        ka = (scan_session.get() or {}).get("known_assets") or {}
-        toks = ka.get("auth_tokens") or []
-        if toks and isinstance(toks[-1], dict) and toks[-1].get("value"):
-            headers["Authorization"] = f"Bearer {toks[-1]['value']}"
-        pairs = [f"{c['name']}={c.get('value', '')}"
-                 for c in (ka.get("session_cookies") or [])
-                 if isinstance(c, dict) and c.get("name")]
-        if pairs:
-            headers["Cookie"] = "; ".join(pairs)
+        from core.session import readiness as _readiness
+        if cur and cur.get("status") == "running":
+            r = _readiness.assess()
     except Exception:
-        pass
-    return headers
-
-
-def _sqlmap_auth_blocked(body: str) -> bool:
-    """True when sqlmap's own output shows it never got past auth (HTTP 401/403), so a
-    'not injectable' verdict is a false negative — the payload never reached the DB
-    layer. Specific to sqlmap's HTTP-error reporting to avoid false 'inconclusive'."""
-    b = (body or "").lower()
-    return any(s in b for s in (
-        "error code (401)", "error code (403)",
-        "401 (unauthorized)", "403 (forbidden)",
-    ))
-
-
-async def _run_http_probe(probe: dict) -> tuple:
-    """Fire the http sweep probe, self-healing a 401/403 by retrying once with the
-    session's captured auth. Returns (status, body, content)."""
-    import json as _json
-    from mcp_server.http_tools import http_probe
-
-    base = probe.get("headers") or {}
-    resp = await http_probe(probe["url"], probe["method"], headers=base or None)
-    # Self-heal auth: a 401/403 means auth blocked the payload before it reached
-    # the code path under test — so RETRY once with the session's captured auth
-    # (Bearer token and/or session cookies from known_assets), testing the cell
-    # UNDER auth instead of recording a permanent auth-block. The sweep adds auth
-    # itself when it sees the gate, rather than leaving hundreds of cells stuck.
-    if resp.get("status") in (401, 403):
-        auth = _sweep_auth_headers()
-        if auth:
-            healed = await http_probe(probe["url"], probe["method"], headers={**base, **auth})
-            if healed.get("status") not in (401, 403):
-                resp = healed
-    status, body = resp.get("status", 0), resp.get("body", "")
-    content = _json.dumps(resp)[:20_000]
-    return status, body, content
-
-
-async def _run_kali_probe(probe: dict, c):
-    """Fire the kali (sqlmap) sweep probe, threading session auth into the command so
-    it tests UNDER auth. Returns (status, body, content) — or None when sqlmap's own
-    output shows it was auth-blocked (inconclusive, not clean)."""
-    from tools import kali_runner
-    import shlex as _shlex
-
-    cmd = probe["cmd"]
-    # Thread session auth into sqlmap so it tests UNDER auth. Otherwise it hits
-    # 401/403, reports "not injectable", and the sweep records a FALSE
-    # tested_clean — the kali branch sets status=0, which bypasses the 401/403
-    # rejection guard that protects the http branch. Mirrors the http self-heal.
-    auth = _sweep_auth_headers()
-    if auth.get("Authorization"):
-        cmd += f" --header={_shlex.quote('Authorization: ' + auth['Authorization'])}"
-    if auth.get("Cookie"):
-        cmd += f" --cookie={_shlex.quote(auth['Cookie'])}"
-    # Bound the sub-probe: one sqlmap cell must not burn the default 600s and
-    # stall the whole sweep (the model then hand-calls sweep in a loop).
-    body = await kali_runner.exec_command(cmd, timeout=90)
-    status, content = 0, body[:20_000]
-    # Never let an auth-blocked sqlmap run masquerade as tested_clean: if the
-    # output shows it never got past auth, it's inconclusive, not clean.
-    if _sqlmap_auth_blocked(body):
-        log.note(f"sweep: sqlmap on cell {c['id']} appears auth-blocked — inconclusive, not clean")
-        return None
-    return status, body, content
-
-
-async def _run_ssti_differential(c, ep, target):
-    """SSTI sweep with a TWO-probe differential (phantom-resistant): fire two
-    randomized arithmetic payloads (a*b, c*d with distinct products) and require
-    the response to TRACK both operands. A page that merely contains "49" can't
-    also contain a second random product — so a bare constant no longer
-    false-fires an SSTI candidate (the biggest single-probe phantom)."""
-    import random
-    from core.coverage import sweep as _sweep
-    from mcp_server.scan_engine import planner as _planner
-    from mcp_server.scan_engine.envelope import store_artifact
-
-    pool = list(range(11, 30))
-    a, b = random.choice(pool), random.choice(pool)
-    cc, dd = random.choice(pool), random.choice(pool)
-    for _ in range(10):
-        if a * b != cc * dd:
-            break
-        cc, dd = random.choice(pool), random.choice(pool)
-    results, contents = [], []
-    for ops in ((a, b), (cc, dd)):
-        probe = _planner.build_probe(
-            "ssti", target, ep.get("path", ""), ep.get("method", "GET"),
-            c.get("param", ""), c.get("param_type", "query"), operands=ops)
-        if not probe:
-            return None
+        r = None
+    if r is not None and not r.owed(_phases.EXPLOIT):
         try:
-            status, body, content = await _run_http_probe(probe)
-        except Exception as exc:  # fail-soft — one dead probe never aborts the sweep
-            log.note(f"ssti differential probe error on cell {c['id']}: {exc}")
-            return None
-        contents.append(content)
-        results.append({"expected": probe["expected"], "payload": probe["payload"],
-                        "status": status, "body": body})
-    artifact_id = store_artifact("sweep", "\n--- differential probe ---\n".join(contents))
-    return artifact_id, _sweep.evaluate_ssti_differential(results)
+            moved = _readiness.advance(max_steps=1)
+        except Exception:
+            moved = None
+        if moved:
+            return None   # Phase A saturated and advanced → the drain is Phase-B work now
+        return (
+            f"AWAITING OPERATOR — '{cov_type}' is breadth cell-testing (Phase B work). Phase A "
+            "(deep exploitation) is saturated: nothing blocking is owed in it any more, but the "
+            "phase did not advance automatically (an operator-gated run waits for the operator). "
+            "Breadth cell-draining runs once the scan is in Phase B — the operator advances it "
+            "from the dashboard.")
+    return _phase_a_deepwork_redirect(cov_type, r)
 
 
-async def _run_sweep_probe(c, ep, target):
-    """Build + run the probe for one cell, store the artifact, evaluate it.
-    Returns (artifact_id, verdict_dict) — or None when the probe couldn't run
-    (no probe built / execution error), which the caller counts as inconclusive."""
-    from core.coverage import sweep as _sweep
-    from mcp_server.scan_engine import planner as _planner
-    from mcp_server.scan_engine.envelope import store_artifact
-
-    if c.get("injection_type") == "ssti":
-        return await _run_ssti_differential(c, ep, target)
-
-    probe = _planner.build_probe(
-        c["injection_type"], target, ep.get("path", ""), ep.get("method", "GET"),
-        c.get("param", ""), c.get("param_type", "query"))
-    if not probe:
-        return None
+def _redirect_readiness():
+    """The readiness the redirect renders when the caller has none: an explicit ``Snapshot`` of
+    the in-memory session / findings / matrix, evaluated as given (a scan without a 'running'
+    status still gets its obligations named — ``assess()`` with no argument would return none).
+    Fail-soft: an unreadable state yields an empty Phase-A readiness (the renderer still never
+    returns an empty body)."""
+    from core.session import phases as _phases
+    from core.session import readiness as _readiness
     try:
-        if probe["kind"] == "http":
-            outcome = await _run_http_probe(probe)
-        else:  # kali — sqlmap runs its own oracle
-            outcome = await _run_kali_probe(probe, c)
-    except Exception as exc:  # fail-soft — one dead probe never aborts the sweep
-        log.note(f"sweep probe error on cell {c['id']}: {exc}")
-        return None
-    if outcome is None:  # kali sqlmap auth-blocked → inconclusive, not clean
-        return None
-    status, body, content = outcome
-
-    artifact_id = store_artifact("sweep", content)
-    v = _sweep.evaluate_probe(c["injection_type"], probe.get("payload", ""), status, body)
-    return artifact_id, v
+        return _readiness.assess(_readiness.snapshot())
+    except Exception:
+        return _readiness.Readiness(phase=_phases.EXPLOIT, enforce_deep=True)
 
 
-_RATE_LIMIT_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
-_METHOD_TAMPER_VERB = "PENTEST"   # nonsense verb: no handler matches → 405/501, never mutates
-
-
-async def _run_crosscutting_probe(c, ep, target):
-    """WS-A6 bonus: deterministic, SIDE-EFFECT-SAFE server probe for a no-autocloser
-    cross-cutting cell, so the server closes it from a real response instead of the
-    model asserting prose.
-
-    * method_tampering — ONE request with a nonsense verb (``PENTEST``). No server
-      handler matches an unknown method, so nothing mutates; a 405/501 is the clean
-      signal (the server rejects verb tampering), a 2xx is a candidate.
-    * rate_limit — a small bounded burst (6) of the endpoint's OWN method, but ONLY
-      when that method is non-mutating (GET/HEAD/OPTIONS) so the burst can't create
-      duplicate state. A 429 / rate-limit header ⇒ clean; none ⇒ candidate.
-
-    Returns (artifact_id, verdict_dict), or None when it couldn't / shouldn't run
-    (the cell then stays pending — always a valid outcome for these types)."""
-    import json as _json
-    from core.coverage import sweep as _sweep
-    from mcp_server.http_tools import http_probe
-    from mcp_server.scan_engine.envelope import store_artifact
-
-    inj = c.get("injection_type")
-    url = f"{target}{ep.get('path', '')}"
-    base_method = (ep.get("method") or "GET").upper()
-    auth = _sweep_auth_headers() or None
-
-    if inj == "method_tampering":
-        try:
-            resp = await http_probe(url, _METHOD_TAMPER_VERB, headers=auth)
-        except Exception as exc:  # fail-soft — a dead/invalid-method probe never aborts the sweep
-            log.note(f"method_tampering probe error on cell {c['id']}: {exc}")
-            return None
-        content = _json.dumps({"probe_method": _METHOD_TAMPER_VERB, **resp})[:20_000]
-        return store_artifact("sweep", content), _sweep.evaluate_method_tampering(resp.get("status", 0))
-
-    if inj == "rate_limit":
-        if base_method not in _RATE_LIMIT_SAFE_METHODS:
-            return None  # never burst a mutating method — leave the cell pending
-        statuses, headers_list, contents = [], [], []
-        for _ in range(6):
-            try:
-                resp = await http_probe(url, base_method, headers=auth)
-            except Exception as exc:
-                log.note(f"rate_limit probe error on cell {c['id']}: {exc}")
-                return None
-            statuses.append(resp.get("status", 0))
-            headers_list.append(resp.get("headers", {}))
-            contents.append(_json.dumps({"status": resp.get("status"), "headers": resp.get("headers")}))
-        artifact_id = store_artifact("sweep", f"rate_limit burst x{len(statuses)}\n" + "\n".join(contents))
-        return artifact_id, _sweep.evaluate_rate_limit(statuses, headers_list)
-
-    return None
-
-
-def _format_sweep_report(cells, applied, candidates, blocked, inconclusive, oob_note) -> str:
-    """Render the operator-facing sweep summary + the CANDIDATES to confirm."""
-    from core.prompt_fence import fence as _fence
-    lines = [
-        f"🧹 SWEEP: probed {len(cells)} pending cell(s) — "
-        f"{applied.get('updated', 0)} auto-closed tested_clean, {len(candidates)} candidate(s), "
-        f"{blocked} auth-blocked, {inconclusive} inconclusive."
-    ]
-    if oob_note:
-        lines.append(oob_note)
-    if blocked:
-        lines.append("Auth-blocked cells stayed pending — re-run the sweep once authenticated.")
-    if not candidates:
-        lines.append("No exploitable candidates surfaced by the sweep on these cells.")
-        return "\n".join(lines)
-    lines.append("\nCANDIDATES — confirm each, file a finding, then close the cell vulnerable "
-                 "with the linked artifact_id:")
-    for cand in candidates:
-        lines.append(
-            f"  • cell {cand['cell_id']} [{cand['injection']}] on {_fence(cand['endpoint'])} "
-            f"param {_fence(cand['param'])} — {cand['basis']} (artifact_id={cand['artifact_id']}). "
-            f"report(action='finding', …) then report(action='coverage', data={{type:'tested', "
-            f"cell_id:'{cand['cell_id']}', status:'vulnerable', finding_id:'<id>', artifact_id:'{cand['artifact_id']}'}})"
-        )
-    return "\n".join(lines)
-
-
-async def _do_coverage_sweep(data, cov):
-    """SM-5/SM-10: server-side probe → evaluate → auto-close-clean / flag-candidates
-    for pending INJECTION cells (ssti/xss/cmdi/traversal/sqli), so the model
-    doesn't hand-run every probe and thread every artifact_id — the mechanical
-    bookkeeping small models drop. Auto-closes ONLY confident-clean cells
-    (artifact-backed); oracle POSITIVES are returned as CANDIDATES for the model
-    to confirm + file (never auto-filed — respects the finding_id gate). Opt-in,
-    bounded, fail-soft."""
-    from core.coverage import sweep as _sweep
-
-    target = (scan_session.get() or {}).get("target", "")
-    if not target:
-        return "Sweep needs a running scan with a target."
-
-    max_cells = max(1, min(int(data.get("max_cells", 25) or 25), 60))
-    ep_filter = data.get("endpoint_id")
-
-    # WS-A1: before probing, pre-close stack-impossible injection cells N/A with a
-    # fact basis (evidenced) so the model never drains them by hand. Fail-soft no-op
-    # when the stack is unknown.
-    from .coverage_extra import propagate_structural_na
-    struct = await propagate_structural_na(cov)
-
-    m = cov.get_matrix()
-    eps = {e["id"]: e for e in m.get("endpoints", [])}
-
-    def _pending_of(types):
-        return [c for c in m.get("matrix", [])
-                if c.get("status") == "pending"
-                and c.get("injection_type") in types
-                and (not ep_filter or c.get("endpoint_id") == ep_filter)][:max_cells]
-
-    cells = _pending_of(_sweep.SWEEPABLE)
-    # WS-A6 bonus: also probe the deterministic cross-cutting types (method_tampering,
-    # rate_limit) so the SERVER closes them from a real response — removing the surface
-    # the model was gaming with prose N/A/skip. Side-effect-safe (see _run_crosscutting_probe).
-    cc_cells = _pending_of(_sweep.CROSSCUTTING_SWEEPABLE)
-    struct_note = (f" Pre-closed {struct['applied']} stack-impossible cell(s) N/A (fact basis): "
-                   f"{', '.join(sorted(struct.get('ruled_out', {})))}."
-                   if struct.get("applied") else "")
-    if not cells and not cc_cells:
-        return ("Sweep: no pending server-side-sweepable cells (injection "
-                "ssti/xss/cmdi/traversal/sqli, or cross-cutting method_tampering/rate_limit). "
-                "Other types need OOB/diffing/judgment, or just linger pending (they don't "
-                "block completion) — test those manually." + struct_note)
-
-    closures: list[dict] = []
-    candidates: list[dict] = []
-    blocked = inconclusive = 0
-
-    async def _consume(c, outcome):
-        nonlocal blocked, inconclusive
-        if outcome is None:
-            inconclusive += 1
-            return
-        artifact_id, v = outcome
-        verdict = v["verdict"]
-        if verdict == "clean":
-            closures.append({"cell_id": c["id"], "status": "tested_clean",
-                             "artifact_id": artifact_id, "notes": f"sweep: {v['basis']}"})
-        elif verdict == "candidate":
-            candidates.append({"cell_id": c["id"], "injection": c["injection_type"],
-                               "endpoint": eps.get(c["endpoint_id"], {}).get("path", ""),
-                               "param": c.get("param", ""),
-                               "artifact_id": artifact_id, "basis": v["basis"]})
-        elif verdict == "blocked":
-            blocked += 1
-        else:
-            inconclusive += 1
-
-    for c in cells:
-        await _consume(c, await _run_sweep_probe(c, eps.get(c["endpoint_id"], {}), target))
-    for c in cc_cells:
-        await _consume(c, await _run_crosscutting_probe(c, eps.get(c["endpoint_id"], {}), target))
-
-    applied = await cov.bulk_update(closures) if closures else {"updated": 0}
-    cells = cells + cc_cells   # report the full probed set
-
-    # CH-9: blind SSRF via OOB. When a collaborator is active, fire OOB-bearing
-    # payloads at pending ssrf cells (which the in-band oracle can't see) and
-    # confirm via callback — automating the mint→embed→fire→poll chain the model
-    # otherwise hand-runs and drops. Fail-soft; appends OOB candidates + a note.
-    oob_note = await _sweep_oob_ssrf(target, m, eps, ep_filter, max_cells, candidates)
-
-    return _format_sweep_report(cells, applied, candidates, blocked, inconclusive,
-                                (oob_note + struct_note) if oob_note else struct_note.strip())
-
-
-def _phase_a_deepwork_redirect(cov_type: str) -> str:
+def _phase_a_deepwork_redirect(cov_type: str, r=None) -> str:
     """Phase A refuses a DRAIN op (sweep / bulk_tested / next_batch / auto_crosscutting) and
-    points the model BACK to the specific deep work it still owes — un-pursued high findings,
-    un-run applicable skills, unattempted exploit bridges — instead of letting it escape to
-    breadth. The refusal is what keeps Phase A alive (the deep, hours-long phase the lean early
-    runs did); naming the remaining work is what keeps it productive. Fail-soft: if findings /
-    session can't be read, falls back to the generic deep-work nudge."""
-    lines: list[str] = []
-    try:
-        from core import findings as _findings
-        from core import session as _sess
-        from core.session import phases as _phases
-        data = _findings._load()
-        sess = _sess.get() or {}
-        chain_fids = _phases._chain_fids(data)
-        unpursued = [f for f in data.get("findings", [])
-                     if f.get("severity") in ("high", "critical")
-                     and f.get("status", "confirmed") != "false_positive"
-                     and not _phases._pursued(f, chain_fids)]
-        if unpursued:
-            from core.prompt_fence import fence as _fence
-            sample = "; ".join(_fence(f.get("title", "")) for f in unpursued[:5])
-            more = f" (+{len(unpursued) - 5} more)" if len(unpursued) > 5 else ""
-            lines.append(
-                f"  • {len(unpursued)} high/critical finding(s) NOT yet driven to a terminal: "
-                f"{sample}{more}. Chain each onward (report(action='chain', ...)); if one truly "
-                "dead-ends, dismiss its escalation_lead with a rationale.")
-        owed_footholds = _phases.unweaponized_foothold_classes(data)
-        if owed_footholds:
-            lines.append(
-                f"  • Confirmed foothold-class vuln(s) NOT weaponized: {', '.join(sorted(owed_footholds))}. "
-                "Confirming is not the finish line — drive each to its terminal and file a PROVEN "
-                "report(action='chain') to RCE (e.g. SQLi → enumerate the DB role → if superuser: "
-                "pg_read_server_file + COPY..FROM PROGRAM → RCE; LFI/traversal → config/source → RCE; "
-                "upload → webshell). If a class truly dead-ends, file a DISMISSED escalation_lead with "
-                "the rationale (engine fingerprint, DB role, what you tried) — that discharges it. "
-                "Phase A will NOT advance while a foothold class is left un-weaponized and un-dismissed.")
-        worked = _phases._worked_skills(sess)
-        owed = sorted({s for g in (sess.get("gates", []) or [])
-                       if g.get("status") != "satisfied"
-                       for s in (set(g.get("required_skills", []) or []) - worked)})
-        if owed:
-            lines.append(
-                f"  • Applicable skill(s) not yet run: {', '.join('/' + s for s in owed)} — "
-                "set_skill + invoke each; they are DEPTH work and Phase A won't advance until they have.")
-        bridges = _phases.open_bridges(data)
-        if bridges:
-            lines.append(
-                f"  • {bridges} provable exploit bridge(s) unattempted — report(action='chain', "
-                "data={type:'suggest'}), then prove or dismiss each.")
-    except Exception:
-        pass
-    body = "\n".join(lines) if lines else (
-        "  • Drive every confirmed finding to its terminal and attempt every provable exploit bridge.")
-    return (
-        f"DEFERRED — '{cov_type}' is breadth cell-testing (Phase B work) and you are in PHASE A "
-        "(deep exploitation). The matrix is being built for Phase B, but do NOT drain it yet — do "
-        "the DEEP work still owed:\n" + body + "\n"
-        "Phase A is UNBOUNDED: the scan AUTO-ADVANCES to Phase B only when depth is genuinely "
-        "exhausted (every applicable hunt skill mined, every high/critical driven to a terminal or a "
-        "disk-backed dead-end, every foothold class weaponized-or-dismissed, no provable bridge left) "
-        "— the sweep and all breadth cell-draining run THEN, in Phase B. Do NOT call session(complete) "
-        "to force it. Until depth saturates, keep hunting the whole surface deeply — every endpoint, "
-        "parameter and injection class; don't burn cells. (The operator can also advance early from "
-        "the dashboard.)"
-    )
-
-
-async def _do_coverage_id_sweep(data, cov):
-    """#4 — bounded, deterministic IDOR/BOLA id enumeration, gated on the request
-    that already worked (the confirmed primitive). Fires nearest-first around the
-    baseline id, diffs the responses, and surfaces authorization-boundary /
-    distinct-object ids as CANDIDATES (never auto-filed — the model confirms + files).
-    Deliberate (the model supplies the baseline), bounded (<=100 probes), fail-soft."""
-    import hashlib
-    from core.coverage import id_sweep as _ids
-    from mcp_server.http_tools import http_probe
-    from mcp_server.scan_engine.envelope import store_artifact
-
-    url = (data.get("url") or "").strip()
-    baseline = data.get("baseline")
-    if not url or baseline in (None, ""):
-        return ("id_sweep needs data.url (the request that worked) and data.baseline (the id in it "
-                "to vary). Put a {} placeholder where the id goes, or the literal id value in the url. "
-                "Example: report(action='coverage', data={type:'id_sweep', "
-                "url:'http://t/order/{}/receipt', baseline:300123, window:50}).")
-    if "{}" not in url and str(baseline) not in url:
-        return f"id_sweep: baseline '{baseline}' is not in the url and no {{}} placeholder present."
-    method = (data.get("method") or "GET").upper()
-    window = data.get("window", 40)
-    max_probes = min(int(data.get("max_probes", 60) or 60), 100)
-    auth = _sweep_auth_headers() or None
-
-    def mk(idv) -> str:
-        return url.replace("{}", str(idv)) if "{}" in url else url.replace(str(baseline), str(idv))
-
-    async def fetch(u) -> dict:
-        resp = await http_probe(u, method, headers=auth)
-        body = resp.get("body", "") or ""
-        return {"status": resp.get("status", 0), "length": len(body),
-                "body_hash": hashlib.sha256(body.encode("utf-8", "replace")).hexdigest()[:16]}
-
-    try:
-        baseline_result = await fetch(mk(baseline))
-        ids = _ids.plan_ids(baseline, window, max_probes, data.get("extra_ids"))
-        results = []
-        for idv in ids:
-            try:
-                r = await fetch(mk(idv))
-                r["id"] = idv
-                results.append(r)
-            except Exception as exc:  # fail-soft — one dead probe never aborts the sweep
-                log.note(f"id_sweep probe error id={idv}: {exc}")
-    except Exception as exc:
-        return f"id_sweep could not run: {exc}"
-
-    verdict = _ids.evaluate(baseline_result, results)
-    artifact_id = store_artifact(
-        "id_sweep", json.dumps({"baseline_url": mk(baseline), "baseline": baseline_result,
-                                "results": results, "verdict": verdict})[:20_000])
-    from core.prompt_fence import fence as _fence
-    head = (f"🔑 ID-SWEEP: probed {len(results)} id(s) around {_fence(str(baseline))} — "
-            f"{verdict['verdict']}. {verdict['basis']} (artifact_id={artifact_id}).")
-    if verdict["verdict"] != "candidate":
-        return head + "\nNo broken-object-authorization candidate surfaced."
-    lines = [head, "\nCANDIDATE ids — confirm each reads another principal's object, then file "
-             "an IDOR/BOLA finding citing the artifact_id:"]
-    for h in verdict["hits"]:
-        lines.append(f"  • id={h['id']} (HTTP {h['status']}) — {h['why']}")
-    return "\n".join(lines)
+    names what Phase A still owes — rendered from the readiness obligations (un-pursued
+    high/critical findings, owed skills of PENDING gates only, unweaponized foothold classes —
+    advisory on weak profiles — and open exploit bridges), with target text fenced and no tool or
+    recipe named: the model chooses the method. ``r`` is the drain gate's live ``Readiness``;
+    without one the in-memory state is assessed as given."""
+    from mcp_server.session_tools import readiness_render as _render
+    if r is None:
+        r = _redirect_readiness()
+    return _render.redirect(r, cov_type)
 
 
 async def _do_coverage(data):
@@ -1092,10 +568,9 @@ async def _do_coverage(data):
     # auto_crosscutting) — are Phase-B-only. Registration and single-cell 'tested' (linking a
     # confirmed exploit to its cell) stay allowed so Phase-A findings are recorded against the matrix.
     if cov_type in ("sweep", "bulk_tested", "next_batch", "auto_crosscutting"):
-        from core import session as _sess
-        from core.session import phases as _phases
-        if _phases.current_phase(_sess.get()) == _phases.EXPLOIT:
-            return _phase_a_deepwork_redirect(cov_type)
+        refusal = _phase_a_drain_gate(cov_type)
+        if refusal is not None:
+            return refusal
 
     if cov_type == "endpoint":
         return await _do_coverage_endpoint(data, cov)
@@ -1132,31 +607,15 @@ async def _emit_coverage_event() -> None:
     try:
         from core.quick_log import quick_log as _qlog
         from core import coverage as _cov
-        matrix    = _cov.get_matrix()
-        meta      = matrix.get("meta", {})
-        all_cells = matrix.get("matrix", [])
-        # "Unevidenced" = closed without an artifact_id (the write-enforced proof
-        # a tool ran) AND without legacy tested_by. Keying these counts on
-        # artifact_id keeps the QA completion gates satisfiable: a cell closed
-        # with a real artifact but empty tested_by is evidenced, not orphaned.
-        from core.coverage import cell_has_test_evidence, na_is_evidenced
+        from core.coverage import health
+        matrix = _cov.get_matrix()
+        n = health.counts(matrix.get("matrix", []))
         await _qlog.append({
-            "type":           "COVERAGE",
-            "registered":     len(matrix.get("endpoints", [])),
-            "pending":        sum(1 for c in all_cells if c["status"] == "pending"),
-            "tested":         meta.get("tested", 0),
-            "vulnerable":     meta.get("vulnerable", 0),
-            "not_applicable": sum(1 for c in all_cells if c["status"] == "not_applicable"),
-            "skipped":        sum(1 for c in all_cells if c["status"] == "skipped"),
-            # WS-A4: an N/A is "untooled" unless backed by a probe artifact or an
-            # app-wide fact/method basis — free-text tested_by no longer counts, so it
-            # can't be used to slip the BULK_MARKING gate.
-            "na_untooled":    sum(1 for c in all_cells
-                                  if c["status"] == "not_applicable"
-                                  and not na_is_evidenced(c)),
-            "untooled":       sum(1 for c in all_cells
-                                  if c["status"] in ("tested_clean", "vulnerable")
-                                  and not cell_has_test_evidence(c)),
+            "type":        "COVERAGE",
+            "registered":  len(matrix.get("endpoints", [])),
+            **{k: n[k] for k in ("pending", "tested", "vulnerable", "not_applicable", "skipped")},
+            "na_untooled": n["unverified_na"],
+            "untooled":    n["untooled"],
         })
     except Exception:
         pass

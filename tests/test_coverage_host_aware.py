@@ -173,7 +173,8 @@ async def test_pivot_stub_after_primary_adds_only_noautocloser_cells(coverage_fi
     excluded from coverage_saturated and the floor, so a promoted host becomes visible with zero
     risk of re-opening or stalling the Phase-B coverage gate."""
     import core.session as _sess
-    from core.session.phases import _NO_AUTOCLOSER_TYPES, coverage_saturated
+    from core.coverage.health import NO_AUTOCLOSER_TYPES
+    from core.session.phases import coverage_saturated
     monkeypatch.setattr(_sess, "_current", {"status": "running", "target": "http://10.0.0.1"})
     # Primary endpoint first → app-wide cross-cutting cells now exist and will be deduped.
     await core.coverage.add_endpoint("/", "GET", [{"name": "q", "type": "query"}])
@@ -191,7 +192,7 @@ async def test_pivot_stub_after_primary_adds_only_noautocloser_cells(coverage_fi
     new = [c for c in after["matrix"] if c["endpoint_id"] == r["endpoint_id"]]
     assert new and r["new_cells"] == len(new)
     # App-wide types dedupe away → the stub adds only no-autocloser per-endpoint cells.
-    assert all(c["injection_type"] in _NO_AUTOCLOSER_TYPES for c in new)
+    assert all(c["injection_type"] in NO_AUTOCLOSER_TYPES for c in new)
     # And the still-pending stub cells do NOT re-open the B→C coverage gate.
     assert coverage_saturated(after) is True
 
