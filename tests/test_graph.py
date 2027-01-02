@@ -397,3 +397,13 @@ def test_build_graph_accepts_injected_scoped_data(monkeypatch):
     assert g.stats()["nodes"] >= 2
     # the global (no-arg) build sees the empty stores
     assert build_graph().stats()["nodes"] == 0
+
+
+def test_short_name_and_fqdn_of_a_service_are_one_host_node():
+    from core.graph import model as gm
+    from core.graph.build import _host_node
+    g = gm.Graph()
+    first = _host_node(g, "redis.default.svc:6379")
+    assert _host_node(g, "redis.default.svc.cluster.local:6379") == first
+    assert _host_node(g, "redis.default.svc:8080") != first        # another port stays its own target
+    assert len(g.of_kind(gm.HOST)) == 2

@@ -22,6 +22,22 @@ def _host_of(url_or_target: str) -> str:
         return url_or_target
 
 
+def _host_node(g, host: str) -> str:
+    """The node for a host, created when missing. A K8s service's short name and its FQDN are one
+    host, so a name that means a host already drawn on the same port gives that node."""
+    nid = f"host:{host}"
+    if nid not in g.nodes:
+        same = next((n.id for n in g.of_kind(m.HOST) if _same_host(n.id.partition(":")[2], host)), None)
+        if same:
+            return same
+        g.add_node(nid, m.HOST, host)
+    return nid
+
+
+def _same_host(a: str, b: str) -> bool:
+    return host_identity(a) == host_identity(b) and a.partition(":")[2] == b.partition(":")[2]
+
+
 def _clean_host(raw: str, root_host: str) -> str:
     """Best-effort host from a freeform finding ``target`` string, falling back to
     the scan's root host. Finding targets are human-written (e.g.
@@ -98,8 +114,7 @@ def _add_endpoint_nodes(g, matrix, root_host) -> tuple[dict, dict]:
             ep_by_path.setdefault(path, eid)
         host = _endpoint_host(path, root_host)
         if host:
-            g.add_node(f"host:{host}", m.HOST, host)  # materialize so the edge isn't dangling
-            g.add_edge(f"host:{host}", eid, m.HOSTS)
+            g.add_edge(_host_node(g, host), eid, m.HOSTS)
         for p in ep.get("params", []) or []:
             pid = f"param:{ep['id']}:{p.get('name','')}"
             g.add_node(pid, m.PARAM, p.get("name", ""), type=p.get("type", "query"))
@@ -233,8 +248,7 @@ def _add_found_on_edge(g, fid, anchor, fhost) -> None:
     if anchor:
         g.add_edge(fid, anchor, m.FOUND_ON)
     elif fhost:
-        g.add_node(f"host:{fhost}", m.HOST, fhost)  # materialize so the edge isn't dangling
-        g.add_edge(fid, f"host:{fhost}", m.FOUND_ON)
+        g.add_edge(fid, _host_node(g, fhost), m.FOUND_ON)
 
 
 def _add_leak_edges(g, fid, text, fhost) -> None:
@@ -247,8 +261,7 @@ def _add_leak_edges(g, fid, text, fhost) -> None:
         for cn in leaked:
             g.add_edge(fid, cn, m.LEAKS, what="credential-material")
     elif fhost:
-        g.add_node(f"host:{fhost}", m.HOST, fhost)
-        g.add_edge(fid, f"host:{fhost}", m.LEAKS, what="credential-material")
+        g.add_edge(fid, _host_node(g, fhost), m.LEAKS, what="credential-material")
 
 
 def _add_escalation_edges(g, fid, f) -> None:
