@@ -222,7 +222,7 @@ LLM_TOOLCHAIN_REQUIRED_TYPES = {
     "improper_output_handling", "unbounded_consumption",
 }
 
-# Artifact tool-prefixes (see core/coverage/operations._tested_by_from_artifact)
+# Artifact tool-prefixes (see core/coverage/evidence.tool_of)
 # that count as the AI attack toolchain, as opposed to a bare http()/scanner probe.
 LLM_TOOLCHAIN_ARTIFACT_PREFIXES = {
     "redteam", "transform", "encode", "mutate", "bijection", "tokenbomb", "steg",

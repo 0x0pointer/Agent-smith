@@ -208,38 +208,3 @@ def plan_structural_na_closures(
             upd["artifact_id"] = artifact_id
         closures.append(upd)
     return closures
-
-
-def parse_artifact_headers(artifact_text: str) -> tuple[int | None, dict]:
-    """Extract ``(status, headers)`` from a stored http_request artifact (JSON)."""
-    import json
-    try:
-        d = json.loads(artifact_text)
-        if isinstance(d, dict) and isinstance(d.get("headers"), dict):
-            return d.get("status"), d["headers"]
-    except Exception:
-        pass
-    return None, {}
-
-
-def pick_representative_artifact(artifacts_dir) -> tuple[str | None, dict]:
-    """Newest http_request artifact that is a 200 with headers — app-wide evidence.
-
-    Returns ``(artifact_id, headers)`` or ``(None, {})``. The artifact_id is the
-    filename without its ``.txt`` suffix, matching how cells cite artifacts.
-    """
-    import os
-    try:
-        names = sorted(
-            (f for f in os.listdir(artifacts_dir)
-             if f.startswith("http_request") and f.endswith(".txt")),
-            reverse=True,
-        )
-        for fn in names:
-            with open(os.path.join(artifacts_dir, fn)) as fh:
-                status, headers = parse_artifact_headers(fh.read())
-            if headers and status == 200:
-                return fn[:-4], headers
-    except Exception:
-        pass
-    return None, {}

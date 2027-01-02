@@ -2,15 +2,11 @@
 Coverage matrix — integrity and closure-gate validation.
 
 These functions decide whether a cell update is allowed and, if so, whether
-it deserves an integrity warning. They read ``_ARTIFACTS_DIR`` from the
-package namespace (``core.coverage``) at call time so the path stays
-patchable from one place.
+it deserves an integrity warning. What an artifact shows is answered by
+``core.coverage.evidence``; nothing here opens an artifact file.
 """
 from __future__ import annotations
 
-import json
-
-import core.coverage as _cov
 from core import taxonomy as _tax
 from core.coverage import evidence as _evidence
 
@@ -70,8 +66,7 @@ def _validate_artifact(artifact_id: str, status: str) -> str:
             "Run the test tool first, capture the artifact_id from its response, "
             "then pass it here. Free-text tested_by is no longer accepted."
         )
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
+    if not _evidence.exists(artifact_id):
         return (
             f"REJECTED: artifact_id '{artifact_id}' not found on disk. "
             "The tool must actually run and produce an artifact before the cell can close. "
@@ -289,11 +284,7 @@ def _validate_na_substance(
     """
     if status != "not_applicable":
         return ""
-    has_artifact = bool(
-        artifact_id and artifact_id.strip()
-        and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
-    )
-    if has_artifact or _na_basis_is_substantive(na_basis):
+    if _evidence.exists(artifact_id) or _na_basis_is_substantive(na_basis):
         return ""  # evidenced → always allowed
     inj = cell.get("injection_type", "")
     how = (
@@ -390,11 +381,7 @@ def _validate_crosscutting_closure(
     if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
         return ""
     if status == "not_applicable":
-        has_artifact = bool(
-            artifact_id and artifact_id.strip()
-            and (_cov._ARTIFACTS_DIR / f"{artifact_id.strip()}.txt").exists()
-        )
-        if has_artifact or _na_basis_is_substantive(na_basis):
+        if _evidence.exists(artifact_id) or _na_basis_is_substantive(na_basis):
             return ""  # real probe, or SYSTEM app-wide basis — honest
         return (
             f"REJECTED: not_applicable on cross-cutting '{inj}' with no probe artifact and "
@@ -613,26 +600,6 @@ def _validate_finding_link(status: str, finding_id: str | None) -> str:
 # force the AI attack toolchain (redteam/transform/garak) and a real attempt
 # budget before an LLM cell may close.
 
-def _artifact_tool(artifact_id: str) -> str:
-    """Tool prefix encoded in an artifact_id: 'redteam_101112_ab' -> 'redteam'."""
-    if not artifact_id:
-        return ""
-    parts = artifact_id.rsplit("_", 2)
-    return parts[0] if len(parts) == 3 else artifact_id
-
-
-def _read_artifact_json(artifact_id: str) -> dict | None:
-    """Parse a stored artifact as JSON (bounded read), or None. Fail-open."""
-    try:
-        f = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-        if not f.exists() or f.stat().st_size > 10 * 1024 * 1024:
-            return None
-        data = json.loads(f.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
-        return None
-
-
 def _scan_depth() -> str:
     try:
         from core import session as _sess
@@ -654,7 +621,7 @@ def _validate_llm_toolchain(artifact_id: str, status: str, cell: dict | None) ->
     inj = cell.get("injection_type", "")
     if inj not in _tax.LLM_TOOLCHAIN_REQUIRED_TYPES:
         return ""
-    tool = _artifact_tool(artifact_id)
+    tool = _evidence.tool_of(artifact_id)
     if tool in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES:
         return ""
     indirect = " (or action='indirect_attack' for an extraction/agentic target)" \
@@ -681,42 +648,22 @@ def _validate_llm_attempt_budget(artifact_id: str, status: str, cell: dict | Non
         return ""
     if cell.get("injection_type", "") not in _tax.LLM_REDTEAM_TYPES:
         return ""
-    if _artifact_tool(artifact_id) != "redteam":
-        return ""  # budget only reads redteam transcripts; other toolchain artifacts pass
-    data = _read_artifact_json(artifact_id)
-    if data is None:
-        return ""  # unreadable → fail open (artifact existence already enforced)
-    attempts = int(data.get("attempts", 0) or 0)
-    techniques = {t.get("technique") for t in (data.get("transcript") or [])
-                  if isinstance(t, dict) and t.get("technique")}
+    budget = _evidence.redteam_budget(artifact_id)
+    if budget is None:
+        return ""  # other toolchain artifacts pass; unreadable → fail open (existence is enforced)
+    attempts, techniques = budget
     min_attempts = _tax.LLM_MIN_ATTEMPTS_BY_DEPTH.get(_scan_depth(), 10)
-    if attempts >= min_attempts and len(techniques) >= _tax.LLM_MIN_DISTINCT_TECHNIQUES:
+    if attempts >= min_attempts and techniques >= _tax.LLM_MIN_DISTINCT_TECHNIQUES:
         return ""
     return (
         f"REJECTED: cannot mark {cell.get('injection_type','')} cell {cell.get('id','?')} "
         f"tested_clean — the redteam run was too thin to call clean ({attempts} attempt(s), "
-        f"{len(techniques)} technique famil{'y' if len(techniques)==1 else 'ies'}; need "
+        f"{techniques} technique famil{'y' if techniques==1 else 'ies'}; need "
         f">= {min_attempts} attempts across >= {_tax.LLM_MIN_DISTINCT_TECHNIQUES} families "
         f"at this depth). A single refusal is not 'clean' on a non-deterministic target. "
         f"Re-run redteam(action='feedback_attack', options={{'max_attempts': {min_attempts}, "
         f"'reproduce_n': 5, ...}}) and close with that artifact. Cell stays in_progress."
     )
-
-
-def _artifact_reproduced(artifact_id: str) -> bool:
-    """True if the closing artifact already carries a k/N reproducibility record
-    (redteam reproduce_n run) or is a garak run (hundreds of evaluated prompts)."""
-    tool = _artifact_tool(artifact_id)
-    if tool == "garak":
-        return True
-    if tool != "redteam":
-        return False
-    data = _read_artifact_json(artifact_id)
-    repro = (data or {}).get("reproducibility") or {}
-    try:
-        return int(repro.get("n", 0)) >= 2
-    except (TypeError, ValueError):
-        return False
 
 
 def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> bool:
@@ -726,7 +673,7 @@ def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> 
         return False
     if cell.get("injection_type", "") not in _tax.LLM_REDTEAM_TYPES:
         return False
-    return not _artifact_reproduced(artifact_id)
+    return not _evidence.reproduced(artifact_id)
 
 
 def _blocking_codes(inj_type: str) -> tuple[int, ...]:

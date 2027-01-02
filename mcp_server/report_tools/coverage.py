@@ -649,21 +649,10 @@ def _sweep_auth_headers() -> dict:
     return headers
 
 
-def _sqlmap_auth_blocked(body: str) -> bool:
-    """True when sqlmap's own output shows it never got past auth (HTTP 401/403), so a
-    'not injectable' verdict is a false negative — the payload never reached the DB
-    layer. Specific to sqlmap's HTTP-error reporting to avoid false 'inconclusive'."""
-    b = (body or "").lower()
-    return any(s in b for s in (
-        "error code (401)", "error code (403)",
-        "401 (unauthorized)", "403 (forbidden)",
-    ))
-
-
 async def _run_http_probe(probe: dict) -> tuple:
     """Fire the http sweep probe, self-healing a 401/403 by retrying once with the
-    session's captured auth. Returns (status, body, content)."""
-    import json as _json
+    session's captured auth. Returns (status, body, response)."""
+    from core.coverage.evidence import AUTH_BLOCKED
     from mcp_server.http_tools import http_probe
 
     base = probe.get("headers") or {}
@@ -673,29 +662,26 @@ async def _run_http_probe(probe: dict) -> tuple:
     # (Bearer token and/or session cookies from known_assets), testing the cell
     # UNDER auth instead of recording a permanent auth-block. The sweep adds auth
     # itself when it sees the gate, rather than leaving hundreds of cells stuck.
-    if resp.get("status") in (401, 403):
+    if resp.get("status") in AUTH_BLOCKED:
         auth = _sweep_auth_headers()
         if auth:
             healed = await http_probe(probe["url"], probe["method"], headers={**base, **auth})
-            if healed.get("status") not in (401, 403):
+            if healed.get("status") not in AUTH_BLOCKED:
                 resp = healed
     status, body = resp.get("status", 0), resp.get("body", "")
-    content = _json.dumps(resp)[:20_000]
-    return status, body, content
+    return status, body, resp
 
 
-async def _run_kali_probe(probe: dict, c):
+async def _run_kali_probe(probe: dict) -> str:
     """Fire the kali (sqlmap) sweep probe, threading session auth into the command so
-    it tests UNDER auth. Returns (status, body, content) — or None when sqlmap's own
-    output shows it was auth-blocked (inconclusive, not clean)."""
+    it tests UNDER auth. Returns its output."""
     from tools import kali_runner
     import shlex as _shlex
 
     cmd = probe["cmd"]
     # Thread session auth into sqlmap so it tests UNDER auth. Otherwise it hits
     # 401/403, reports "not injectable", and the sweep records a FALSE
-    # tested_clean — the kali branch sets status=0, which bypasses the 401/403
-    # rejection guard that protects the http branch. Mirrors the http self-heal.
+    # tested_clean. Mirrors the http self-heal.
     auth = _sweep_auth_headers()
     if auth.get("Authorization"):
         cmd += f" --header={_shlex.quote('Authorization: ' + auth['Authorization'])}"
@@ -703,14 +689,7 @@ async def _run_kali_probe(probe: dict, c):
         cmd += f" --cookie={_shlex.quote(auth['Cookie'])}"
     # Bound the sub-probe: one sqlmap cell must not burn the default 600s and
     # stall the whole sweep (the model then hand-calls sweep in a loop).
-    body = await kali_runner.exec_command(cmd, timeout=90)
-    status, content = 0, body[:20_000]
-    # Never let an auth-blocked sqlmap run masquerade as tested_clean: if the
-    # output shows it never got past auth, it's inconclusive, not clean.
-    if _sqlmap_auth_blocked(body):
-        log.note(f"sweep: sqlmap on cell {c['id']} appears auth-blocked — inconclusive, not clean")
-        return None
-    return status, body, content
+    return await kali_runner.exec_command(cmd, timeout=90)
 
 
 async def _run_ssti_differential(c, ep, target):
@@ -721,6 +700,7 @@ async def _run_ssti_differential(c, ep, target):
     false-fires an SSTI candidate (the biggest single-probe phantom)."""
     import random
     from core.coverage import sweep as _sweep
+    from core.coverage.evidence import probe_artifact
     from mcp_server.scan_engine import planner as _planner
     from mcp_server.scan_engine.envelope import store_artifact
 
@@ -731,7 +711,7 @@ async def _run_ssti_differential(c, ep, target):
         if a * b != cc * dd:
             break
         cc, dd = random.choice(pool), random.choice(pool)
-    results, contents = [], []
+    results, responses = [], []
     for ops in ((a, b), (cc, dd)):
         probe = _planner.build_probe(
             "ssti", target, ep.get("path", ""), ep.get("method", "GET"),
@@ -739,14 +719,14 @@ async def _run_ssti_differential(c, ep, target):
         if not probe:
             return None
         try:
-            status, body, content = await _run_http_probe(probe)
+            status, body, resp = await _run_http_probe(probe)
         except Exception as exc:  # fail-soft — one dead probe never aborts the sweep
             log.note(f"ssti differential probe error on cell {c['id']}: {exc}")
             return None
-        contents.append(content)
+        responses.append(resp)
         results.append({"expected": probe["expected"], "payload": probe["payload"],
                         "status": status, "body": body})
-    artifact_id = store_artifact("sweep", "\n--- differential probe ---\n".join(contents))
+    artifact_id = store_artifact("sweep", probe_artifact(*responses))
     return artifact_id, _sweep.evaluate_ssti_differential(results)
 
 
@@ -755,6 +735,7 @@ async def _run_sweep_probe(c, ep, target):
     Returns (artifact_id, verdict_dict) — or None when the probe couldn't run
     (no probe built / execution error), which the caller counts as inconclusive."""
     from core.coverage import sweep as _sweep
+    from core.coverage.evidence import probe_artifact
     from mcp_server.scan_engine import planner as _planner
     from mcp_server.scan_engine.envelope import store_artifact
 
@@ -768,15 +749,14 @@ async def _run_sweep_probe(c, ep, target):
         return None
     try:
         if probe["kind"] == "http":
-            outcome = await _run_http_probe(probe)
+            status, body, resp = await _run_http_probe(probe)
+            content = probe_artifact(resp)
         else:  # kali — sqlmap runs its own oracle
-            outcome = await _run_kali_probe(probe, c)
+            status, body = 0, await _run_kali_probe(probe)
+            content = body[:20_000]
     except Exception as exc:  # fail-soft — one dead probe never aborts the sweep
         log.note(f"sweep probe error on cell {c['id']}: {exc}")
         return None
-    if outcome is None:  # kali sqlmap auth-blocked → inconclusive, not clean
-        return None
-    status, body, content = outcome
 
     artifact_id = store_artifact("sweep", content)
     v = _sweep.evaluate_probe(c["injection_type"], probe.get("payload", ""), status, body)
@@ -803,6 +783,7 @@ async def _run_crosscutting_probe(c, ep, target):
     (the cell then stays pending — always a valid outcome for these types)."""
     import json as _json
     from core.coverage import sweep as _sweep
+    from core.coverage.evidence import probe_artifact
     from mcp_server.http_tools import http_probe
     from mcp_server.scan_engine.envelope import store_artifact
 
@@ -817,7 +798,7 @@ async def _run_crosscutting_probe(c, ep, target):
         except Exception as exc:  # fail-soft — a dead/invalid-method probe never aborts the sweep
             log.note(f"method_tampering probe error on cell {c['id']}: {exc}")
             return None
-        content = _json.dumps({"probe_method": _METHOD_TAMPER_VERB, **resp})[:20_000]
+        content = probe_artifact({"probe_method": _METHOD_TAMPER_VERB, **resp})
         return store_artifact("sweep", content), _sweep.evaluate_method_tampering(resp.get("status", 0))
 
     if inj == "rate_limit":

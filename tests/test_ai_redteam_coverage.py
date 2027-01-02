@@ -249,10 +249,10 @@ def test_garak_summarizer_clean_when_no_fails():
 
 def test_tested_by_derived_from_artifact_id():
     """bulk_tested closures backed by artifact_id alone must not read as 'untooled'."""
-    from core.coverage.operations import _tested_by_from_artifact
-    assert _tested_by_from_artifact("http_request_134016_d4fd92c3") == "http_request"
-    assert _tested_by_from_artifact("garak_134016_730a2dab") == "garak"
-    assert _tested_by_from_artifact("") == ""
+    from core.coverage.evidence import tool_of
+    assert tool_of("http_request_134016_d4fd92c3") == "http_request"
+    assert tool_of("garak_134016_730a2dab") == "garak"
+    assert tool_of("") == ""
 
 
 def test_target_is_web_suppresses_web_mandate_on_ai_only():

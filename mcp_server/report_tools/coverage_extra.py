@@ -82,20 +82,14 @@ def _load_findings_list() -> list:
     return []
 
 
-def _resolve_evidence_artifact(data, cov):
+def _resolve_evidence_artifact(data):
     """Resolve the representative response artifact + parsed headers for app-wide
     cross-cutting evidence: honor a caller-supplied `artifact_id`, else auto-pick a
     representative one. Returns (artifact_id, headers) — artifact_id is "" if none."""
-    from core import paths as _paths
+    from core.coverage import evidence
     artifact_id = (data.get("artifact_id") or "").strip()
-    headers: dict = {}
-    if artifact_id:
-        art_file = _paths.ARTIFACTS_DIR / f"{artifact_id}.txt"
-        if art_file.exists():
-            _, headers = cov.parse_artifact_headers(art_file.read_text())
-    if not artifact_id or not headers:
-        artifact_id, headers = cov.pick_representative_artifact(str(_paths.ARTIFACTS_DIR))
-    return artifact_id, headers
+    _, headers = evidence.response_headers(artifact_id)
+    return (artifact_id, headers) if headers else evidence.representative_response()
 
 
 async def _do_coverage_auto_crosscutting(data, cov):
@@ -119,7 +113,7 @@ async def _do_coverage_auto_crosscutting(data, cov):
     endpoints = matrix.get("endpoints", [])
 
     findings = _load_findings_list()
-    artifact_id, headers = _resolve_evidence_artifact(data, cov)
+    artifact_id, headers = _resolve_evidence_artifact(data)
 
     if not artifact_id:
         return (

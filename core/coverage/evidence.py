@@ -1,22 +1,33 @@
-"""What HTTP status a stored artifact shows, whatever tool produced it.
+"""What a stored artifact proves, whatever tool produced it — the ONE reader of artifact files
+for the closure gates, the cross-cutting autoclose and the sweep.
 
-The closure gates ask one question: does this artifact only show responses that prove the
-payload never reached the app (401/403 auth, 405 wrong method, 429 throttled)? Artifact shapes:
+Callers pass an artifact id and ask for an observation: does it exist, which tool made it, which
+response statuses and headers it shows, how many red-team attempts it holds. The per-tool shapes
+are private to this module; a new tool means one more adapter here:
 
-  * ``http_request_*``  one JSON object with a top-level ``status``
-  * ``sweep_*``         the same JSON (one or more, possibly cut at a size cap), or sqlmap text
+  * ``http_request_*``  one JSON object ``{status, headers, body}``
+  * ``sweep_*``         the same JSON (one per differential probe), or sqlmap text
+  * ``redteam_*``       JSON transcript ``{attempts, transcript, reproducibility}``
   * ``kali_*`` / other  raw text: ``HTTP/1.1 401`` response lines, or sqlmap's error summary
 
-An artifact with no readable status returns None: nmap / nikto output is not rejected. Raw text is
-read conservatively, because it can hide responses that DID get through.
+An unreadable artifact shows nothing, so gates that ask about it fail open: nmap / nikto output is
+not rejected. Raw text is read conservatively, because it can hide responses that DID get through.
 """
 from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import core.coverage as _cov
 
+# Statuses that prove the payload never reached the app: auth refused it, or the transport bounced it
+# (wrong method / throttled). Which of them matter for a cell type is core.taxonomy's call.
+AUTH_BLOCKED = (401, 403)
+BOUNCED = (405, 429)
+
+_ID_RE = re.compile(r"[\w.\-]+")
+_MAX_BODY_CHARS = 20_000                 # what the sweep keeps of one response body
 _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024   # never load an anomalously large artifact
 
 # The separator the sweep writes between the probes of one differential artifact.
@@ -35,18 +46,47 @@ _SQLMAP_RE = re.compile(r"^\s*(?:\[\d\d:\d\d:\d\d\] )?\[(?:INFO|WARNING|ERROR|CR
 # It lists the error statuses it met, never the successful ones.
 _SQLMAP_COUNT_RE = re.compile(r"\b([45]\d\d) \([^)\n]+\) - (\d+) times", re.IGNORECASE)
 _SQLMAP_NO_AUTH_RE = re.compile(r"not authorized, try to provide right HTTP authentication", re.IGNORECASE)
+_SQLMAP_MENTION_RE = re.compile(
+    r"error code \((401|403|405|429)\)|\b(401) \(Unauthorized\)|\b(403) \(Forbidden\)|"
+    r"\b(405) \(Method Not Allowed\)|\b(429) \(Too Many Requests\)", re.IGNORECASE)
 # A run sends dozens of requests, so a handful of errors cannot be all of them.
 _SQLMAP_MIN_ERRORS = 20
 
 
+def _path(artifact_id: str) -> Path | None:
+    """The artifact's file, or None for an id that is no plain file name."""
+    name = (artifact_id or "").strip()
+    return _cov._ARTIFACTS_DIR / f"{name}.txt" if _ID_RE.fullmatch(name) else None
+
+
+def exists(artifact_id: str) -> bool:
+    path = _path(artifact_id)
+    return bool(path and path.exists())
+
+
+def tool_of(artifact_id: str) -> str:
+    """The tool encoded in ``<tool>_<digits>_<hex>``: 'http_request_134016_d4fd92c3' ->
+    'http_request'."""
+    parts = (artifact_id or "").rsplit("_", 2)
+    return parts[0] if len(parts) == 3 else artifact_id or ""
+
+
 def _read(artifact_id: str) -> str:
-    path = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
+    path = _path(artifact_id)
     try:
-        if path.stat().st_size > _MAX_ARTIFACT_BYTES:
+        if path is None or path.stat().st_size > _MAX_ARTIFACT_BYTES:
             return ""
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _read_json(artifact_id: str) -> dict | None:
+    try:
+        data = json.loads(_read(artifact_id))
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _json_status(part: str) -> int | None:
@@ -57,6 +97,12 @@ def _json_status(part: str) -> int | None:
     except ValueError:
         m = _LEADING_STATUS_RE.match(part)
         return int(m.group(1)) if m else None
+
+
+def sqlmap_blocked_codes(output: str) -> list[int]:
+    """Every auth/bounce status sqlmap mentions. Stricter than ``unevaluated_status``: the sweep
+    closes cells unattended, so one blocked request is enough to leave the cell to the agent."""
+    return sorted({int(next(g for g in m.groups() if g)) for m in _SQLMAP_MENTION_RE.finditer(output or "")})
 
 
 def _sqlmap_statuses(text: str) -> list[int]:
@@ -93,3 +139,56 @@ def unevaluated_status(artifact_id: str, codes: tuple[int, ...]) -> int | None:
     at least one response got through, or no status is readable."""
     seen = observed_statuses(artifact_id)
     return seen[0] if seen and all(s in codes for s in seen) else None
+
+
+def response_headers(artifact_id: str) -> tuple[int | None, dict]:
+    """``(status, headers)`` of an artifact that holds one structured response, else (None, {})."""
+    data = _read_json(artifact_id) or {}
+    headers = data.get("headers")
+    return (data.get("status"), headers) if isinstance(headers, dict) else (None, {})
+
+
+def representative_response() -> tuple[str | None, dict]:
+    """``(artifact_id, headers)`` of the newest plain 200 response: evidence for app-wide
+    properties (CORS policy, security headers). ``(None, {})`` when there is none."""
+    try:
+        ids = sorted((p.stem for p in _cov._ARTIFACTS_DIR.glob("http_request*.txt")), reverse=True)
+    except OSError:
+        return None, {}
+    for artifact_id in ids:
+        status, headers = response_headers(artifact_id)
+        if headers and status == 200:
+            return artifact_id, headers
+    return None, {}
+
+
+def redteam_budget(artifact_id: str) -> tuple[int, int] | None:
+    """``(attempts, distinct techniques)`` of a red-team transcript; None for any other or an
+    unreadable artifact."""
+    data = _read_json(artifact_id) if tool_of(artifact_id) == "redteam" else None
+    if data is None:
+        return None
+    techniques = {t.get("technique") for t in (data.get("transcript") or [])
+                  if isinstance(t, dict) and t.get("technique")}
+    return int(data.get("attempts", 0) or 0), len(techniques)
+
+
+def reproduced(artifact_id: str) -> bool:
+    """True when the artifact holds a k/N reproducibility record, or is a garak run (hundreds of
+    evaluated prompts)."""
+    tool = tool_of(artifact_id)
+    if tool != "redteam":
+        return tool == "garak"
+    record = (_read_json(artifact_id) or {}).get("reproducibility") or {}
+    try:
+        return int(record.get("n", 0)) >= 2
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def probe_artifact(*responses: dict) -> str:
+    """The text a sweep stores for its probe response(s). Long bodies are cut BEFORE encoding, so
+    the artifact stays readable JSON."""
+    return _PROBE_SEPARATOR.join(
+        json.dumps({**r, "body": str(r["body"])[:_MAX_BODY_CHARS]} if "body" in r else r)
+        for r in responses)

@@ -961,7 +961,7 @@ async def test_list_cells_empty_matrix_returns_empty(coverage_file):
 # Phase 0 — cross-cutting auto-close (propagate app-wide verdicts to cells)
 # ---------------------------------------------------------------------------
 
-from core.coverage.autoclose import plan_crosscutting_closures, parse_artifact_headers
+from core.coverage.autoclose import plan_crosscutting_closures
 
 
 def _cell(cid, inj, ep="e1", status="pending"):
@@ -1067,11 +1067,51 @@ def test_plan_no_artifact_returns_empty():
     assert out == []
 
 
-def test_parse_artifact_headers():
-    txt = '{"status":200,"headers":{"Access-Control-Allow-Origin":"*"},"body":"x"}'
-    status, h = parse_artifact_headers(txt)
-    assert status == 200 and h["Access-Control-Allow-Origin"] == "*"
-    assert parse_artifact_headers("not json") == (None, {})
+@pytest.fixture
+def artifact_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(core.coverage, "_ARTIFACTS_DIR", tmp_path)
+    return tmp_path
+
+
+def test_evidence_response_headers_and_representative(artifact_dir):
+    from core.coverage import evidence
+    cors = '{"status":%d,"headers":{"Access-Control-Allow-Origin":"*"},"body":"x"}'
+    (artifact_dir / "http_request_1_a.txt").write_text(cors % 200)
+    (artifact_dir / "http_request_2_b.txt").write_text(cors % 500)
+    (artifact_dir / "http_request_3_c.txt").write_text("not json")
+    assert evidence.response_headers("http_request_2_b") == (500, {"Access-Control-Allow-Origin": "*"})
+    assert evidence.response_headers("http_request_3_c") == (None, {})
+    assert evidence.representative_response()[0] == "http_request_1_a"      # newest plain 200
+
+
+def test_evidence_ids_are_plain_file_names(artifact_dir):
+    from core.coverage import evidence
+    (artifact_dir.parent / "outside.txt").write_text("x")
+    (artifact_dir / "kali_1_a.txt").write_text("x")
+    assert evidence.exists("kali_1_a") and evidence.exists(" kali_1_a ")
+    assert not any(map(evidence.exists, ("../outside", "", "   ", "kali_1_b")))
+
+
+def test_evidence_redteam_counts(artifact_dir):
+    import json
+    from core.coverage import evidence
+    (artifact_dir / "redteam_1_a.txt").write_text(json.dumps({
+        "attempts": 7, "transcript": [{"technique": "a"}, {"technique": "b"}, {"technique": "a"}],
+        "reproducibility": {"n": 5}}))
+    (artifact_dir / "redteam_1_b.txt").write_text("cut {")
+    assert evidence.redteam_budget("redteam_1_a") == (7, 2)
+    assert evidence.redteam_budget("redteam_1_b") is None and evidence.redteam_budget("kali_1_a") is None
+    assert evidence.reproduced("redteam_1_a") and evidence.reproduced("garak_1_a")
+    assert not evidence.reproduced("redteam_1_b") and not evidence.reproduced("http_request_1_a")
+
+
+def test_sweep_artifact_stays_readable_however_long_the_body(artifact_dir):
+    from core.coverage import evidence
+    resp = {"status": 405, "headers": {"X": "1"}, "body": 'q"' * 50_000}
+    (artifact_dir / "sweep_1_a.txt").write_text(evidence.probe_artifact(resp))
+    (artifact_dir / "sweep_1_b.txt").write_text(evidence.probe_artifact(resp, {**resp, "status": 200}))
+    assert evidence.response_headers("sweep_1_a") == (405, {"X": "1"})
+    assert evidence.observed_statuses("sweep_1_b") == [405, 200]
 
 
 @pytest.mark.asyncio

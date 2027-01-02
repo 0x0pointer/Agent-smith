@@ -23,6 +23,7 @@ from .classify import (
     classify_endpoint,
     endpoint_value_rank,
 )
+from . import evidence
 from .validation import (
     _integrity_warning_for_status,
     _validate_artifact,
@@ -104,17 +105,6 @@ def _resolve_host_path(raw_path: str, host_arg: str | None, default_host: str) -
             path += "?" + u.query
         return u.netloc.lower(), path
     return default_host, raw
-
-
-def _tested_by_from_artifact(artifact_id: str) -> str:
-    """Derive the tool name from a tool-prefixed artifact_id so artifact-backed
-    closures aren't falsely flagged 'untooled' (artifact_id is the real evidence
-    gate). Format: <tool>_<digits>_<hex> — e.g. 'http_request_134016_d4fd92c3'
-    -> 'http_request', 'garak_134016_730a2dab' -> 'garak'."""
-    if not artifact_id:
-        return ""
-    parts = artifact_id.rsplit("_", 2)
-    return parts[0] if len(parts) == 3 else artifact_id
 
 
 def _make_cell(ep_id: str, param: str, param_type: str, inj_type: str, candidate: bool) -> dict:
@@ -426,7 +416,7 @@ def _write_cell_fields(
     """
     cell["status"]      = status
     cell["notes"]       = notes
-    cell["tested_by"]   = tested_by or _tested_by_from_artifact(artifact_id)
+    cell["tested_by"]   = tested_by or evidence.tool_of(artifact_id)
     cell["artifact_id"] = artifact_id
     if finding_id:
         cell["finding_id"] = finding_id

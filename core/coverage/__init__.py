@@ -229,8 +229,6 @@ from .operations import (  # noqa: E402
 )
 from .autoclose import (  # noqa: E402
     CROSSCUTTING_TYPES,
-    parse_artifact_headers,
-    pick_representative_artifact,
     plan_crosscutting_closures,
     plan_structural_na_closures,
 )

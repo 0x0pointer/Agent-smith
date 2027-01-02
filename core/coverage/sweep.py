@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import re
 
+from core.coverage import evidence
+
 # Injection types this oracle can adjudicate. Others (ssrf/xxe/nosqli/idor/…)
 # need OOB, multi-request diffing, or human judgment — the sweep leaves them for
 # the model rather than guess.
@@ -41,23 +43,6 @@ _SQLMAP_CLEAN_RE = re.compile(r"all tested parameters do not appear to be inject
                               re.IGNORECASE)
 
 
-# A 405 (Method Not Allowed) / 429 (Too Many Requests) means the transport bounced
-# the probe before the app's handler ran it — the payload was never evaluated, so the
-# response is not evidence of anything. Mirrors validation._validate_method_response,
-# which only screens http_request_* artifacts (sweep_* artifacts bypass it). These are
-# NOT used by the cross-cutting oracles: 405 is method_tampering's clean signal and 429
-# is rate_limit's.
-_NON_EVALUATING_STATUSES = (405, 429)
-
-# sqlmap reports bounced requests in its end-of-run summary ("HTTP error codes detected
-# during run:\n405 (Method Not Allowed) - N times") and in per-request errors
-# ("... error code (429) ..."). sqlmap runs with status=0, so this is the sqli analogue
-# of the status gate above.
-_SQLMAP_BOUNCE_RE = re.compile(
-    r"\b(405) \(Method Not Allowed\)|\b(429) \(Too Many Requests\)|"
-    r"error code \((405|429)\)", re.IGNORECASE)
-
-
 def _verdict(v: str, basis: str) -> dict:
     return {"verdict": v, "basis": basis}
 
@@ -66,11 +51,12 @@ def _eval_sqli(body: str) -> dict:
     """sqlmap carries its own verdict in stdout — trust it over a hand oracle."""
     if _SQLMAP_VULN_RE.search(body):
         return _verdict("candidate", "sqlmap reported the parameter injectable")
-    bounced = sorted({next(g for g in m.groups() if g)
-                      for m in _SQLMAP_BOUNCE_RE.finditer(body)})
-    if bounced:
+    codes = evidence.sqlmap_blocked_codes(body)
+    if set(codes) & set(evidence.AUTH_BLOCKED):
+        return _verdict("inconclusive", "sqlmap was auth-blocked — its verdict is not evidence")
+    if codes:
         return _verdict("unevaluated",
-                        f"sqlmap requests bounced (HTTP {'/'.join(bounced)}) before the "
+                        f"sqlmap requests bounced (HTTP {'/'.join(map(str, codes))}) before the "
                         f"app evaluated them — a 'not injectable' verdict is not evidence")
     if _SQLMAP_CLEAN_RE.search(body):
         return _verdict("clean", "sqlmap: no parameter appears injectable")
@@ -106,10 +92,10 @@ def evaluate_ssti_differential(probes: list[dict]) -> dict:
       blocked       any probe auth-blocked (401/403).
       unevaluated   any probe bounced with 405/429 — the payload never ran.
     """
-    if any(p.get("status") in (401, 403) for p in probes):
+    if any(p.get("status") in evidence.AUTH_BLOCKED for p in probes):
         return _verdict("blocked", "auth blocked a differential probe")
     bounced = sorted({p.get("status") for p in probes
-                      if p.get("status") in _NON_EVALUATING_STATUSES})
+                      if p.get("status") in evidence.BOUNCED})
     if bounced:
         return _verdict("unevaluated",
                         f"differential probe bounced (HTTP {'/'.join(map(str, bounced))}) "
@@ -157,9 +143,9 @@ def evaluate_probe(inj_type: str, payload: str, status: int, body: str) -> dict:
         return _eval_sqli(body)
 
     # HTTP-payload oracles below need a response to judge.
-    if status in (401, 403):
+    if status in evidence.AUTH_BLOCKED:
         return _verdict("blocked", f"auth blocked the payload (HTTP {status})")
-    if status in _NON_EVALUATING_STATUSES:
+    if status in evidence.BOUNCED:
         return _verdict("unevaluated",
                         f"probe bounced (HTTP {status}) before the app evaluated it")
     if status >= 500 or not body:
@@ -203,7 +189,7 @@ def evaluate_method_tampering(status: int) -> dict:
     blocked       401/403 — auth gated the request.
     inconclusive  3xx / 5xx / 0 — no clean signal, stays pending.
     """
-    if status in (401, 403):
+    if status in evidence.AUTH_BLOCKED:
         return _verdict("blocked", f"auth blocked the method probe (HTTP {status})")
     if status in (400, 405, 501):
         return _verdict("clean", f"server rejects the unexpected method (HTTP {status})")
@@ -222,7 +208,7 @@ def evaluate_rate_limit(statuses: list[int], headers_list: list[dict]) -> dict:
     blocked       any 401/403 — auth gated the burst.
     inconclusive  no usable responses (all 5xx / 0) → stays pending.
     """
-    if any(s in (401, 403) for s in statuses):
+    if any(s in evidence.AUTH_BLOCKED for s in statuses):
         return _verdict("blocked", "auth blocked the rate-limit burst")
     if any(s == 429 for s in statuses):
         return _verdict("clean", "429 returned — rate limiting enforced")
