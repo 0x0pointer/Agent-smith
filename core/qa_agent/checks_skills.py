@@ -277,13 +277,18 @@ def _check_missing_skill(coverage_data: dict, session_data: dict) -> list[dict]:
         return []
 
     skill_history_skills = {e["skill"] for e in session_data.get("skill_history", [])}
+    # A gate that was satisfied or dismissed owes its skill no more, as in phase readiness.
+    settled = {sk for g in session_data.get("gates", []) if g.get("status") not in (None, "pending")
+               for sk in g.get("required_skills", [])}
+    settled -= {sk for g in session_data.get("gates", []) if g.get("status") == "pending"
+                for sk in g.get("required_skills", [])}
     missing_by_type: dict[str, list[str]] = {}
     for ep in endpoints:
         ep_type = classify_endpoint(ep.get("path", ""))
         if not ep_type or ep_type not in _TYPE_TO_SKILL:
             continue
         skill = _TYPE_TO_SKILL[ep_type]
-        if skill not in skill_history_skills:
+        if skill not in skill_history_skills and skill not in settled:
             missing_by_type.setdefault(ep_type, []).append(ep.get("path", ""))
 
     alerts = []

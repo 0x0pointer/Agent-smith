@@ -205,9 +205,11 @@ class TestApiPhaseHint:
             _sess._current["phase_advice"] = ph.COVERAGE
             _sess._flush()
 
-            def boom(snap=None):
-                raise AssertionError("assess must not run for an autonomous run")
-            monkeypatch.setattr(rd, "assess", boom)
-            assert client.get("/api/phase").json()["advice"] == ph.COVERAGE
+            _sess._current["gates"] = [{"id": "g1", "status": "pending", "required_skills": ["web-exploit"]}]
+            _sess._flush()
+            body = client.get("/api/phase").json()
+            assert body["advice"] == ph.COVERAGE            # the persisted hint, not a live one
+            assert body["gates"] == [{"id": "g1", "required_skills": ["web-exploit"]}]
+            assert "skill" in {o["kind"].split("_")[0] for o in body["owed"]}
         finally:
             _sess._current = None

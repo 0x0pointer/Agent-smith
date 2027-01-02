@@ -313,8 +313,8 @@ def _phase_readiness(request: Request, cur: dict):
 
 
 def _phase_outlook(request: Request, cur: dict) -> tuple[str | None, list[dict], list[dict]]:
-    """(the phase this scan could advance to, what it still owes, the gates with skills still owed). An autonomous run moves the phase
-    itself, so only an OPERATOR-GATED one gets the live hint: its persisted ``phase_advice`` is
+    """(the phase this scan could advance to, what it still owes, the gates with skills still owed).
+    An autonomous run moves the phase itself, so only an OPERATOR-GATED one gets the live hint: its persisted ``phase_advice`` is
     refreshed by write paths it is steered away from. Fail-soft: the persisted hint, nothing owed."""
     stored = cur.get("phase_advice")
     if cur.get("status") != "running":
