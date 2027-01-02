@@ -1,0 +1,218 @@
+"""What a finding IS: the one owner of the finding vocabulary and its precedence rules.
+
+The questions are related but different, so each has its own function:
+
+* ``foothold_class``           which known springboard is it (sqli, file_read, cmdi, ...)?
+* ``claims_code_exec``         does it say code runs on the host?
+* ``is_terminal``              is it an end goal itself, with nothing left to escalate to?
+* ``confirms_rce``             does it impose the post-exploitation skills?
+* ``is_code_exec_primitive``   could it be escalated to code execution or file read?
+* ``is_ssrf``, ``is_credential_primitive``, ``is_speculative``, ``is_benign``
+
+Shared rules: the abbreviation RCE counts only as a word ("source" is not RCE), and only in a title
+or a chain's stated impact when it has to PROVE execution, because descriptions say "could lead to
+RCE", and not when the finding is speculative or blocked on something it lacks. "RCE-equivalent" is
+not RCE. What a finding gives to another one in the attack graph is
+``core.graph.primitives``. Imports only the keyword sets.
+"""
+from __future__ import annotations
+
+import re
+
+from core.gate_keywords import BLOCKED_MARKERS
+
+_RCE_WORD = re.compile(r"\brce\b")
+
+# Code ran on the host. Safe to read in a description too.
+_EXEC_PHRASES = ("remote code exec", "code execution", "command execution", "os command exec",
+                 "reverse shell", "web shell", "webshell")
+# End goals other than code execution.
+_TAKEOVER_PHRASES = ("full account takeover", "container escape", "cluster-admin", "domain admin")
+
+# RCE-class findings (with the word RCE itself): these impose the post-exploitation skills.
+RCE_KEYWORDS = (
+    "command injection", "remote code execution", "code execution",
+    "ssti", "server-side template injection", "deserialization",
+    "os command", "shell injection", "eval injection",
+)
+
+# "RCE-equivalent" / app-takeover framing — NOT confirmed host code execution. A finding
+# that frames itself as *equivalent to* a shell/RCE, or argues a shell is *redundant*, is
+# application-layer takeover, not actual command execution on the host. These must NOT open
+# the post-exploit / reverse-shell / container-escape gate (which exists to escalate a REAL
+# host exec primitive into a shell) — otherwise the gate fires on app-layer takeover and then
+# gets "satisfied" by the very "a shell would add nothing" rationalization that framed it,
+# exactly as observed on the VulnBank run (post_exploit_rce opened on an app-takeover finding
+# with no confirmed host RCE, then a reverse-shell skip closed it). Confirmed host RCE won't
+# carry this framing — it reports real command output, uid=, or a written file.
+RCE_EQUIVALENT_MARKERS = (
+    "rce-equivalent", "rce equivalent", "equivalent to rce", "equivalent to a shell",
+    "shell-equivalent", "shell equivalent", "without a shell", "without shell",
+    "shell is redundant", "shell would be redundant", "shell would add nothing",
+    "shell adds nothing", "reverse shell' step is redundant", "would not expand blast",
+    "not a true rce", "not actual code execution", "not host code execution",
+    "no actual code execution",
+)
+
+# Negative markers — a finding that is mitigated / not exploitable / working as
+# intended must NOT trigger a mandatory skill gate. The keyword gates were firing
+# on benign findings ("login CSRF protection works", "mysql not reachable",
+# "SSTI marked not_applicable", "deserialization uses a safe parser").
+GATE_BENIGN_MARKERS = (
+    "not reachable", "not exploitable", "not vulnerable", "working correctly",
+    "properly configured", "correctly configured", "is enforced", "protection works",
+    "mitigated", "false positive", "not applicable", "no impact", "safe parser",
+    "no user input", "out of scope", "out-of-scope",
+)
+
+# Speculation markers — an UNCONFIRMED finding ("the username appears to support
+# SSTI; ${7*7} was reflected") must not impose the mandatory post-exploit gate.
+# RCE/post-exploit is expensive and only makes sense once code execution is
+# actually confirmed, so a speculative RCE/SSTI keyword fires nothing.
+SPECULATION_MARKERS = (
+    "appears to", "appear to", "may be", "might be", "possibly", "suspected",
+    "potential", "unconfirmed", "not confirmed", "could be", "seems to",
+    "may allow", "might allow", "may indicate", "if exploitable",
+)
+
+# Foothold classes. Keyed on the vuln class (generic tradecraft), never on a target.
+_FOOTHOLD_MARKERS: dict[str, tuple[str, ...]] = {
+    "sqli": ("sql injection", "sqli", "sql error", "injectable", "union-based", "union select",
+             "boolean-based blind", "time-based blind", "error-based sql", "stacked quer"),
+    "file_read": ("local file inclusion", " lfi", "path traversal", "directory traversal",
+                  "arbitrary file read", "arbitrary-file-read", "file disclosure",
+                  "read arbitrary file", "xml external entit", "xxe", "pg_read_server_file",
+                  "load_file("),
+    "cmdi": ("command injection", "os command exec", "command execution via", "shell injection",
+             "cmd injection"),
+    "ssti": ("template injection", "ssti", "server-side template"),
+    "deser": ("insecure deserialization", "deserialization", "unmarshal", "objectinputstream",
+              "yaml.load", "pickle.loads"),
+    "upload": ("unrestricted file upload", "arbitrary file upload", "file upload bypass",
+               "upload a web shell", "webshell upload"),
+}
+
+# Vuln classes that are NOT server-side footholds but routinely appear in a finding's PROSE —
+# an XSS write-up that notes it also stored "command injection payloads (;id)", an SSRF finding
+# that describes testing for "os command exec" on the reached host, etc. When the TITLE names one
+# of these, the finding IS that class and foothold_class must NOT scan the description for a
+# foothold marker (an incidental payload mention would otherwise wedge the Phase-A foothold gate
+# on a phantom, un-weaponizable class — the run-9170f613 Stored-XSS→"cmdi" deadlock).
+_NONFOOTHOLD_TITLE_MARKERS: tuple[str, ...] = (
+    "xss", "cross-site scripting", "cross site scripting",
+    "csrf", "cross-site request", "cross site request",
+    "open redirect", "clickjack", "cors", "ssrf", "server-side request", "server side request",
+    "idor", "bola", "broken object level", "broken function level", "bfla",
+    "information disclosure", "sensitive data exposure", "security header", "security misconfig",
+    "rate limit", "rate-limit", "business logic", "mass assignment",
+)
+
+# Server-side primitives that CONTRADICT a "no code execution" dismissal — each is escalatable to
+# RCE or an arbitrary-file-read oracle.
+_CODE_EXEC_MARKERS = (
+    "sql injection", "sqli", "command injection", "os command", "cmdi",
+    "server-side template", "ssti", "template injection",
+    "deserializ",                       # deserialization / deserialisation
+    "arbitrary file upload", "unrestricted file upload", "webshell",
+    "remote code", "code execution", "xxe", "xml external entity",
+)
+_SSRF_MARKERS = ("server-side request forgery", "ssrf")
+
+# Synthesized credential/secret/token primitives (IMPROVEMENT-PLAN 1.5 — feedback-into-coverage):
+# disclosing reusable secret material should FEED BACK into exploitation, not dead-end as a note.
+# A reused secret is the most common bridge PAST the perimeter — a stolen K8s/cloud service-account
+# token or kubeconfig authenticates to the internal/cluster/cloud API, and a cracked password /
+# SSH key / API key reaches lateral movement or RCE on another host. So a secret disclosed AFTER a
+# premature "no internal network" / "no code execution" dismissal CONTRADICTS it, exactly as a
+# direct SSRF/injection does, and re-opens the relevant gate with a concrete reuse directive.
+_CRED_PRIMITIVE_MARKERS = (
+    "service account token", "service-account token", "serviceaccount token",
+    "/var/run/secrets", "kubeconfig", "kube config",
+    "jwt secret", "signing key", "signing secret", "private key", "ssh key", "ssh private",
+    "aws credential", "aws secret", "aws access key", "cloud credential", "api key", "api token",
+    "access token", "bearer token", "session token", "hardcoded credential", "hardcoded password",
+    "leaked credential", "exposed secret", "exposed credential", "stolen token",
+    "stolen credential", "database credential", "db credential", "secret key",
+)
+
+
+def claims_code_exec(title: str, description: str = "") -> bool:
+    title, text = title.lower(), f"{title} {description}".lower()
+    if any(m in text for m in RCE_EQUIVALENT_MARKERS):
+        return False
+    if any(p in text for p in _EXEC_PHRASES):
+        return True
+    named = bool(_RCE_WORD.search(title)) or "shell on" in title
+    return named and not (is_speculative(text) or is_benign(text) or any(m in text for m in BLOCKED_MARKERS))
+
+
+def is_terminal(f: dict) -> bool:
+    title, description = str(f.get("title") or ""), str(f.get("description") or "")
+    text = f"{title} {description}".lower()
+    return claims_code_exec(title, description) or any(p in text for p in _TAKEOVER_PHRASES)
+
+
+def is_benign(text: str) -> bool:
+    """Mitigated, not exploitable or working as intended: imposes no skills."""
+    return any(m in text.lower() for m in GATE_BENIGN_MARKERS)
+
+
+def is_speculative(text: str) -> bool:
+    return any(m in text.lower() for m in SPECULATION_MARKERS)
+
+
+def confirms_rce(title: str, description: str = "") -> bool:
+    """An RCE-class finding that is neither speculative nor merely RCE-equivalent."""
+    text = f"{title} {description}".lower()
+    return (bool(_RCE_WORD.search(text)) or any(k in text for k in RCE_KEYWORDS)) \
+        and not is_speculative(text) and not any(m in text for m in RCE_EQUIVALENT_MARKERS)
+
+
+def foothold_class(f: dict) -> str | None:
+    """The foothold CLASS of a finding (sqli / file_read / cmdi / ssti / deser / upload), or
+    None. Generic vuln-class tradecraft, not a per-target rule. Resolution order:
+
+      1. explicit ``injection_type`` (authoritative);
+      2. a foothold marker in the TITLE (wins over any non-foothold mention — "SSTI leading to
+         XSS" is ssti);
+      3. a NON-foothold vuln named in the TITLE (XSS/CSRF/SSRF/CORS/IDOR/…) → the finding IS that
+         class, so return None WITHOUT scanning the description — a finding's prose routinely
+         enumerates example payloads of OTHER classes (a Stored-XSS write-up noting it also stored
+         "command injection payloads (;id)"), which a description scan misreads as a cmdi foothold
+         and wedges the Phase-A foothold gate on a phantom, un-weaponizable class (run-9170f613);
+      4. otherwise fall back to the DESCRIPTION — catches a real foothold whose title omits the
+         class ("Remote Code Execution via COPY FROM PROGRAM" / "os command exec")."""
+    it = str(f.get("injection_type") or "").lower()
+    if it in _FOOTHOLD_MARKERS:
+        return it
+    if it in ("traversal", "xxe", "lfi"):
+        return "file_read"
+    title = str(f.get("title", "")).lower()
+    for cls, markers in _FOOTHOLD_MARKERS.items():
+        if any(mk in title for mk in markers):
+            return cls
+    if any(mk in title for mk in _NONFOOTHOLD_TITLE_MARKERS):
+        return None
+    desc = str(f.get("description", "")).lower()
+    for cls, markers in _FOOTHOLD_MARKERS.items():
+        if any(mk in desc for mk in markers):
+            return cls
+    return None
+
+
+def is_code_exec_primitive(title: str, description: str = "") -> bool:
+    """True when a finding describes a server-side primitive escalatable to RCE / file-read."""
+    blob = f" {title} {description} ".lower()
+    return any(m in blob for m in _CODE_EXEC_MARKERS) or bool(_RCE_WORD.search(blob))
+
+
+def is_ssrf(title: str, description: str = "") -> bool:
+    blob = f" {title} {description} ".lower()
+    return any(m in blob for m in _SSRF_MARKERS)
+
+
+def is_credential_primitive(title: str, description: str = "") -> bool:
+    """True when a finding discloses reusable credential/secret/token material — a primitive to
+    spray across services + principals and to authenticate against the internal/cluster/cloud API."""
+    blob = f" {title} {description} ".lower()
+    return any(m in blob for m in _CRED_PRIMITIVE_MARKERS)

@@ -3,18 +3,16 @@ Auto-triggered skill gates based on finding / note content.
 """
 import re
 
+from core import finding_classifier as classifier
+
 from ._common import (
     scan_session,
     _AUTH_KEYWORDS,
     _AUTH_WEAKNESS_KEYWORDS,
     _CLOUD_KEYWORDS,
     _CLOUD_METADATA_PREFIX,
-    _GATE_BENIGN_MARKERS,
     _INTERNAL_NET_KEYWORDS,
     _K8S_KEYWORDS,
-    _RCE_KEYWORDS,
-    _RCE_EQUIVALENT_MARKERS,
-    _SPECULATION_MARKERS,
 )
 
 
@@ -33,7 +31,7 @@ def _maybe_trigger_cve_gate(text: str, cve: str, speculative: bool, severity: st
     return "analyze_cve"
 
 
-def _maybe_trigger_rce_gate(text: str, title: str, severity: str, speculative: bool) -> list[str]:
+def _maybe_trigger_rce_gate(title: str, description: str, severity: str) -> list[str]:
     """RCE-class finding → obligate the FULL post-exploitation escalation, ONLY when
     code execution is actually confirmed (a speculative "appears to support SSTI" /
     reflected ${7*7} is not RCE and imposes nothing).
@@ -49,15 +47,9 @@ def _maybe_trigger_rce_gate(text: str, title: str, severity: str, speculative: b
     These obligate the ATTEMPT (satisfied by the skill running + documenting the
     outcome — an egress-blocked target that can't yield a shell still satisfies by
     recording why), so they never become an unsatisfiable wall."""
-    if not (severity in ("critical", "high")
-            and any(kw in text for kw in _RCE_KEYWORDS)
-            and not speculative):
-        return []
-    # An "RCE-equivalent" / "shell is redundant" finding is application-layer takeover,
-    # NOT confirmed host code execution. Opening the host-escalation gate on it just lets
-    # the same rationalization ("a shell would add nothing") satisfy the gate — the exact
-    # rubber-stamp seen on VulnBank. Require a genuine host-exec claim, not an equivalence.
-    if any(m in text for m in _RCE_EQUIVALENT_MARKERS):
+    # An "RCE-equivalent" / "shell is redundant" finding is application-layer takeover, and would
+    # let that same rationalization satisfy the gate; confirms_rce() refuses it.
+    if severity not in ("critical", "high") or not classifier.confirms_rce(title, description):
         return []
     triggered: list[str] = []
     scan_session.trigger_gate(
@@ -66,6 +58,7 @@ def _maybe_trigger_rce_gate(text: str, title: str, severity: str, speculative: b
     # Detect container context from the RCE finding ITSELF (uid=999 in-container,
     # "Docker Container" title, /.dockerenv) — not only from a later note, which is
     # why run_2's DB-container RCE never opened the escape gate.
+    text = f"{title} {description}".lower()
     if any(kw in text for kw in _K8S_KEYWORDS):
         scan_session.trigger_gate(
             "container_k8s", f"RCE inside a container: {title}", ["container-k8s-security"])
@@ -97,15 +90,15 @@ def _auto_trigger_finding_gates(title: str, severity: str, description: str, cve
     text = f"{title} {description}".lower()
 
     # Mitigated / not-exploitable findings must not impose a mandatory skill gate.
-    if any(marker in text for marker in _GATE_BENIGN_MARKERS):
+    if classifier.is_benign(text):
         return []
 
-    speculative = any(m in text for m in _SPECULATION_MARKERS)
+    speculative = classifier.is_speculative(text)
     triggered: list[str] = []
     cve_gate = _maybe_trigger_cve_gate(text, cve, speculative, severity)
     if cve_gate:
         triggered.append(cve_gate)
-    triggered.extend(_maybe_trigger_rce_gate(text, title, severity, speculative))  # returns a list
+    triggered.extend(_maybe_trigger_rce_gate(title, description, severity))  # returns a list
     auth_gate = _maybe_trigger_auth_gate(text, title, severity)
     if auth_gate:
         triggered.append(auth_gate)

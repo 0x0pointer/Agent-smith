@@ -17,6 +17,8 @@ persists the transition.
 """
 from __future__ import annotations
 
+from core.finding_classifier import claims_code_exec, foothold_class, is_terminal
+
 EXPLOIT = "exploit"
 COVERAGE = "coverage"
 SYNTHESIS = "synthesis"
@@ -162,10 +164,7 @@ def _pursued(f: dict, chain_fids: set) -> bool:
         return True
     if any(l.get("status") in ("done", "dismissed") for l in _lead_dicts(f)):
         return True
-    text = f"{f.get('title', '')} {f.get('description', '')}".lower()
-    return any(k in text for k in (
-        "remote code exec", "code execution", "reverse shell", "os command exec",
-        "full account takeover", "container escape", "cluster-admin", "domain admin"))
+    return is_terminal(f)
 
 
 # ── Foothold-weaponization obligation (the generic depth-primacy gate) ────────────
@@ -183,38 +182,6 @@ def _pursued(f: dict, chain_fids: set) -> bool:
 # counting. This is the structural teeth behind the skills' "weaponize a confirmed foothold
 # FIRST, or close it with a dismissed escalation_lead — never by silence" mandate, so a model
 # that games to the completion gates can no longer stand down on an un-weaponized primitive.
-_FOOTHOLD_MARKERS: dict[str, tuple[str, ...]] = {
-    "sqli": ("sql injection", "sqli", "sql error", "injectable", "union-based", "union select",
-             "boolean-based blind", "time-based blind", "error-based sql", "stacked quer"),
-    "file_read": ("local file inclusion", " lfi", "path traversal", "directory traversal",
-                  "arbitrary file read", "arbitrary-file-read", "file disclosure",
-                  "read arbitrary file", "xml external entit", "xxe", "pg_read_server_file",
-                  "load_file("),
-    "cmdi": ("command injection", "os command exec", "command execution via", "shell injection",
-             "cmd injection"),
-    "ssti": ("template injection", "ssti", "server-side template"),
-    "deser": ("insecure deserialization", "deserialization", "unmarshal", "objectinputstream",
-              "yaml.load", "pickle.loads"),
-    "upload": ("unrestricted file upload", "arbitrary file upload", "file upload bypass",
-               "upload a web shell", "webshell upload"),
-}
-
-# Vuln classes that are NOT server-side footholds but routinely appear in a finding's PROSE —
-# an XSS write-up that notes it also stored "command injection payloads (;id)", an SSRF finding
-# that describes testing for "os command exec" on the reached host, etc. When the TITLE names one
-# of these, the finding IS that class and _foothold_class must NOT scan the description for a
-# foothold marker (an incidental payload mention would otherwise wedge the Phase-A foothold gate
-# on a phantom, un-weaponizable class — the run-9170f613 Stored-XSS→"cmdi" deadlock).
-_NONFOOTHOLD_TITLE_MARKERS: tuple[str, ...] = (
-    "xss", "cross-site scripting", "cross site scripting",
-    "csrf", "cross-site request", "cross site request",
-    "open redirect", "clickjack", "cors", "ssrf", "server-side request", "server side request",
-    "idor", "bola", "broken object level", "broken function level", "bfla",
-    "information disclosure", "sensitive data exposure", "security header", "security misconfig",
-    "rate limit", "rate-limit", "business logic", "mass assignment",
-)
-
-
 # NOTE ON TWO DISCHARGE BARS (Fix 1): the SYNTHESIS bridge discharge (open_bridges) stays LENIENT —
 # a free-text done/dismissed lead counts, via _pursued/_lead_dicts — so synthesis always drains and
 # never wedges. The DEPTH foothold gate (unweaponized_foothold_classes) uses the STRICTER
@@ -290,41 +257,6 @@ def _resolved_lead_proven(f: dict, artifact_exists=None) -> bool:
                for l in _lead_dicts(f))
 
 
-def foothold_class(f: dict) -> str | None:
-    """The foothold CLASS of a finding (sqli / file_read / cmdi / ssti / deser / upload), or
-    None. Generic vuln-class tradecraft, not a per-target rule. Resolution order:
-
-      1. explicit ``injection_type`` (authoritative);
-      2. a foothold marker in the TITLE (wins over any non-foothold mention — "SSTI leading to
-         XSS" is ssti);
-      3. a NON-foothold vuln named in the TITLE (XSS/CSRF/SSRF/CORS/IDOR/…) → the finding IS that
-         class, so return None WITHOUT scanning the description — a finding's prose routinely
-         enumerates example payloads of OTHER classes (a Stored-XSS write-up noting it also stored
-         "command injection payloads (;id)"), which a description scan misreads as a cmdi foothold
-         and wedges the Phase-A foothold gate on a phantom, un-weaponizable class (run-9170f613);
-      4. otherwise fall back to the DESCRIPTION — catches a real foothold whose title omits the
-         class ("Remote Code Execution via COPY FROM PROGRAM" / "os command exec")."""
-    it = str(f.get("injection_type") or "").lower()
-    if it in _FOOTHOLD_MARKERS:
-        return it
-    if it in ("traversal", "xxe", "lfi"):
-        return "file_read"
-    title = str(f.get("title", "")).lower()
-    for cls, markers in _FOOTHOLD_MARKERS.items():
-        if any(mk in title for mk in markers):
-            return cls
-    if any(mk in title for mk in _NONFOOTHOLD_TITLE_MARKERS):
-        return None
-    desc = str(f.get("description", "")).lower()
-    for cls, markers in _FOOTHOLD_MARKERS.items():
-        if any(mk in desc for mk in markers):
-            return cls
-    return None
-
-
-_foothold_class = foothold_class   # legacy private alias (phases' own unit tests)
-
-
 def _code_exec_chain_fids(findings_data: dict) -> set:
     """Finding ids in a FILED chain whose terminal is real code-exec — the terminal finding
     PROVIDES code_exec, or the chain's terminal_impact reads as RCE/shell. App-layer takeover
@@ -347,10 +279,7 @@ def _code_exec_chain_fids(findings_data: dict) -> set:
         term_caps = (set(prim.coerce_primitive_list(term.get("provides")))
                      | prim.classify_provides(term.get("title", ""), term.get("description", ""),
                                               term.get("cve", "") or ""))
-        ti = str(ch.get("terminal_impact") or "").lower()
-        if prim.CODE_EXEC in term_caps or any(
-                k in ti for k in ("remote code exec", "code execution", " rce", "reverse shell",
-                                  "web shell", "command execution")):
+        if prim.CODE_EXEC in term_caps or claims_code_exec(str(ch.get("terminal_impact") or "")):
             for s in steps:
                 if isinstance(s, dict):
                     out.add(s.get("from_finding_id"))

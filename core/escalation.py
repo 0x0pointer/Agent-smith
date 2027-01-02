@@ -16,51 +16,7 @@ informed re-dismissal is respected and this can't loop). Fail-soft, NON-BLOCKING
 """
 from __future__ import annotations
 
-# Server-side primitives that CONTRADICT a "no code execution" dismissal — each is escalatable to
-# RCE or an arbitrary-file-read oracle.
-_CODE_EXEC_MARKERS = (
-    "sql injection", "sqli", "command injection", "os command", "cmdi",
-    "server-side template", "ssti", "template injection",
-    "deserializ",                       # deserialization / deserialisation
-    "arbitrary file upload", "unrestricted file upload", "webshell",
-    "remote code", "code execution", " rce", "xxe", "xml external entity",
-)
-_SSRF_MARKERS = ("server-side request forgery", "ssrf")
-
-# Synthesized credential/secret/token primitives (IMPROVEMENT-PLAN 1.5 — feedback-into-coverage):
-# disclosing reusable secret material should FEED BACK into exploitation, not dead-end as a note.
-# A reused secret is the most common bridge PAST the perimeter — a stolen K8s/cloud service-account
-# token or kubeconfig authenticates to the internal/cluster/cloud API, and a cracked password /
-# SSH key / API key reaches lateral movement or RCE on another host. So a secret disclosed AFTER a
-# premature "no internal network" / "no code execution" dismissal CONTRADICTS it, exactly as a
-# direct SSRF/injection does, and re-opens the relevant gate with a concrete reuse directive.
-_CRED_PRIMITIVE_MARKERS = (
-    "service account token", "service-account token", "serviceaccount token",
-    "/var/run/secrets", "kubeconfig", "kube config",
-    "jwt secret", "signing key", "signing secret", "private key", "ssh key", "ssh private",
-    "aws credential", "aws secret", "aws access key", "cloud credential", "api key", "api token",
-    "access token", "bearer token", "session token", "hardcoded credential", "hardcoded password",
-    "leaked credential", "exposed secret", "exposed credential", "stolen token",
-    "stolen credential", "database credential", "db credential", "secret key",
-)
-
-
-def is_code_exec_primitive(title: str, description: str = "") -> bool:
-    """True when a finding describes a server-side primitive escalatable to RCE / file-read."""
-    blob = f" {title} {description} ".lower()
-    return any(m in blob for m in _CODE_EXEC_MARKERS)
-
-
-def is_ssrf(title: str, description: str = "") -> bool:
-    blob = f" {title} {description} ".lower()
-    return any(m in blob for m in _SSRF_MARKERS)
-
-
-def is_credential_primitive(title: str, description: str = "") -> bool:
-    """True when a finding discloses reusable credential/secret/token material — a primitive to
-    spray across services + principals and to authenticate against the internal/cluster/cloud API."""
-    blob = f" {title} {description} ".lower()
-    return any(m in blob for m in _CRED_PRIMITIVE_MARKERS)
+from core.finding_classifier import is_code_exec_primitive, is_credential_primitive, is_ssrf
 
 
 def _rce_escalation_trigger(label: str) -> str:

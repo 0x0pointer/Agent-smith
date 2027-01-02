@@ -15,6 +15,8 @@ read/import problem never wedges a steer or a recovery brief.
 """
 from __future__ import annotations
 
+from core.finding_classifier import claims_code_exec, foothold_class
+
 # Foothold CLASS -> the concrete weaponization action a model should take next. Generic
 # vuln-class tradecraft (not a per-target rule); the model adapts the payload to the
 # live injection context. Every recipe ends by pointing at /post-exploit so the chain
@@ -68,14 +70,6 @@ _RECIPES: dict[str, str] = {
 # footholds are open the model is pointed at the highest-value one first.
 _PRIORITY = ("cmdi", "ssti", "deser", "upload", "sqli", "file_read")
 
-# A finding of a class already reads as code-exec (the model DID weaponize it, it just
-# hasn't filed a proven chain yet) → don't nag it to re-weaponize that class.
-_CODE_EXEC_KW = (
-    "remote code exec", "code execution", " rce", "rce ", "reverse shell", "web shell",
-    "webshell", "os command exec", "command execution", "shell on",
-)
-
-
 def unweaponized_classes(findings_data: dict | None) -> set[str]:
     """The confirmed foothold classes that are NOT yet weaponized to code execution.
 
@@ -84,7 +78,7 @@ def unweaponized_classes(findings_data: dict | None) -> set[str]:
     title/description reads as code-exec — so the hint fires on "never weaponized", not on
     "weaponized but the chain isn't filed yet". Fail-soft → empty set."""
     try:
-        from core.session.phases import unweaponized_foothold_classes, foothold_class
+        from core.session.phases import unweaponized_foothold_classes
     except Exception:
         return set()
     try:
@@ -93,8 +87,7 @@ def unweaponized_classes(findings_data: dict | None) -> set[str]:
             return set()
         exec_classes: set[str] = set()
         for f in (findings_data or {}).get("findings", []):
-            blob = (str(f.get("title", "")) + " " + str(f.get("description", ""))).lower()
-            if any(k in blob for k in _CODE_EXEC_KW):
+            if claims_code_exec(str(f.get("title", "")), str(f.get("description", ""))):
                 c = foothold_class(f)
                 if c:
                     exec_classes.add(c)
