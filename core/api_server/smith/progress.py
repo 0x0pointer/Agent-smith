@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import core.api_server as _api
 import core.api_server.smith as _smith
-from core.coverage.health import is_addressed, is_open
+from core.coverage.health import is_addressed, is_outstanding
 
 from ._common import local_scan, _log, _WATCHDOG_MAX_NO_PROGRESS
 
@@ -61,7 +61,7 @@ def _watchdog_should_escalate_no_progress() -> bool:
 
 
 def _pending_cell_count() -> int:
-    """Number of coverage cells still OPEN to autonomous testing (pending / in_progress).
+    """Number of coverage open cells that autonomous testing can actually close.
 
     >0 means a no-progress respawn run is self-resolvable work, not a dead end that
     needs the operator. Fail-soft: any read error returns 0, which falls back to the
@@ -74,7 +74,7 @@ def _pending_cell_count() -> int:
     except Exception:
         return 0
     return sum(1 for c in cov.get("matrix", [])
-               if is_open(c))
+               if is_outstanding(c))
 
 
 def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:

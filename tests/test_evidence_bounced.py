@@ -40,3 +40,30 @@ def test_a_burst_of_405_is_no_proof_of_rate_limiting(store):
 
 def test_an_na_reason_is_judged_once():
     assert health.explains_na("WAF bypass tried", "waf bypass, encoding") and not health.explains_na("no", "encoding")
+
+
+def test_padding_an_artifact_id_changes_nothing(store):
+    from core.coverage import closure
+    a = store("http_request_120000_abcd1234", '{"status": 405, "headers": {}}')
+    assert evidence.observed_statuses(f" {a}") == [405]
+    assert closure.Proposal("tested_clean", artifact_id=f" {a} ").artifact_id == a
+
+
+def test_a_reproduce_run_is_a_reproducibility_record(store):
+    run = {"k": 8, "n": 10, "reached_model": 10, "codes": {"200": 10}}
+    a = store("redteam_120000_abcd1234", evidence.redteam_artifact({"variants": {"p": run}, "n": 10}))
+    assert evidence.reproduced(a) and evidence.redteam_budget(a) == (10, 1) and evidence.observed_statuses(a) == [200]
+
+
+def test_an_invented_artifact_is_no_evidence_for_any_type(store):
+    from core.coverage import closure
+    cell = {"id": "c1", "status": "pending", "injection_type": "csrf"}
+    note = "This endpoint is a static GET page without any state change"
+    assert closure.apply(closure.Proposal("not_applicable", notes=note, artifact_id="made_up"), cell, [cell]).applied
+    assert health.is_unverified_na(cell)
+
+
+def test_an_error_page_does_not_speak_for_the_app(store):
+    from mcp_server.report_tools.coverage_extra import _resolve_evidence_artifact
+    a = store("http_request_120000_abcd1234", '{"status": 405, "headers": {"Server": "x"}}')
+    assert _resolve_evidence_artifact({"artifact_id": a}) == (None, {})

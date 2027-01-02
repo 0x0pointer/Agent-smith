@@ -258,7 +258,7 @@ class _Run:
                           cell.get("param_type", "query"), f"{_OOB_PAYLOAD_SCHEME}://{callback}/")
         try:
             resp = await self.probes.http(url, ep.get("method", "GET"))
-            self.probes.store("sweep_oob", json.dumps(resp)[:8000])
+            self.probes.store("sweep_oob", probe_artifact(resp))
         except Exception:
             pass
         return cid

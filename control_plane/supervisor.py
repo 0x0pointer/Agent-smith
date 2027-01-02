@@ -22,7 +22,7 @@ from pathlib import Path
 
 from core import db as _db
 from core import run_heartbeat
-from core.coverage.health import CLOSED, OPEN
+from core.coverage.health import CLOSED, is_outstanding
 from core.run_status import ACTIVE
 
 from . import orchestrator, recovery, run_record, work_queue, worker
@@ -81,15 +81,15 @@ def enabled() -> bool:
 
 # ── Observing ─────────────────────────────────────────────────────────────────
 
-def _cells(node: object) -> list[str]:
-    """The status of every coverage cell in the matrix tree (list- and dict-shaped matrices).
+def _cells(node: object) -> list[dict]:
+    """Every coverage cell in the matrix tree (list- and dict-shaped matrices).
 
     A cell is a dict carrying a string 'status'; its own fields are not walked."""
     if isinstance(node, dict):
         if isinstance(node.get("status"), str):
-            return [node["status"]]
+            return [node]
         node = list(node.values())
-    return [status for child in node for status in _cells(child)] if isinstance(node, list) else []
+    return [cell for child in node for cell in _cells(child)] if isinstance(node, list) else []
 
 
 def _read_json(path: Path):
@@ -106,13 +106,13 @@ def _output(workdir: Path) -> tuple[tuple[int, int] | None, int]:
         cells = _cells(cov.get("matrix", cov) if isinstance(cov, dict) else cov)
     except (OSError, ValueError, RecursionError):
         return None, 0
-    pending = sum(status in OPEN for status in cells)
+    pending = sum(map(is_outstanding, cells))
     try:
         findings = _read_json(workdir / "findings.json")
         found = len((findings.get("findings") if isinstance(findings, dict) else findings) or [])
     except (OSError, ValueError, TypeError):
         return None, pending
-    return (found, sum(status in CLOSED for status in cells)), pending
+    return (found, sum(c["status"] in CLOSED for c in cells)), pending
 
 
 def _log_tail(workdir: Path) -> str:

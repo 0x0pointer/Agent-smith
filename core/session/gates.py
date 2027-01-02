@@ -350,9 +350,8 @@ def _coverage_types_tested(types, matrix: dict | None = None) -> bool:
     tset = set(types)
 
     def _toolchain_closed(c: dict) -> bool:
-        aid = c.get("artifact_id", "") or ""
-        tool = aid.rsplit("_", 2)[0] if aid.count("_") >= 2 else aid
-        return tool in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES
+        from core.coverage.evidence import tool_of
+        return tool_of(c.get("artifact_id") or "") in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES
 
     return any(c.get("injection_type") in tset
                and is_tested(c)

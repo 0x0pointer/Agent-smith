@@ -64,8 +64,9 @@ def _resolve_evidence_artifact(data):
     representative one. Returns (artifact_id, headers) — artifact_id is "" if none."""
     from core.coverage import evidence
     artifact_id = (data.get("artifact_id") or "").strip()
-    _, headers = evidence.response_headers(artifact_id)
-    return (artifact_id, headers) if headers else evidence.representative_response()
+    status, headers = evidence.response_headers(artifact_id)
+    # Only a page the app really served speaks for the app: not a login wall, a 405 or an error.
+    return (artifact_id, headers) if headers and status == 200 else evidence.representative_response()
 
 
 async def _do_coverage_auto_crosscutting(data, cov):

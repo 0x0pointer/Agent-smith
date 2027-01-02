@@ -34,6 +34,8 @@ class Proposal:
         for name in ("notes", "tested_by", "artifact_id", "finding_id", "reason", "na_basis"):
             if getattr(self, name) is None:         # an explicit JSON null from the agent
                 object.__setattr__(self, name, "")
+        # Padding must not turn one artifact into another: the gates compare and parse the id.
+        object.__setattr__(self, "artifact_id", str(self.artifact_id).strip())
         if self.origin != "system" and self.na_basis:
             object.__setattr__(self, "na_basis", "")
 
@@ -84,6 +86,8 @@ def decide(proposal: Proposal, cell: dict, matrix: list[dict]) -> tuple[Proposal
     when needed) and its outcome."""
     if proposal.status not in STATUSES:
         return proposal, Outcome("invalid_status")
+    if proposal.status == "not_applicable" and proposal.artifact_id and not evidence.exists(proposal.artifact_id):
+        proposal = replace(proposal, artifact_id="")        # an id that names nothing is no evidence
     for gate in _GATES:
         rejection = gate(proposal, cell, matrix)
         if rejection:

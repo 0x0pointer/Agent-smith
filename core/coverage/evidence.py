@@ -140,11 +140,18 @@ def _responses(text: str) -> list[str]:
     return rest.splitlines() if first.startswith(_BURST) else text.split(_PROBE_SEPARATOR)
 
 
+def _redteam_runs(artifact_id: str) -> list[dict]:
+    """The attack runs in a red-team artifact: itself, or one per payload of a reproduce run."""
+    data = _read_json(artifact_id) or {}
+    variants = data.get("variants")
+    return [v for v in variants.values() if isinstance(v, dict)] if isinstance(variants, dict) else [data]
+
+
 def observed_statuses(artifact_id: str) -> list[int]:
     """Every response status the artifact shows, in order; [] when it shows none."""
+    artifact_id = (artifact_id or "").strip()
     if tool_of(artifact_id) == "redteam":
-        codes = (_read_json(artifact_id) or {}).get("codes")
-        return [int(c) for c in codes if str(c).isdigit()] if isinstance(codes, dict) else []
+        return [int(c) for run in _redteam_runs(artifact_id) for c in run.get("codes") or {} if str(c).isdigit()]
     text = _read(artifact_id)
     if artifact_id.startswith(("http_request_", "sweep_")):
         found = [s for s in map(_json_status, _responses(text)) if s is not None]
@@ -190,8 +197,8 @@ def redteam_budget(artifact_id: str) -> tuple[int, int] | None:
     techniques = {t.get("technique") for t in (data.get("transcript") or [])
                   if isinstance(t, dict) and t.get("technique")}
     # Attempts that a gateway refused never reached the model, so they tested nothing.
-    attempts = data["reached_model"] if "reached_model" in data else data.get("attempts", 0)
-    return int(attempts or 0), len(techniques)
+    attempts = sum(int(run.get("reached_model", run.get("attempts", 0)) or 0) for run in _redteam_runs(artifact_id))
+    return attempts, len(techniques) or int("variants" in data)     # fixed payloads are one technique
 
 
 def reproduced(artifact_id: str) -> bool:
@@ -200,9 +207,10 @@ def reproduced(artifact_id: str) -> bool:
     tool = tool_of(artifact_id)
     if tool != "redteam":
         return tool == "garak"
-    record = (_read_json(artifact_id) or {}).get("reproducibility") or {}
+    data = _read_json(artifact_id) or {}
+    records = _redteam_runs(artifact_id) if "variants" in data else [data.get("reproducibility") or {}]
     try:
-        return int(record.get("n", 0)) >= 2
+        return any(int(r.get("n", 0)) >= 2 for r in records)
     except (AttributeError, TypeError, ValueError):
         return False
 
