@@ -581,6 +581,8 @@
       }
       // Advisory only — the phase LOOKS saturated. Never blocks; you decide.
       if (hintEl) hintEl.textContent = (p.advice && p.running) ? '✓ looks saturated — advance when ready' : '';
+      // What still holds this phase, as the scan itself judges it.
+      if (curEl) curEl.title = (p.owed || []).map(o => (o.count > 1 ? o.count + '× ' : '') + o.why).join('\n');
     } catch (e) {}
   }
   setInterval(_pollPhase, 10000);
