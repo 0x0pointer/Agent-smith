@@ -48,7 +48,7 @@ _HTTP_TIMEOUT_S = 4
 _lock = threading.Lock()        # one tick at a time in this process
 
 
-# The source of items a person queued. Only those renew a run's recovery budget: a watched Source
+# The kind of item a person queued. Only those renew a run's recovery budget: a watched Source
 # that keeps producing items must not keep a broken run alive.
 MANUAL = "manual"
 
@@ -209,7 +209,7 @@ def dispatch() -> int:
         if not item:
             continue
         try:
-            result = orchestrator.resume_run(run_id, prompt=work_prompt(item), by_operator=item.get("source") == MANUAL)
+            result = orchestrator.resume_run(run_id, prompt=work_prompt(item), by_operator=item.get("kind") == MANUAL)
         except Exception as exc:                   # spawn failed: give the item back
             repo.finish_work(item["id"], False, f"could not start the agent: {exc}"[:300])
             _log.exception("work item %s of %s: could not start the agent", item["id"], run_id)
