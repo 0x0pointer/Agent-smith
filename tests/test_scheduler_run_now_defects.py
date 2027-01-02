@@ -23,7 +23,7 @@ def api(monkeypatch, tmp_path):
     monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{tmp_path / 'runs.db'}")
     monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
     monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
-    monkeypatch.setattr("control_plane.orchestrator._count_active_runs", lambda: 0)
+    monkeypatch.setattr("control_plane.orchestrator.count_active_runs", lambda: 0)
     client = TestClient(app)
     return {"client": client, "token": dashboard_auth.mint_operator_token(),
             "repo": db_store.get_repository()}

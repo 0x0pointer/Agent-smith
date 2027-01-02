@@ -56,7 +56,7 @@ class AtCapacityError(RuntimeError):
     """
 
 
-def _max_parallel_scans() -> int:
+def max_parallel_scans() -> int:
     """The global cap on concurrently-running scans (New Scan + scheduler share it).
 
     ``SMITH_MAX_PARALLEL_SCANS`` is the setting; the legacy
@@ -71,7 +71,7 @@ def _max_parallel_scans() -> int:
     return 3
 
 
-def _count_active_runs() -> int:
+def count_active_runs() -> int:
     """How many scans are live right now (status in ACTIVE) — every run,
     manual or scheduled, so the cap is truly global. Best-effort: a DB hiccup → 0."""
     try:
@@ -1365,8 +1365,8 @@ def create_run(payload: object) -> dict:
 
     # Global parallel-scans cap (New Scan + scheduler share it). The scheduler
     # pre-gates and defers, so this mainly stops a manual New Scan from exceeding it.
-    cap = _max_parallel_scans()
-    active = _count_active_runs()
+    cap = max_parallel_scans()
+    active = count_active_runs()
     if active >= cap:
         raise AtCapacityError(
             f"At capacity: {active} scan{'s' if active != 1 else ''} already running "

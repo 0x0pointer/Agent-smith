@@ -62,13 +62,15 @@ def _cfg() -> tuple[int, int, int]:
     # Scan — so manual and scheduled runs together never exceed it.
     from control_plane import orchestrator
     return (
-        orchestrator._max_parallel_scans(),
+        orchestrator.max_parallel_scans(),
         max(0, _int_env("SMITH_SCHEDULER_GRACE_SECONDS", 7200)),
         max(1, _int_env("SMITH_SCHEDULER_HORIZON_DAYS", 120)),
     )
 
 
-def _grace(sch: dict, default: int) -> int:
+def grace_seconds(sch: dict, default: int | None = None) -> int:
+    """How long after its time an occurrence may still start."""
+    default = _cfg()[1] if default is None else default
     try:
         return int(sch.get("grace_seconds") or default)
     except (ValueError, TypeError):
@@ -78,7 +80,7 @@ def _grace(sch: dict, default: int) -> int:
 def _claim_stale_seconds(sch: dict | None, grace_default: int) -> int:
     """How old a claim must be before orphan recovery resets it: min(threshold,
     grace/2), floored so a launch actually in flight is never reset."""
-    grace = _grace(sch or {}, grace_default)
+    grace = grace_seconds(sch or {}, grace_default)
     return max(_CLAIM_STALE_FLOOR_SECONDS, min(_CLAIM_STALE_SECONDS, grace // 2))
 
 
@@ -109,7 +111,7 @@ def tick(now: datetime | None = None) -> None:
 def _materialise(repo, now: datetime, grace_default: int, horizon_days: int) -> None:
     hi = now + timedelta(days=horizon_days)
     for sch in repo.list_schedules(status="active"):
-        lo = now - timedelta(seconds=_grace(sch, grace_default))
+        lo = now - timedelta(seconds=grace_seconds(sch, grace_default))
         try:
             times = recurrence.occurrences_between(sch, lo, hi)
         except recurrence.RecurrenceError:
@@ -161,14 +163,14 @@ def _fire(repo, now: datetime, max_conc: int, grace_default: int) -> None:
     from control_plane import orchestrator
 
     now_iso = now.isoformat()
-    active = orchestrator._count_active_runs()   # GLOBAL live runs (manual + scheduled)
+    active = orchestrator.count_active_runs()   # GLOBAL live runs (manual + scheduled)
     for occ in repo.due_occurrences(now_iso):
         sch = repo.get_schedule(occ["schedule_id"])
         if sch is None or sch.get("status") != "active":
             repo.set_occurrence(occ["id"], status="canceled", skip_reason="schedule not active", finished_at=now_iso)
             continue
         scheduled_for = recurrence.parse_dt(occ["scheduled_for"])
-        if scheduled_for is not None and now > scheduled_for + timedelta(seconds=_grace(sch, grace_default)):
+        if scheduled_for is not None and now > scheduled_for + timedelta(seconds=grace_seconds(sch, grace_default)):
             repo.set_occurrence(occ["id"], status="skipped",
                                 skip_reason="missed window (> grace)", finished_at=now_iso)
             continue
