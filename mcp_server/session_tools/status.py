@@ -203,7 +203,7 @@ def _add_status_uncovered_surface(result: dict) -> None:
         if overview:
             # Under deep-pivot (danger/benchmark) the network-assess host instances are NOT
             # advisory — they HARD-BLOCK completion (the DEEP-PIVOT wall). Label honestly.
-            host_blocks = bool(deep_pivot_enabled(_get()) and _ledger.pending("network-assess"))
+            host_blocks = bool(deep_pivot_enabled(_get()) and _ledger.host_scan_pending())
             note = ("ADVISORY only — cover in priority order; skipping is allowed, "
                     "completion is never blocked by uncovered surface.")
             if host_blocks:

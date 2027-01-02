@@ -336,3 +336,16 @@ def test_proxychains_scan_closed_ports_and_silence_prove_nothing(danger_session)
 def test_reach_verdicts_greppable_status_down_is_dead_end():
     assert reach_verdicts("Host: 10.6.2.1 ()\tStatus: Down\n", ["10.6.2.1", "10.6.2.2"]) == {
         "10.6.2.1": "dead_end", "10.6.2.2": "unknown"}
+
+
+def test_status_agrees_with_completion_when_every_host_is_a_dead_end(danger_session):
+    from mcp_server.session_tools.status import _add_status_uncovered_surface
+    pivot.promote_internal_hosts("pod 10.9.0.5")
+    result = {}
+    _add_status_uncovered_surface(result)
+    assert result["uncovered_surface"]["blocks_completion"] is True
+    ledger.record_host_scanned("10.9.0.5", False)
+    result = {}
+    _add_status_uncovered_surface(result)
+    assert ledger.host_scan_pending() == []
+    assert not result.get("uncovered_surface", {}).get("blocks_completion")
