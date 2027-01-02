@@ -19,7 +19,7 @@ from unittest.mock import patch
 import pytest
 
 from control_plane import launch, tooling, worker
-from control_plane import orchestrator, supervisor, work_queue
+from control_plane import orchestrator, recovery, supervisor, work_queue
 from core import engagement, run_context, run_heartbeat
 from core import paths as core_paths
 from core.session import seed_session_doc
@@ -186,21 +186,6 @@ def test_start_single_run_does_not_adopt(monkeypatch, tmp_path):
     assert "control_plane_seed" not in out                     # never a seed in single-run
 
 
-# ── Item 2: state classifier (pure) ────────────────────────────────────────────
-
-@pytest.mark.parametrize("alive,in_flight_age,progressed,stale,refused,expected", [
-    (True, 10.0, False, 0, False, supervisor.WORKING),            # tool running (young)
-    (True, 10_000.0, False, 0, False, supervisor.WEDGED),         # one tool stuck past ceiling
-    (True, None, True, 0, False, supervisor.WORKING),             # forward progress
-    (True, None, False, 10_000.0, False, supervisor.WEDGED),      # alive, idle, no progress
-    (True, None, False, 1.0, False, supervisor.WORKING),          # within grace
-    (False, None, False, 0, True, supervisor.REFUSED),            # exited on a refusal
-    (False, None, False, 0, False, supervisor.DEAD),              # exited, no refusal
-])
-def test_classifier(alive, in_flight_age, progressed, stale, refused, expected):
-    assert supervisor._classify(alive, in_flight_age, progressed, stale, refused) == expected
-
-
 # ── Item 2 + 5b: supervise_run behaviour ───────────────────────────────────────
 
 def _make_run(repo, run_id, *, status="running", worker_log="nmap ran, testing...",
@@ -230,7 +215,7 @@ def test_dead_non_source_run_is_resumed(repo, tmp_path):
     with patch.object(worker, "alive", return_value=False), \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 7}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["state"] == supervisor.DEAD and action["action"] == "resumed"
+    assert action["state"] == recovery.DEAD and action["action"] == "resumed"
     assert rr.called
 
 
@@ -254,7 +239,7 @@ def test_dead_source_bound_run_with_empty_queue_is_resumed(repo, tmp_path):
          patch("control_plane.work_queue._run_source", return_value={"name": "s", "url": "http://x"}), \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 9}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["state"] == supervisor.DEAD and action["action"] == "resumed"
+    assert action["state"] == recovery.DEAD and action["action"] == "resumed"
     assert rr.called
 
 
@@ -266,7 +251,7 @@ def test_refused_run_reprompts_once_then_pauses(repo, tmp_path):
          patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 7}) as rr:
         first = supervisor.supervise_run(repo, row, now)
         second = supervisor.supervise_run(repo, repo.get_run("run-ref"), now + 1000)
-    assert first["state"] == supervisor.REFUSED and first["action"] == "resumed"
+    assert first["state"] == recovery.REFUSED and first["action"] == "resumed"
     assert "declined to proceed" in rr.call_args_list[0].kwargs["prompt"]   # firmer refusal prompt
     assert second["action"] == "refusal_blocked"                            # does not keep respawning
 
@@ -279,7 +264,7 @@ def test_productive_exit_with_refusalish_tail_is_dead_not_refused(repo, tmp_path
     with patch.object(worker, "alive", return_value=False), \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["state"] == supervisor.DEAD and rr.called
+    assert action["state"] == recovery.DEAD and rr.called
 
 
 # ── Cyber-safeguard block: one-strike pause, no respawn loop ───────────────────
@@ -290,17 +275,6 @@ _CYBER_BANNER = ("API Error: Claude Code is unable to respond to this request, w
                  "Cyber Verification Program.")
 
 
-def test_looks_cyber_blocked_detects_hosted_filter_not_model_caution(tmp_path):
-    logs = tmp_path / "logs"
-    logs.mkdir()
-    (logs / "worker.log").write_text(_CYBER_BANNER, encoding="utf-8")
-    assert supervisor._looks_cyber_blocked(str(tmp_path)) is True
-    # A model DECLINING on its own (cautious refusal) is REFUSED, not a hosted block.
-    (logs / "worker.log").write_text(
-        "I can't verify authorization for attacking 1.2.3.4.", encoding="utf-8")
-    assert supervisor._looks_cyber_blocked(str(tmp_path)) is False
-
-
 def test_cyber_safeguard_block_pauses_run_without_respawn(repo, tmp_path):
     # The live bug: a haiku worker refused by Cyber safeguards respawned forever,
     # because the refusal banner writing to worker.log reset the recovery counters.
@@ -309,11 +283,11 @@ def test_cyber_safeguard_block_pauses_run_without_respawn(repo, tmp_path):
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["state"] == supervisor.CYBER_BLOCKED and action["action"] == "paused"
+    assert action["state"] == recovery.CYBER_BLOCKED and action["action"] == "paused"
     assert not rr.called                                   # never respawned into the same block
     end.assert_called_once()
     assert end.call_args.args[1:3] == ("stopped", "cyber_safeguard_block")
-    assert supervisor.run_state("run-cyber") == supervisor.CYBER_BLOCKED
+    assert supervisor._load_state(repo, "run-cyber")["last_action"] == recovery.CYBER_BLOCKED
 
 
 def test_cyber_block_while_alive_kills_worker_then_pauses(repo, tmp_path):
@@ -324,7 +298,7 @@ def test_cyber_block_while_alive_kills_worker_then_pauses(repo, tmp_path):
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, repo.get_run("run-cyber-alive"), time.time())
-    assert action["state"] == supervisor.CYBER_BLOCKED and action["action"] == "paused"
+    assert action["state"] == recovery.CYBER_BLOCKED and action["action"] == "paused"
     assert stop.called and end.called and not rr.called
 
 
@@ -351,7 +325,7 @@ def test_productive_run_with_cyber_tail_is_not_paused(repo, tmp_path):
          patch.object(orchestrator, "_end_run") as end, \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
-    assert action["state"] == supervisor.DEAD and rr.called and not end.called
+    assert action["state"] == recovery.DEAD and rr.called and not end.called
 
 
 def test_wedged_alive_run_is_killed_then_resumed(repo, tmp_path):
@@ -364,7 +338,7 @@ def test_wedged_alive_run_is_killed_then_resumed(repo, tmp_path):
          patch.object(worker, "stop", return_value=[]) as stop, \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
         action = supervisor.supervise_run(repo, repo.get_run("run-wedge"), time.time())
-    assert action["state"] == supervisor.WEDGED
+    assert action["state"] == recovery.WEDGED
     assert stop.called and rr.called
 
 
@@ -387,13 +361,8 @@ def test_intervention_required_run_is_skipped(repo, tmp_path):
 
 def test_recovery_cap_pauses_after_max_restarts(repo, monkeypatch, tmp_path):
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap")
-    # Pre-seed the supervisor state at the cap with the run's ACTUAL current progress
-    # fingerprint, so the next tick sees no advance and the cap is enforced (seeding a
-    # stale tuple would read as "progressed" and legitimately reset the cap).
-    prog = list(supervisor._progress_tuple(row["workdir"], {}))
-    repo.save_snapshot("run-cap", supervisor._SUP_SNAPSHOT,
-                       {"restarts": supervisor._MAX_PER_RUN, "last_restart_ts": 0,
-                        "last_progress": prog, "last_progress_ts": 0})
+    repo.save_snapshot("run-cap", recovery.SNAPSHOT,
+                       {"restarts": recovery._MAX_PER_RUN, "last_restart_ts": 0})
     with patch.object(worker, "alive", return_value=False), \
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
@@ -431,13 +400,11 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
     _seed_output(workdir, findings=2, cells=3)
     repo.save_snapshot(
         "run-total-cap",
-        supervisor._SUP_SNAPSHOT,
+        recovery.SNAPSHOT,
         {
-            "restarts": max(0, supervisor._MAX_PER_RUN - 1),
-            "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+            "restarts": max(0, recovery._MAX_PER_RUN - 1),
+            "total_restarts": recovery._MAX_TOTAL_RESTARTS,
             "last_restart_ts": 0,
-            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
-            "last_progress_ts": 0,
             "cap_out_sig": [2, 3, "exploit"],   # frozen content + phase (findings=2, cells=3, Phase A)
         },
     )
@@ -449,7 +416,7 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
 
     assert action == {
         "run_id": "run-total-cap",
-        "state": supervisor.DEAD,
+        "state": recovery.DEAD,
         "action": "capped",
         "status": "stopped",
     }
@@ -474,9 +441,9 @@ def test_total_cap_extends_for_productive_run_with_pending_matrix(repo, monkeypa
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-ext")
     workdir = Path(row["workdir"])
     _seed_pending_matrix(workdir, pending=50)
-    repo.save_snapshot("run-ext", supervisor._SUP_SNAPSHOT, {
+    repo.save_snapshot("run-ext", recovery.SNAPSHOT, {
         "restarts": 0,                                   # productive: output reset it
-        "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+        "total_restarts": recovery._MAX_TOTAL_RESTARTS,
         "total_extensions": 0,
         "last_restart_ts": 0,
     })
@@ -488,7 +455,7 @@ def test_total_cap_extends_for_productive_run_with_pending_matrix(repo, monkeypa
     assert not end.called                                # NOT hard-stopped
     assert rr.called                                     # resumed to keep draining
     assert action["action"] == "resumed"
-    st = repo.load_snapshot("run-ext", supervisor._SUP_SNAPSHOT)
+    st = repo.load_snapshot("run-ext", recovery.SNAPSHOT)
     assert st["total_extensions"] == 1
     assert st["total_restarts"] == 1                     # reset to 0, then +1 for this resume
 
@@ -498,8 +465,8 @@ def test_total_cap_stops_productive_run_when_matrix_drained(repo, monkeypatch, t
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-drained")
     workdir = Path(row["workdir"])
     _seed_pending_matrix(workdir, pending=0, closed=5)   # fully addressed
-    repo.save_snapshot("run-drained", supervisor._SUP_SNAPSHOT, {
-        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+    repo.save_snapshot("run-drained", recovery.SNAPSHOT, {
+        "restarts": 0, "total_restarts": recovery._MAX_TOTAL_RESTARTS,
         "total_extensions": 0, "last_restart_ts": 0,
     })
     with patch.object(worker, "alive", return_value=False), \
@@ -517,9 +484,9 @@ def test_total_cap_stops_after_extensions_exhausted(repo, monkeypatch, tmp_path)
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-exhausted")
     workdir = Path(row["workdir"])
     _seed_pending_matrix(workdir, pending=50)
-    repo.save_snapshot("run-exhausted", supervisor._SUP_SNAPSHOT, {
-        "restarts": 0, "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
-        "total_extensions": supervisor._MAX_TOTAL_EXTENSIONS, "last_restart_ts": 0,
+    repo.save_snapshot("run-exhausted", recovery.SNAPSHOT, {
+        "restarts": 0, "total_restarts": recovery._MAX_TOTAL_RESTARTS,
+        "total_extensions": recovery._MAX_TOTAL_EXTENSIONS, "last_restart_ts": 0,
     })
     with patch.object(worker, "alive", return_value=False), \
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
@@ -534,13 +501,11 @@ def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
     row = _make_contained_run(repo, monkeypatch, tmp_path, "run-cap-gap")
     repo.save_snapshot(
         "run-cap-gap",
-        supervisor._SUP_SNAPSHOT,
+        recovery.SNAPSHOT,
         {
             "restarts": 0,
-            "total_restarts": supervisor._MAX_TOTAL_RESTARTS,
+            "total_restarts": recovery._MAX_TOTAL_RESTARTS,
             "last_restart_ts": time.time(),
-            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
-            "last_progress_ts": 0,
         },
     )
 
@@ -561,12 +526,10 @@ def test_manual_resume_after_consecutive_cap_can_auto_recover_again(repo, monkey
     _seed_output(workdir, findings=1, cells=1)
     repo.save_snapshot(
         "run-cap-resume",
-        supervisor._SUP_SNAPSHOT,
+        recovery.SNAPSHOT,
         {
-            "restarts": supervisor._MAX_PER_RUN,
+            "restarts": recovery._MAX_PER_RUN,
             "last_restart_ts": 0,
-            "last_progress": list(supervisor._progress_tuple(row["workdir"], {})),
-            "last_progress_ts": 0,
             "cap_out_sig": [1, 1, "exploit"],   # frozen content + phase (findings=1, cells=1, Phase A)
         },
     )
@@ -592,7 +555,7 @@ def test_manual_resume_after_consecutive_cap_can_auto_recover_again(repo, monkey
         second = supervisor.supervise_run(repo, repo.get_run("run-cap-resume"), capped_at + 1)
 
     assert second["action"] == "resumed"
-    rr.assert_called_once_with("run-cap-resume", prompt=None)
+    rr.assert_called_once_with("run-cap-resume", prompt=None, by_operator=False)
 
 
 def test_tick_recovers_idle_runs(repo, tmp_path):
@@ -633,62 +596,29 @@ def test_containers_use_shared_default_in_single_run_mode(monkeypatch):
 
 # ── Stall-breaker: a busy-but-unproductive run is paused ──────────────────────
 
-def test_count_addressed_cells_walks_the_matrix():
-    matrix = {"ep1": {"c1": {"status": "vulnerable"}, "c2": {"status": "pending"}},
-              "ep2": {"c3": {"status": "tested_clean"}, "c4": {"status": "not_applicable"}}}
-    assert supervisor._count_addressed_cells(matrix) == 3   # vuln + clean + n/a, not pending
-
-
-def test_output_progress_sig_counts_findings_and_cells(tmp_path):
+@pytest.mark.parametrize("matrix", [
+    {"ep1": {"c1": {"status": "vulnerable"}, "c2": {"status": "pending"}},
+     "ep2": {"c3": {"status": "tested_clean"}, "c4": {"status": "not_applicable"}, "c5": {"status": "in_progress"}}},
+    [{"status": s} for s in ("vulnerable", "pending", "tested_clean", "not_applicable", "in_progress")],
+])
+def test_output_counts_findings_closed_and_open_cells(tmp_path, matrix):
     (tmp_path / "findings.json").write_text(json.dumps([{"id": "a"}, {"id": "b"}]), encoding="utf-8")
-    (tmp_path / "coverage_matrix.json").write_text(
-        json.dumps({"matrix": {"c1": {"status": "vulnerable"}, "c2": {"status": "pending"}}}), encoding="utf-8")
-    assert supervisor._output_progress_sig(str(tmp_path)) == (2, 1)
+    (tmp_path / "coverage_matrix.json").write_text(json.dumps({"matrix": matrix}), encoding="utf-8")
+    assert supervisor._output(tmp_path) == ((2, 3), 2)
 
 
-def test_output_progress_sig_is_zero_when_absent(tmp_path):
-    assert supervisor._output_progress_sig(str(tmp_path)) == (0, 0)
+def test_output_is_zero_when_absent_and_unknown_when_unreadable(tmp_path):
+    assert supervisor._output(tmp_path) == ((0, 0), 0)
+    (tmp_path / "findings.json").write_text("{half", encoding="utf-8")
+    assert supervisor._output(tmp_path) == (None, 0)
+    (tmp_path / "coverage_matrix.json").write_text("{half", encoding="utf-8")
+    assert supervisor._output(tmp_path) == (None, 0)
 
 
-def test_restart_cap_resets_on_output_not_log_churn():
-    # A fast-failing respawn loop bumps the heartbeat + worker.log every cycle. The restart
-    # cap must NOT reset on that churn (or it loops forever) — only on real output progress.
-    state = {"restarts": 5}
-    supervisor._update_progress(state, (1, 100), 0.0, (3, 10))   # first obs: establish baselines
-    assert state["restarts"] == 5
-    supervisor._update_progress(state, (2, 200), 1.0, (3, 10))   # heartbeat/log churn, output frozen
-    assert state["restarts"] == 5                                # NOT reset
-    supervisor._update_progress(state, (3, 300), 2.0, (4, 10))   # a new finding lands
-    assert state["restarts"] == 0                                # reset only now
-
-
-def test_cap_out_sig_appends_scan_phase(tmp_path):
-    # The CAP signature = the content fingerprint PLUS the scan phase, so a genuine phase
-    # advance counts as cap-resetting progress even before the new phase closes a cell.
-    (tmp_path / "findings.json").write_text(json.dumps([{"id": "a"}]), encoding="utf-8")
-    (tmp_path / "coverage_matrix.json").write_text(
-        json.dumps({"matrix": {"c1": {"status": "vulnerable"}}}), encoding="utf-8")
-    (tmp_path / "session.json").write_text(
-        json.dumps({"scan_phase": "coverage"}), encoding="utf-8")
-    assert supervisor._cap_out_sig(str(tmp_path)) == (1, 1, "coverage")
-
-
-def test_cap_out_sig_zero_when_no_output(tmp_path):
-    # No findings/coverage files → base sig is (0,0); phase defaults to "" (no session.json).
-    assert supervisor._cap_out_sig(str(tmp_path)) == (0, 0, "")
-
-
-def test_restart_cap_resets_on_phase_advance():
-    # Findings + cells frozen, but the scan advanced A→B. That phase transition is real
-    # structural progress, so the restart cap must reset on it too (the belt-and-suspenders
-    # behind the auto-advance fix for the operator-gate autonomous trap).
-    state = {"restarts": 7}
-    supervisor._update_progress(state, (1, 100), 0.0, (2, 5, "exploit"))   # baseline, Phase A
-    assert state["restarts"] == 7
-    supervisor._update_progress(state, (2, 200), 1.0, (2, 5, "exploit"))   # churn, nothing moved
-    assert state["restarts"] == 7                                          # NOT reset
-    supervisor._update_progress(state, (3, 300), 2.0, (2, 5, "coverage"))  # A→B advance only
-    assert state["restarts"] == 0                                          # reset on the transition
+def test_a_hosted_block_is_not_the_model_being_cautious():
+    assert supervisor._is_cyber_block(_CYBER_BANNER.lower())
+    cautious = "i can't verify authorization for attacking 1.2.3.4."
+    assert supervisor._is_refusal(cautious) and not supervisor._is_cyber_block(cautious)
 
 
 def _seed_output(workdir: Path, findings: int, cells: int) -> None:
@@ -740,10 +670,10 @@ def test_stalled_run_raises_operator_hir(repo, monkeypatch, tmp_path):
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         assert supervisor.supervise_run(repo, repo.get_run("run-stall"), t0) is None          # arm
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)   # still churning, output frozen
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)   # still churning, output frozen
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-stall"), t0 + supervisor._STALL_SECONDS + 1)              # frozen too long
-    assert action["state"] == supervisor.STALLED and action["action"] == "hir_raised"
+            repo, repo.get_run("run-stall"), t0 + recovery._STALL_SECONDS + 1)              # frozen too long
+    assert action["state"] == recovery.STALLED and action["action"] == "hir_raised"
     assert stop.called and not rr.called and not end.called      # paused on the HIR, not hard-stopped
     iv = _run_intervention(wd)
     assert iv.get("code") == supervisor.HIR_STALLED_DEPTH
@@ -778,9 +708,9 @@ def test_stalled_run_with_pending_cells_steers_not_pauses(repo, monkeypatch, tmp
          patch.object(orchestrator.run_record, "raise_intervention") as hir, \
          patch("core.steering.steering_queue.add_directive", return_value="steer-1") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-steer"), t0) is None          # arm
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)   # churning, output frozen
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)   # churning, output frozen
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-steer"), t0 + supervisor._STALL_SECONDS + 1)
+            repo, repo.get_run("run-steer"), t0 + recovery._STALL_SECONDS + 1)
     assert action["action"] == "steered_deeper" and action["pending"] == 800
     steer.assert_called_once()
     assert steer.call_args.kwargs["run_id"] == "run-steer"
@@ -800,7 +730,7 @@ def test_stall_kept_alive_when_budget_spent_but_cells_pending(repo, monkeypatch,
     wd = Path(row["workdir"])
     _seed_output_pending(wd, findings=5, addressed=20, pending=800)
     st = supervisor._load_state(repo, "run-loop")
-    st["stall_steers"] = supervisor._STALL_MAX_STEERS      # budget already spent
+    st["stall_steers"] = recovery._STALL_MAX_STEERS      # budget already spent
     supervisor._save_state(repo, "run-loop", st)
     t0 = time.time()
     _bump_heartbeat(wd, seq=10, ts=t0)
@@ -812,10 +742,10 @@ def test_stall_kept_alive_when_budget_spent_but_cells_pending(repo, monkeypatch,
          patch.object(supervisor, "_notify") as notify, \
          patch("core.steering.steering_queue.add_directive") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-loop"), t0) is None          # arm
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-loop"), t0 + supervisor._STALL_SECONDS + 1)
-    assert action["state"] == supervisor.WORKING and action["action"] == "stall_looping_kept_alive"
+            repo, repo.get_run("run-loop"), t0 + recovery._STALL_SECONDS + 1)
+    assert action["state"] == recovery.WORKING and action["action"] == "stall_looping_kept_alive"
     assert action["pending"] == 800
     steer.assert_not_called()                      # budget spent → no steer this window
     assert not hir.called and not stop.called and not end.called and not rr.called  # NOT paused
@@ -832,7 +762,7 @@ def test_stall_raises_hir_only_when_coverage_exhausted(repo, monkeypatch, tmp_pa
     wd = Path(row["workdir"])
     _seed_output_pending(wd, findings=5, addressed=20, pending=0)   # nothing left to test
     st = supervisor._load_state(repo, "run-exhaust")
-    st["stall_steers"] = supervisor._STALL_MAX_STEERS
+    st["stall_steers"] = recovery._STALL_MAX_STEERS
     supervisor._save_state(repo, "run-exhaust", st)
     t0 = time.time()
     _bump_heartbeat(wd, seq=10, ts=t0)
@@ -842,27 +772,13 @@ def test_stall_raises_hir_only_when_coverage_exhausted(repo, monkeypatch, tmp_pa
          patch.object(orchestrator, "resume_run"), \
          patch("core.steering.steering_queue.add_directive") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-exhaust"), t0) is None          # arm
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-exhaust"), t0 + supervisor._STALL_SECONDS + 1)
-    assert action["state"] == supervisor.STALLED and action["action"] == "hir_raised"
+            repo, repo.get_run("run-exhaust"), t0 + recovery._STALL_SECONDS + 1)
+    assert action["state"] == recovery.STALLED and action["action"] == "hir_raised"
     steer.assert_not_called()
     assert stop.called
     assert _run_intervention(wd).get("code") == supervisor.HIR_STALLED_DEPTH
-
-
-def test_pending_cell_count_walks_list_and_dict_matrix(tmp_path):
-    (tmp_path / "coverage_matrix.json").write_text(json.dumps({"matrix": [
-        {"status": "pending"}, {"status": "in_progress"}, {"status": "vulnerable"},
-    ]}), encoding="utf-8")
-    assert supervisor._pending_cell_count(str(tmp_path)) == 2
-    # dict-shaped matrix (the _seed_output form) is walked too.
-    (tmp_path / "coverage_matrix.json").write_text(json.dumps({"matrix": {
-        "c0": {"status": "pending"}, "c1": {"status": "tested_clean"},
-    }}), encoding="utf-8")
-    assert supervisor._pending_cell_count(str(tmp_path)) == 1
-    # unreadable → 0 (fail-soft to the blocking HIR)
-    assert supervisor._pending_cell_count(str(tmp_path / "missing")) == 0
 
 
 def test_running_half_state_with_unresolved_prompt_is_not_recovered(repo, monkeypatch, tmp_path):
@@ -913,8 +829,8 @@ def test_benchmark_stall_hard_stops(repo, monkeypatch, tmp_path):
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-bench"), t0)
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
-        action = supervisor.supervise_run(repo, repo.get_run("run-bench"), t0 + supervisor._STALL_SECONDS + 1)
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
+        action = supervisor.supervise_run(repo, repo.get_run("run-bench"), t0 + recovery._STALL_SECONDS + 1)
     assert action["action"] == "paused" and stop.called and not rr.called
     end.assert_called_once()
     assert end.call_args.args[1:3] == ("stopped", "stalled_no_output")
@@ -933,8 +849,8 @@ def test_stall_pause_clears_output_tracker_so_resume_rearms(repo, monkeypatch, t
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}), \
          patch.object(orchestrator, "resume_run"):
         supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0)
-        _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)
-        supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0 + supervisor._STALL_SECONDS + 1)
+        _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
+        supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0 + recovery._STALL_SECONDS + 1)
     state = supervisor._load_state(repo, "run-stall-rearm")
     assert "last_output_ts" not in state and "last_output_sig" not in state
 
@@ -949,7 +865,7 @@ def test_unanswered_stall_hir_is_hardstopped_after_grace(repo, monkeypatch, tmp_
     doc["intervention"] = {"code": supervisor.HIR_STALLED_DEPTH, "options": supervisor._STALL_HIR_OPTIONS}
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     now = time.time()
-    supervisor._save_state(repo, "run-unanswered", {"stall_hir_ts": now - supervisor._STALL_HIR_GRACE - 1})
+    supervisor._save_state(repo, "run-unanswered", {"stall_hir_ts": now - recovery._STALL_HIR_GRACE - 1})
     with patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-unanswered"), now)
     assert action["action"] == "hardstopped_unanswered"
@@ -981,7 +897,7 @@ def test_non_stall_intervention_is_left_alone(repo, monkeypatch, tmp_path):
     doc["intervention"] = {"code": "HIR_SCOPE_ADDITION"}
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     now = time.time()
-    supervisor._save_state(repo, "run-scope", {"stall_hir_ts": now - supervisor._STALL_HIR_GRACE - 1})
+    supervisor._save_state(repo, "run-scope", {"stall_hir_ts": now - recovery._STALL_HIR_GRACE - 1})
     with patch.object(orchestrator, "_end_run") as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-scope"), now)
     assert action is None and not end.called
@@ -998,9 +914,9 @@ def test_stall_not_triggered_before_threshold(repo, tmp_path):
          patch.object(orchestrator, "_end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-stall-early"), t0)
-        _bump_heartbeat(wd, seq=50, ts=t0 + supervisor._STALL_SECONDS - 100)
+        _bump_heartbeat(wd, seq=50, ts=t0 + recovery._STALL_SECONDS - 100)
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-stall-early"), t0 + supervisor._STALL_SECONDS - 100)
+            repo, repo.get_run("run-stall-early"), t0 + recovery._STALL_SECONDS - 100)
     assert action is None and not end.called and not rr.called
 
 
@@ -1016,9 +932,9 @@ def test_new_output_resets_the_stall_timer(repo, tmp_path):
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-productive"), t0)
         _seed_output(wd, findings=6, cells=12)                 # new finding + cells since last tick
-        _bump_heartbeat(wd, seq=40, ts=t0 + supervisor._STALL_SECONDS + 5000)   # still churning, but producing
+        _bump_heartbeat(wd, seq=40, ts=t0 + recovery._STALL_SECONDS + 5000)   # still churning, but producing
         action = supervisor.supervise_run(
-            repo, repo.get_run("run-productive"), t0 + supervisor._STALL_SECONDS + 5000)
+            repo, repo.get_run("run-productive"), t0 + recovery._STALL_SECONDS + 5000)
     assert action is None and not end.called and not rr.called
 
 
@@ -1036,7 +952,7 @@ def test_stall_ignored_while_a_tool_is_in_flight(repo, tmp_path):
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0)
         # in_flight_age kept under the WEDGE/MAX_TOOL ceiling so it classifies WORKING
-        action = supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0 + supervisor._STALL_SECONDS + 1)
+        action = supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0 + recovery._STALL_SECONDS + 1)
     assert action is None and not end.called and not rr.called
 
 
@@ -1049,5 +965,5 @@ def test_stall_not_triggered_when_no_output_yet(repo, tmp_path):
          patch.object(orchestrator, "_end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-recon"), t0)
-        action = supervisor.supervise_run(repo, repo.get_run("run-recon"), t0 + supervisor._STALL_SECONDS + 1)
+        action = supervisor.supervise_run(repo, repo.get_run("run-recon"), t0 + recovery._STALL_SECONDS + 1)
     assert action is None and not end.called and not rr.called

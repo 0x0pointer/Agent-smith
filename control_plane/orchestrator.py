@@ -14,7 +14,7 @@ from pathlib import Path
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-from control_plane import launch, processes, run_record, tooling, worker
+from control_plane import launch, processes, recovery, run_record, tooling, worker
 from core import dashboard_auth
 from core import db as _db
 from core import paths as _paths
@@ -353,17 +353,30 @@ def _start_lock(run_id: str) -> threading.RLock:
         return _START_LOCKS.setdefault(run_id, threading.RLock())
 
 
-def resume_run(run_id: str, prompt: str | None = None) -> dict:
+def resume_run(run_id: str, prompt: str | None = None, *, by_operator: bool = True) -> dict:
     """Start the run's agent again after it went idle.
 
     No-op when the worker is still running (a second agent on the same run would
-    double-write its state) or when the run has ended.
+    double-write its state) or when the run has ended. The run gets a fresh recovery
+    budget, except when ``by_operator`` is False: the supervisor's own recoveries must
+    not refill the budget they are spending.
     """
     with _start_lock(run_id):
-        return _resume_run(run_id, prompt)
+        return _resume_run(run_id, prompt, by_operator)
 
 
-def _resume_run(run_id: str, prompt: str | None) -> dict:
+def _reset_recovery_budget(run_id: str) -> None:
+    try:
+        repo = _db.get_repository()
+        state = repo.load_snapshot(run_id, recovery.SNAPSHOT) or {}
+        fresh = recovery.fresh_budget(state)
+        if fresh != state:
+            repo.save_snapshot(run_id, recovery.SNAPSHOT, fresh)
+    except Exception:
+        _LOG.debug("resume: could not reset the recovery budget of %s", run_id, exc_info=True)
+
+
+def _resume_run(run_id: str, prompt: str | None, by_operator: bool) -> dict:
     row = _stored_run(run_id)
     # From here on use the id as STORED for this run, never the caller's string.
     run_id = str(row["run_id"])
@@ -381,16 +394,8 @@ def _resume_run(run_id: str, prompt: str | None) -> dict:
     run_record.set_worker_pid(run_id, pid)
     if resumable_terminal:
         run_record.revive(run_id)
-    # An operator resume is a clean slate: clear the supervisor's recovery-cap
-    # counters so a run that exhausted its auto-recovery budget (restarts /
-    # total_restarts) isn't re-capped on the very next supervisor tick. Without
-    # this, Resume spawns a worker that the supervisor immediately stops again
-    # with 'supervisor_recovery_cap', and the run can never be picked back up.
-    try:
-        from control_plane import supervisor as _supervisor
-        _supervisor.reset_recovery_state(_db.get_repository(), run_id)
-    except Exception:
-        _LOG.debug("resume: could not reset supervisor recovery state for %s", run_id, exc_info=True)
+    if by_operator:
+        _reset_recovery_budget(run_id)
     return {"run_id": run_id, "resumed": True, "pid": pid}
 
 

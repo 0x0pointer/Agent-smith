@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import subprocess
-from control_plane import launch, processes, tooling, worker
+from control_plane import launch, processes, recovery, tooling, worker
 from control_plane import orchestrator
 from core.api_server import app
 from core import dashboard_auth
@@ -352,7 +352,6 @@ def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
     supervisor restart counters hit the lifetime ceiling would otherwise be
     re-capped on the next tick (Resume spawns a worker, the supervisor instantly
     re-stops it with supervisor_recovery_cap), so it could never be picked up."""
-    import control_plane.supervisor as supervisor
     from core import db as _db
 
     _configure_db(monkeypatch, tmp_path)
@@ -369,7 +368,7 @@ def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
 
     repo = _db.get_repository()
     # Simulate a run that exhausted its recovery budget before the operator paused it.
-    repo.save_snapshot(run_id, supervisor._SUP_SNAPSHOT, {
+    repo.save_snapshot(run_id, recovery.SNAPSHOT, {
         "restarts": 12, "total_restarts": 12,
         "last_action": "supervisor_recovery_cap", "last_restart_ts": 123.0,
         "last_progress_ts": 123.0,   # a non-reset key — must survive
@@ -382,25 +381,12 @@ def test_resume_run_clears_the_supervisor_recovery_cap(monkeypatch, tmp_path):
         res = orchestrator.resume_run(run_id)
     assert res["resumed"] is True
 
-    st = repo.load_snapshot(run_id, supervisor._SUP_SNAPSHOT) or {}
+    st = repo.load_snapshot(run_id, recovery.SNAPSHOT) or {}
     # Cap counters + markers cleared → fresh budget.
     for gone in ("restarts", "total_restarts", "last_action", "last_restart_ts"):
         assert gone not in st, f"{gone} should have been cleared on resume"
     # Progress baseline is left intact (not a recovery counter).
     assert st.get("last_progress_ts") == 123.0
-
-
-def test_reset_recovery_state_is_a_noop_when_there_is_nothing_to_clear(monkeypatch, tmp_path):
-    import control_plane.supervisor as supervisor
-    from core import db as _db
-
-    _configure_db(monkeypatch, tmp_path)
-    repo = _db.get_repository()
-    # No supervisor snapshot at all, and one with only non-recovery keys.
-    assert supervisor.reset_recovery_state(repo, "run-absent") is False
-    repo.save_snapshot("run-x", supervisor._SUP_SNAPSHOT, {"last_progress_ts": 1.0})
-    assert supervisor.reset_recovery_state(repo, "run-x") is False
-    assert (repo.load_snapshot("run-x", supervisor._SUP_SNAPSHOT) or {}).get("last_progress_ts") == 1.0
 
 
 def test_start_control_plane_starts_services_and_returns_operator_token(monkeypatch):
