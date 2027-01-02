@@ -38,6 +38,9 @@ The implementation is split across focused submodules; import from
   classify     path normalization + endpoint type classification
   validation   integrity / artifact / auth / finding-link gates
   operations   add_endpoint, update_cell, bulk_update, queries, reset
+  payloads     where an injection payload goes and which one fits the stack
+  sweep        the oracle that judges one probe response (pure)
+  sweep_run    one server-side sweep: selection, retry, closure, behind a probe port
 
 The mutable config below (COVERAGE_FILE, _ARTIFACTS_DIR, _lock) lives here,
 in the package namespace, so it stays patchable as ``core.coverage.NAME``.

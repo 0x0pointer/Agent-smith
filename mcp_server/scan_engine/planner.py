@@ -7,10 +7,11 @@ Also detects drift: duplicate tests, phase-inappropriate tools, skipped coverage
 """
 from __future__ import annotations
 
+import json
 import re
 
 from core import session as scan_session
-from core.coverage import get_matrix, select_next_batch
+from core.coverage import get_matrix, payloads, select_next_batch
 from core.coverage.health import CLOSED
 from core.prompt_fence import fence as _fence
 
@@ -362,57 +363,8 @@ def _add_testing_actions(required: list[str], recommended: list[str], target: st
     )
 
 
-def _resolve_url(target: str, path: str, param: str, param_type: str, payload: str) -> str:
-    """Build the test URL, handling path vs query params correctly."""
-    import re
-    if param_type == "path":
-        # Replace {id} or {param_name} in path with payload
-        resolved = re.sub(r'\{[^}]+\}', payload, path, count=1)
-        return f"{target}{resolved}"
-    if param == "_endpoint":
-        # Endpoint-level test (no specific param) — just use the URL
-        return f"{target}{path}"
-    # Query param
-    return f"{target}{path}?{param}={payload}"
-
-
-# CH-1: route the probe payload by the fingerprint already in known_assets, so a
-# real probe fires for the detected stack instead of a generic {{7*7}} a non-Jinja
-# engine ignores. The single most valuable chaining signal (tech) was inert before.
-# Default SSTI arithmetic probe for Jinja-family engines (evaluates to 49).
-_JINJA_SSTI_PROBE = "{{7*7}}"
-_SSTI_BY_TECH: list[tuple[tuple[str, ...], str]] = [
-    (("freemarker",), "${7*7}"),
-    (("velocity",), "#set($x=7*7)${x}"),
-    (("thymeleaf", "spring"), "${7*7}"),
-    (("erb", "rails", "ruby", "puma", "passenger"), "<%= 7*7 %>"),
-    (("smarty",), "{7*7}"),
-    (("jinja", "flask", "werkzeug", "django", "twig", "symfony",
-      "nunjucks", "handlebars", "express", "node"), _JINJA_SSTI_PROBE),
-]
-_WINDOWS_TECH = ("iis", "asp.net", "microsoft-httpapi", "kestrel", "windows")
-
-
-def _known_techs() -> str:
-    ka = (scan_session.get() or {}).get("known_assets") or {}
-    return " ".join(str(t) for t in (ka.get("technologies") or [])).lower()
-
-
-def _routed_payload(inj: str, default: str, techs: str) -> str:
-    """Tech-specific payload for ssti/cmdi/traversal; ``default`` otherwise."""
-    if not techs:
-        return default
-    is_win = any(t in techs for t in _WINDOWS_TECH)
-    if inj == "ssti":
-        for needles, pl in _SSTI_BY_TECH:
-            if any(n in techs for n in needles):
-                return pl
-        return default
-    if inj == "cmdi":
-        return "& whoami" if is_win else default
-    if inj == "traversal":
-        return r"..\..\..\windows\win.ini" if is_win else default
-    return default
+def _known_technologies() -> list:
+    return ((scan_session.get() or {}).get("known_assets") or {}).get("technologies") or []
 
 
 def _injection_command_with_payload(inj: str, target: str, path: str, method: str, param: str, param_type: str) -> str | None:
@@ -421,65 +373,16 @@ def _injection_command_with_payload(inj: str, target: str, path: str, method: st
     Returns None when the injection type is not handled here.
     """
     if inj == "sqli":
-        if param_type == "path":
-            test_url = _resolve_url(target, path, param, param_type, "1*")
-            return f"kali(command=\"sqlmap -u '{test_url}' --batch --level=2\")"
-        return f"kali(command=\"sqlmap -u '{_resolve_url(target, path, param, param_type, 'test')}' --batch --level=2\")"
-    payloads = {
-        "xss": "<script>alert(1)</script>",
-        "ssti": _JINJA_SSTI_PROBE,
-        "cmdi": ";id",
-        "ssrf": "http://127.0.0.1:80",
-        "traversal": "....//....//etc/passwd",
-    }
-    _techs = _known_techs()
-    for _inj in ("ssti", "cmdi", "traversal"):
-        payloads[_inj] = _routed_payload(_inj, payloads[_inj], _techs)
-    if inj in payloads:
-        test_url = _resolve_url(target, path, param, param_type, payloads[inj])
+        return f"kali(command={json.dumps(payloads.sqlmap_command(target, path, param, param_type))})"
+    by_type = {**payloads.payloads_for(_known_technologies()), "ssrf": "http://127.0.0.1:80"}
+    if inj in by_type:
+        test_url = payloads.resolve_url(target, path, param, param_type, by_type[inj])
         return f"http(action='request', url='{test_url}', method='{method}')"
     if inj == "idor":
-        test_url = _resolve_url(target, path, param, param_type, "1")
-        test_url2 = _resolve_url(target, path, param, param_type, "2")
+        test_url = payloads.resolve_url(target, path, param, param_type, "1")
+        test_url2 = payloads.resolve_url(target, path, param, param_type, "2")
         return f"http(action='request', url='{test_url}', method='{method}') then compare with url='{test_url2}'"
     return None
-
-
-def build_probe(inj: str, target: str, path: str, method: str, param: str,
-                param_type: str = "query", operands: tuple[int, int] | None = None) -> dict | None:
-    """Structured probe for the server-side sweep (SM-5). Unlike
-    _concrete_test_command (a human-readable string), this returns the params the
-    sweep executes directly. ``None`` when the type isn't server-side sweepable.
-
-      {"kind": "http", "url", "method", "payload", "expected"}  # inject, read response
-      {"kind": "kali", "cmd", "payload": ""}                     # sqlmap runs its oracle
-
-    ``operands=(a, b)`` crafts an SSTI arithmetic probe for a*b (default 7*7) and
-    sets ``expected`` to the product — the sweep runs two with distinct operands
-    so the oracle can require the output to TRACK them (phantom-resistant).
-    """
-    techs = _known_techs()
-    if inj == "sqli":
-        seed = "1*" if param_type == "path" else "test"
-        url = _resolve_url(target, path, param, param_type, seed)
-        return {"kind": "kali", "payload": "",
-                "cmd": f"sqlmap -u '{url}' --batch --level=2"}
-    http_payloads = {
-        "xss": "<script>alert(1)</script>",
-        "ssti": _routed_payload("ssti", _JINJA_SSTI_PROBE, techs),
-        "cmdi": _routed_payload("cmdi", ";id", techs),
-        "traversal": _routed_payload("traversal", "....//....//etc/passwd", techs),
-    }
-    if inj in http_payloads:
-        payload = http_payloads[inj]
-        expected = None
-        if inj == "ssti":
-            a, b = operands or (7, 7)
-            payload = payload.replace("7*7", f"{a}*{b}")
-            expected = str(a * b)
-        return {"kind": "http", "method": method, "payload": payload, "expected": expected,
-                "url": _resolve_url(target, path, param, param_type, payload)}
-    return None  # ssrf/xxe/nosqli/idor/… need OOB / diffing / judgment — not swept
 
 
 def _injection_command_endpoint_level(inj: str, url: str) -> str | None:

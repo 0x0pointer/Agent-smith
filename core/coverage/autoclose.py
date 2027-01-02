@@ -208,3 +208,20 @@ def plan_structural_na_closures(
             upd["artifact_id"] = artifact_id
         closures.append(upd)
     return closures
+
+
+async def close_structural_na(technologies, artifact_id: str = "") -> dict:
+    """Plan WS-A1 — close the pending injection cells whose CLASS the confirmed tech stack rules
+    out app-wide (SQL-only datastore → NoSQLi inapplicable; non-JS runtime → prototype pollution
+    unreachable) as not_applicable WITH A FACT BASIS, through bulk_update's honesty gates.
+
+    Returns ``{applied, planned, ruled_out}``; a no-op when the stack is unknown. Fail-soft."""
+    import core.coverage as _cov
+    from core import taxonomy
+    try:
+        ruled_out = taxonomy.stack_ruled_out_types(technologies or [])
+        closures = plan_structural_na_closures(_cov.get_matrix().get("matrix", []), ruled_out, artifact_id)
+        applied = (await _cov.bulk_update(closures, origin="system")).get("updated", 0) if closures else 0
+        return {"applied": applied, "planned": len(closures), "ruled_out": ruled_out}
+    except Exception:
+        return {"applied": 0, "planned": 0, "ruled_out": {}}

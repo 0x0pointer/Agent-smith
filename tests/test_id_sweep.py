@@ -79,7 +79,7 @@ def _patch(monkeypatch):
 
 
 async def test_orchestration_surfaces_idor(_patch, monkeypatch):
-    from mcp_server.report_tools import coverage
+    from mcp_server.report_tools import sweeps
     ht, id_of = _patch
 
     async def fake(url, method="GET", headers=None, body=None, timeout=20):
@@ -88,13 +88,13 @@ async def test_orchestration_surfaces_idor(_patch, monkeypatch):
         return {"status": 200, "headers": {}, "body": f"receipt for order {i}"}
     monkeypatch.setattr(ht, "http_probe", fake)
 
-    out = await coverage._do_coverage_id_sweep(
+    out = await sweeps._do_coverage_id_sweep(
         {"url": "http://t/order/{}/receipt", "baseline": 300100, "window": 5}, None)
     assert "candidate" in out.lower() and "id=" in out
 
 
 async def test_orchestration_secured_endpoint_is_clean(_patch, monkeypatch):
-    from mcp_server.report_tools import coverage
+    from mcp_server.report_tools import sweeps
     ht, id_of = _patch
 
     async def fake(url, method="GET", headers=None, body=None, timeout=20):
@@ -103,12 +103,12 @@ async def test_orchestration_secured_endpoint_is_clean(_patch, monkeypatch):
                 else {"status": 403, "headers": {}, "body": "forbidden"})
     monkeypatch.setattr(ht, "http_probe", fake)
 
-    out = await coverage._do_coverage_id_sweep(
+    out = await sweeps._do_coverage_id_sweep(
         {"url": "http://t/order/{}/receipt", "baseline": 300100, "window": 5}, None)
     assert "No broken-object-authorization candidate" in out
 
 
 async def test_orchestration_requires_baseline():
-    from mcp_server.report_tools import coverage
-    out = await coverage._do_coverage_id_sweep({"url": "http://t/order/{}/x"}, None)
+    from mcp_server.report_tools import sweeps
+    out = await sweeps._do_coverage_id_sweep({"url": "http://t/order/{}/x"}, None)
     assert "baseline" in out.lower()

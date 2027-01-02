@@ -21,28 +21,30 @@ class TestContextOverhead:
 
 # ── CH-1: tech-routed payloads ──────────────────────────────────────────────────
 class TestTechRouting:
-    def _techs(self, *names):
-        scan_session._current = {"status": "running",
-                                 "known_assets": {"technologies": list(names)}}
-        return planner._known_techs()
+    def _hint(self, inj, *techs):
+        """The command the planner tells the model to run on this stack."""
+        scan_session._current = {"status": "running", "known_assets": {"technologies": list(techs)}}
+        try:
+            return planner._concrete_test_command(inj, "http://t", "/x", "GET", "q")
+        finally:
+            scan_session._current = None
 
     def test_freemarker_ssti(self):
-        assert planner._routed_payload("ssti", "{{7*7}}", self._techs("Freemarker")) == "${7*7}"
+        assert "${7*7}" in self._hint("ssti", "Freemarker")
 
     def test_rails_ssti(self):
-        assert planner._routed_payload("ssti", "{{7*7}}", self._techs("Ruby on Rails")) == "<%= 7*7 %>"
+        assert "<%= 7*7 %>" in self._hint("ssti", "Ruby on Rails")
 
     def test_jinja_ssti(self):
-        assert planner._routed_payload("ssti", "{{7*7}}", self._techs("Flask", "Werkzeug")) == "{{7*7}}"
+        assert "{{7*7}}" in self._hint("ssti", "Flask", "Werkzeug")
 
     def test_windows_cmdi_and_traversal(self):
-        t = self._techs("Microsoft-IIS/10", "ASP.NET")
-        assert planner._routed_payload("cmdi", ";id", t) == "& whoami"
-        assert "win.ini" in planner._routed_payload("traversal", "....//....//etc/passwd", t)
+        assert "& whoami" in self._hint("cmdi", "Microsoft-IIS/10", "ASP.NET")
+        assert "win.ini" in self._hint("traversal", "Microsoft-IIS/10", "ASP.NET")
 
     def test_unknown_tech_keeps_default(self):
-        assert planner._routed_payload("ssti", "{{7*7}}", "") == "{{7*7}}"
-        assert planner._routed_payload("cmdi", ";id", self._techs("nginx")) == ";id"
+        assert "{{7*7}}" in self._hint("ssti")
+        assert ";id" in self._hint("cmdi", "nginx")
 
 
 # ── CH-3: CVE → analyze-cve / metasploit gate ───────────────────────────────────

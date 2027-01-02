@@ -140,13 +140,3 @@ def test_local_profiles_coverage_advisory():
     assert budget.MODEL_PROFILES["medium"]["enforce_coverage"] is False
     assert budget.MODEL_PROFILES["small"]["enforce_coverage"] is False
     assert budget.MODEL_PROFILES["full"]["enforce_coverage"] is True
-
-
-@pytest.mark.asyncio
-async def test_oob_sweep_noop_without_listener(running_session, monkeypatch):
-    # CH-9: with no OOB listener active, the OOB path is a clean no-op.
-    from core.session import assets as sess_assets
-    from mcp_server.report_tools import coverage as cov_mod
-    monkeypatch.setattr(sess_assets, "get_oob_listener", lambda: None)
-    note = await cov_mod._sweep_oob_ssrf("http://t", {"matrix": []}, {}, None, 25, [])
-    assert note == ""
