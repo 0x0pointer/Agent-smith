@@ -204,7 +204,6 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"error": "forbidden"}, status_code=403)
     # CWE-117 / Sonar S5145: neutralize the path param before it feeds logs / the run store.
     run_id = _run_context.sanitize_run_id(run_id)
-    from core.session.intervention import resolve_on
     from core.steering import RESUME_REQUIRED, steering_queue
 
     try:
@@ -217,7 +216,7 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"ok": False, "error": "choice or message required"}, status_code=400)
 
     try:
-        doc, path = run_record.load(run_id)
+        doc, _ = run_record.load(run_id)
     except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     if not doc:
@@ -231,10 +230,8 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
     terminal_choice = choice_u in _TERMINAL_CHOICES
     already_terminal = run_record.is_ended(doc)
     signoff = terminal_choice and operator_signoff(pending_code, choice)
-    resolve_on(doc, choice, message, resume=not terminal_choice)
-    if signoff and not already_terminal:
-        doc["quality_gate"] = FINALIZE_SIGNOFF[0]      # C3c: a passed, operator-signed-off end
-    run_record.write(run_id, doc, path)
+    run_record.answer_intervention(run_id, choice, message, resume=not terminal_choice,
+                                   quality_gate=FINALIZE_SIGNOFF[0] if signoff else "")   # C3c
 
     human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
@@ -243,7 +240,7 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         reason = ("operator_abort" if aborted else
                   FINALIZE_SIGNOFF[1] if signoff else "operator_accept_partial")
         try:
-            orchestrator._end_run(run_id, "stopped" if aborted else "complete", reason)
+            orchestrator.end_run(run_id, "stopped" if aborted else "complete", reason)
         except Exception as exc:
             return _service_unavailable("intervention_terminal", exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc)))
         return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
@@ -320,11 +317,13 @@ async def api_stop_run(run_id: str, request: Request) -> JSONResponse:
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
         result = orchestrator.stop_run(run_id)
+    except KeyError:
+        return JSONResponse({"error": "run not found"}, status_code=404)
     except RuntimeError as exc:
         return _service_unavailable("stop", exc)
     # Cleanup failures carry process/docker error text: report only that cleanup
     # was incomplete (the details are in the server log).
-    body = {"run_id": str(result.get("run_id") or ""), "status": "stopped"}
+    body = {"run_id": str(result.get("run_id") or ""), "status": str(result.get("status") or "stopped")}
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
     return JSONResponse(body)

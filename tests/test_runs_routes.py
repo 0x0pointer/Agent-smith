@@ -448,7 +448,7 @@ def test_run_token_triage_start_and_cancel_update_only_authenticated_run(monkeyp
     assert started.status_code == 200
     assert started.json()["status"] == "triaging"
     assert cancelled.status_code == 200
-    assert run_a_session["triage_requested"] is False
+    assert not run_a_session.get("triage_requested")
     assert "triage_requested" not in run_b_session
     assert run_a_steering["directives"][0]["status"] == "acknowledged"
     assert run_b_steering is None
@@ -930,7 +930,7 @@ def test_run_intervention_respond_terminal_ends_the_run(monkeypatch, tmp_path):
     _setup_run_with_session(monkeypatch, tmp_path, "run-hir4", dict(_HIR_DOC))
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._end_run", return_value={"status": "stopped"}) as end:
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "stopped"}) as end:
         r = client.post("/api/runs/run-hir4/intervention/respond",
                         json={"choice": "ABORT"}, headers=_headers(token))
     assert r.status_code == 200 and r.json()["completed"] is True
@@ -943,7 +943,7 @@ def test_run_intervention_respond_colon_accept_partial_is_terminal(monkeypatch, 
     _setup_run_with_session(monkeypatch, tmp_path, "run-hir-c3b", dict(_HIR_DOC))
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._end_run", return_value={"status": "complete"}) as end:
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "complete"}) as end:
         r = client.post("/api/runs/run-hir-c3b/intervention/respond",
                         json={"choice": "ACCEPT_PARTIAL:"}, headers=_headers(token))
     assert r.json()["completed"] is True
@@ -962,7 +962,7 @@ def test_run_intervention_respond_signoff_complete_label(monkeypatch, tmp_path):
         json.dumps(_SIGNOFF_DOC)))
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._end_run", return_value={"status": "complete"}) as end:
+    with patch("control_plane.orchestrator.end_run", return_value={"status": "complete"}) as end:
         r = client.post(f"/api/runs/{run_id}/intervention/respond",
                         json={"choice": "COMPLETE"}, headers=_headers(token))
     assert r.json()["completed"] is True

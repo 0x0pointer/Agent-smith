@@ -12,9 +12,19 @@ from __future__ import annotations
 
 import logging
 
+import core.api_server as _api
+
 # Logger name pinned to the historical single-module name so log records are
 # identical after the split (submodule __name__ would drift them otherwise).
 _log = logging.getLogger("core.api_server.smith")
+
+
+def local_scan() -> dict:
+    """The session document of the scan this dashboard process watches itself (repo root), or {}.
+    Control-plane runs are read through control_plane.run_record."""
+    doc = _api._read_json(_api._SESSION_FILE)
+    return doc if isinstance(doc, dict) else {}
+
 
 # No scan activity for this long → Smith is considered stopped/hung.
 # History: 60s → 300s (Qwen3.6-A3B thinking-mode runs 2–3 min between tool

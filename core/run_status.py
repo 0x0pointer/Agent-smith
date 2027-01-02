@@ -11,3 +11,13 @@ FINISHED = frozenset({"complete", "incomplete_with_unresolved_blockers", "limit_
 # The operator ended it early; it can be picked back up.
 RESUMABLE = frozenset({"stopped"})
 ENDED = FINISHED | RESUMABLE | {"failed"}
+
+# Other spellings that old rows and sessions carry.
+_SPELLINGS = {"completed": "complete", "ended": "complete", "done": "complete",
+              "error": "failed", "errored": "failed", "canceled": "failed", "cancelled": "failed"}
+
+
+def normalize(status: object) -> str:
+    """A stored status in this module's vocabulary."""
+    value = str(status or "").strip().lower()
+    return _SPELLINGS.get(value, value)

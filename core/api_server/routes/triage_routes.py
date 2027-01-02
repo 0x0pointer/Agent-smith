@@ -20,19 +20,17 @@ _TRIAGE_CANCELLED_REASON = "triage cancelled by operator"
 
 
 def _load_run_session(run_id: str):
-    """(doc, path, error) for a run via the run record. ``error`` is a
-    JSONResponse (doc/path None) when the DB is down or the run_id fails the workdir
-    containment check."""
+    """(doc, error) for a run via the run record. ``error`` is a JSONResponse when the DB is down or
+    the run_id fails the workdir containment check."""
     from control_plane import run_record
     from core import db as _db
 
     if _db.get_repository() is None:
-        return None, None, JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
+        return {}, JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
     try:
-        doc, path = run_record.load(run_id)
+        return run_record.load(run_id)[0], None
     except run_record.UnsafeRunPath:
-        return None, None, JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
-    return doc, path, None
+        return {}, JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
 
 
 def _terminal_scan(sess: dict) -> bool:
@@ -107,7 +105,7 @@ def _run_scoped_triage(run_id: str) -> JSONResponse:
 
     # The worker's terminal-scan gate reads triage_requested from its WORKDIR
     # session.json, so the flag must land there (plus the runs row + snapshot).
-    sess, path, error = _load_run_session(run_id)
+    sess, error = _load_run_session(run_id)
     if error is not None:
         return error
     pending = _pending_triage_findings(_db.load_snapshot("findings", run_id=run_id) or {"findings": []})
@@ -119,8 +117,7 @@ def _run_scoped_triage(run_id: str) -> JSONResponse:
         # No agent is there to run the pass and none may be started on it as it stands.
         return JSONResponse({"ok": False, "error": "this scan is stopped; resume it to triage its findings"},
                             status_code=409)
-    sess["triage_requested"] = True
-    run_record.write(run_id, sess, path)
+    run_record.set_triage(run_id, True)
     _enqueue_triage_directive(pending, terminal=_terminal_scan(sess), run_id=run_id)
     try:
         woken = orchestrator.wake_for_triage(run_id)
@@ -164,12 +161,10 @@ async def _single_run_triage() -> JSONResponse:
 def _run_scoped_triage_cancel(run_id: str) -> JSONResponse:
     from control_plane import run_record
 
-    sess, path, error = _load_run_session(run_id)
+    sess, error = _load_run_session(run_id)
     if error is not None:
         return error
-    sess = sess or {"run_id": run_id}
-    sess["triage_requested"] = False
-    run_record.write(run_id, sess, path)
+    run_record.set_triage(run_id, False)
     removed = 0
     try:
         removed = _cancel_triage_directives(run_id)
@@ -206,6 +201,8 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
             result = await asyncio.to_thread(orchestrator.complete_run, run_id, notes)
         else:
             result = await asyncio.to_thread(orchestrator.stop_run, run_id)
+    except KeyError:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
     except RuntimeError:
         _log.exception("ending run failed")
         return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)
@@ -382,6 +379,8 @@ async def _pause_platform_run(run_id: str) -> JSONResponse:
 
     try:
         result = await asyncio.to_thread(orchestrator.pause_run, run_id)
+    except KeyError:
+        return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
     except RuntimeError:
         _log.exception("pausing run failed")
         return JSONResponse({"ok": False, "error": _ERR_DB_UNAVAILABLE}, status_code=503)

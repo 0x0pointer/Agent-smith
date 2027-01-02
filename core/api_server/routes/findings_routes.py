@@ -39,16 +39,6 @@ def _scoped_data(request: Request, kind: str, path):
     return _api._read_json(path)
 
 
-def _clear_triage_fields(data: dict) -> None:
-    for key in (
-        "triage_requested",
-        "triage_requested_at",
-        "triage_progress_at",
-        "triage_pending_last",
-    ):
-        data.pop(key, None)
-
-
 def _cancel_triage_directive(run_id: str | None = None) -> None:
     try:
         from core.steering import steering_queue
@@ -60,27 +50,11 @@ def _cancel_triage_directive(run_id: str | None = None) -> None:
         pass
 
 
-def _persist_run_triage(run_id: str, mutate) -> None:
-    """Apply ``mutate`` to the run's session doc and write it to ALL its stores.
-
-    The worker owns ``<workdir>/session.json`` and flushes it back over the DB, so a
-    triage-field change made only to the snapshot + runs row would be undone on the
-    worker's next write (it would keep ``triage_requested=True`` forever). Route it
-    through the run record instead."""
-    from control_plane import run_record
-
-    try:
-        doc, path = run_record.load(run_id)
-    except run_record.UnsafeRunPath:
-        _log.warning("triage refresh: unsafe run path for %r; not persisted", run_id)
-        return
-    mutate(doc)
-    run_record.write(run_id, doc, path)
-
-
 def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     import time
+    from control_plane import run_record
     from core import db as _db
+    from core.session.lifecycle import mark_triage
     from core.adjunction import TRIAGE_SEVERITIES, pending_findings
 
     repo = _db.get_repository()
@@ -94,16 +68,13 @@ def _refresh_run_triage_session(data: dict, run_id: str) -> dict:
     pending = pending_findings(findings_data, severities=TRIAGE_SEVERITIES)
     data["pending_adjudication"] = len(pending)
     if not pending:
-        _clear_triage_fields(data)
-        _persist_run_triage(run_id, _clear_triage_fields)
+        mark_triage(data, False)
+        run_record.set_triage(run_id, False)
         _cancel_triage_directive(run_id)
         return data
 
-    last = data.get("triage_pending_last")
-    if last is None or len(pending) < last:
-        progress = {"triage_pending_last": len(pending), "triage_progress_at": time.time()}
-        data.update(progress)
-        _persist_run_triage(run_id, lambda doc: doc.update(progress))
+    stored = run_record.note_triage(run_id, len(pending))
+    data.update({k: stored[k] for k in ("triage_pending_last", "triage_progress_at") if k in stored})
     progressed_at = data.get("triage_progress_at") or data.get("triage_requested_at")
     if progressed_at:
         data["triage_idle_s"] = int(time.time() - progressed_at)

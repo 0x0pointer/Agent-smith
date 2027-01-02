@@ -325,10 +325,15 @@ def _validate_operator_gated(payload: object) -> bool:
 def run_agent_state(run_id: str) -> dict:
     """Is this run's agent working, or is the run idle (open, nothing running)?"""
     row = _stored_run(run_id)
-    alive = worker.alive(run_id)
-    active = str(row.get("status") or "") in ACTIVE
-    return {"run_id": run_id, "alive": alive, "idle": active and not alive,
+    return {"run_id": run_id, "alive": worker.alive(run_id), "idle": _is_idle(row),
             "status": row.get("status"), "idle_since": row.get("updated_at")}
+
+
+def _is_idle(row: dict) -> bool:
+    """Open, but its agent is gone: it waits for the operator. Derived on read, never stored. A run
+    that is still starting has no agent yet and is not idle."""
+    status = str(row.get("status") or "")
+    return status in ACTIVE and status != "starting" and not worker.alive(str(row.get("run_id")))
 
 
 def _stored_run(run_id: str) -> dict:
@@ -688,24 +693,22 @@ def create_run(payload: object) -> dict:
         occ_id = payload.get("scheduled_occurrence_id")
         if occ_id is not None:
             session_doc["scheduled_occurrence_id"] = occ_id
-    repo.save_snapshot(run_id, "session", session_doc)
+    run_record.seed(run_id, session_doc)
     try:
         spec = launch.LaunchSpec(target, depth, scope or [target], out_of_scope, client=client, model=model,
                                  source=source, scan_mode=scan_mode, extras=extras)
         worker_pid = worker.start(run_id, workdir, spec, spec.record(workdir))
         session_doc["worker_pid"] = worker_pid
-        run_record.mirror(run_id, session_doc, workdir)
+        run_record.opened(run_id, session_doc, workdir)
     except Exception:
-        session_doc["status"] = "failed"
-        run_record.mirror(run_id, session_doc, workdir)
+        run_record.end(run_id, "failed", "start_failed")
         tooling.stop(run_id)
         shutil.rmtree(workdir, ignore_errors=True)
         raise
     problem = worker.startup_problem(run_id, worker_pid, workdir, client)
     if problem:
         # Keep the workdir: its worker.log is the evidence of what went wrong.
-        session_doc["status"] = "failed"
-        run_record.mirror(run_id, session_doc, workdir)
+        run_record.end(run_id, "failed", "start_failed")
         tooling.stop(run_id)
         raise worker.WorkerStartError(problem)
     return {
@@ -718,18 +721,6 @@ def create_run(payload: object) -> dict:
 
 def list_runs() -> list[dict]:
     rows = _db.list_runs()
-    repo = _db.get_repository()
-
-    def _status(row: dict) -> str:
-        # An open run whose agent has stopped is shown as "idle": it waits for the
-        # operator (an instruction or Resume). Derived on read, never written — the
-        # run's own tool server owns the stored status.
-        status = str(row.get("status") or "")
-        if repo is not None and status in ACTIVE and status != "starting":
-            if not worker.alive(str(row.get("run_id"))):
-                return "idle"
-        return status
-
     def _agent(row: dict) -> dict:
         try:
             return json.loads(row.get("payload_json") or "{}")
@@ -740,7 +731,7 @@ def list_runs() -> list[dict]:
         {
             "run_id": row.get("run_id"),
             "target": row.get("target"),
-            "status": _status(row),
+            "status": "idle" if _is_idle(row) else str(row.get("status") or ""),
             "depth": row.get("depth"),
             "workdir": row.get("workdir"),
             "created_at": row.get("created_at"),
@@ -769,7 +760,7 @@ def mint_existing_run_token(run_id: str) -> dict:
 
 def stop_run(run_id: str) -> dict:
     """End the run now: stop its agent and tooling and mark it stopped."""
-    return _end_run(run_id, "stopped", "operator_stop")
+    return end_run(run_id, "stopped", "operator_stop")
 
 
 def pause_run(run_id: str) -> dict:
@@ -781,7 +772,7 @@ def pause_run(run_id: str) -> dict:
     operator pause is a reversible hold ("I'll continue this later"), not an end,
     so the UI and telemetry can tell the two apart. Resume is the existing
     Resume button / POST /api/runs/{id}/resume."""
-    return _end_run(run_id, "stopped", "operator_pause")
+    return end_run(run_id, "stopped", "operator_pause")
 
 
 def complete_run(run_id: str, notes: str = "") -> dict:
@@ -791,7 +782,7 @@ def complete_run(run_id: str, notes: str = "") -> dict:
     (repo-root) session instead, so a platform scan stayed open and came back as
     idle on the next refresh.
     """
-    return _end_run(run_id, "complete", "operator_complete", notes)
+    return end_run(run_id, "complete", "operator_complete", notes)
 
 
 def delete_run(run_id: str) -> dict:
@@ -818,14 +809,14 @@ def delete_run(run_id: str) -> dict:
     return {"ok": True, "run_id": run_id}
 
 
-def _end_run(run_id: str, status: str, stop_reason: str, notes: str = "") -> dict:
-    repo = _db.get_repository()
-    if repo is None:
-        raise RuntimeError("database unavailable")
+def end_run(run_id: str, status: str, stop_reason: str, notes: str = "") -> dict:
+    """Stop the run's agent and tooling and record how it ended. A run that had already finished
+    keeps its status. Raises KeyError for an unknown run."""
+    _stored_run(run_id)
     cleanup_errors = [*worker.stop(run_id), *tooling.stop(run_id)]
     extra = {"notes": notes[:_NOTES_MAX_LENGTH]} if notes else {}
     # Recorded after the agent is gone, so nothing it still wrote is lost.
-    run_record.end(run_id, status, stop_reason, cleanup_errors=cleanup_errors, **extra)
+    status = run_record.end(run_id, status, stop_reason, cleanup_errors=cleanup_errors, **extra)
     result = {"run_id": run_id, "status": status}
     if cleanup_errors:
         # Details (process and docker error text) stay in the stored session and

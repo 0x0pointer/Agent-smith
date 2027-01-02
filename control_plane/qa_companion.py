@@ -40,13 +40,9 @@ import logging
 import os
 import time
 
-from core.run_status import ACTIVE, ENDED
+from core.run_status import ACTIVE, ENDED, normalize
 
 _log = logging.getLogger("qa_companion")
-
-# Ended, in any spelling a stored session may carry. intervention_required is NOT here: the operator
-# may still resume, so the companion must outlive a pause.
-_TERMINAL_STATUSES = ENDED | {"completed", "error", "errored", "cancelled", "canceled"}
 
 _DEFAULT_INTERVAL_S = 120
 # If no active session ever appears within this window, a mis-spawned companion
@@ -74,7 +70,8 @@ def _session_status() -> str | None:
 
 
 def _is_terminal(status: str | None) -> bool:
-    return status is not None and status in _TERMINAL_STATUSES
+    """Ended. A paused run (intervention_required) is not: the operator may still resume it."""
+    return normalize(status) in ENDED
 
 
 async def run(interval_s: int = _DEFAULT_INTERVAL_S) -> None:

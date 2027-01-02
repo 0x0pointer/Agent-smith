@@ -20,7 +20,7 @@ from core import db as _db
 from core import paths as _paths
 from core import run_context as _run_context
 from core import store as _store
-from core.run_status import ENDED
+from core.run_status import ENDED, RESUMABLE, normalize
 
 _LOG = logging.getLogger(__name__)
 
@@ -116,12 +116,38 @@ def _update(run_id: str, fields: dict, drop: tuple[str, ...] = ()) -> None:
     _save_file(run_id, doc, path)
 
 
-def end(run_id: str, status: str, stop_reason: str, **extra) -> None:
+def seed(run_id: str, doc: dict) -> None:
+    """Store the document of a run that is being started, for its tooling to read. The row keeps
+    saying "starting", so the supervisor leaves the run alone until ``opened``."""
+    _db.get_repository().save_snapshot(run_id, "session", doc)
+
+
+def opened(run_id: str, doc: dict, workdir) -> None:
+    """The run's agent was started. Its worker creates session.json itself."""
+    mirror(run_id, doc, workdir)
+
+
+def end(run_id: str, status: str, stop_reason: str, **extra) -> str:
+    """End the run and return the status it has now. A run that finished or failed keeps how it
+    ended; a stopped one may still be completed. Raises KeyError for an unknown run."""
+    repo = _db.get_repository()
+    row = repo.get_run(run_id) if repo is not None else None
+    doc = load(run_id)[0]
+    if row is None and not doc:
+        raise KeyError(run_id)
+    was = normalize(doc.get("status") or (row or {}).get("status"))
+    if was in ENDED - RESUMABLE:
+        if normalize((row or {}).get("status")) != was:     # its worker ended it; the row lagged
+            _update(run_id, {"status": was})
+        return was
     _update(run_id, {"status": status, "stop_reason": stop_reason, "finished": _now(), **extra})
+    return status
 
 
 def revive(run_id: str) -> None:
-    """A stopped run was picked back up."""
+    """A stopped run was picked back up. A finished one is never reopened."""
+    if normalize(load(run_id)[0].get("status")) in ENDED - RESUMABLE:
+        return
     _update(run_id, {"status": "running"}, drop=("stop_reason", "finished", "cleanup_errors"))
 
 
@@ -152,6 +178,54 @@ def raise_intervention(run_id: str, code: str, situation: str, options: list[str
     return write(run_id, {"run_id": run_id, **doc, "status": "intervention_required",
                           "intervention": new_intervention(code, situation, list(tried or []), list(options))},
                  path)
+
+
+def _change(run_id: str, mutate) -> tuple[dict, Path]:
+    """Apply ``mutate`` to the run's document as it is stored now, and persist it everywhere."""
+    doc, path = load(run_id)
+    mutate(doc)
+    write(run_id, doc, path)
+    return doc, path
+
+
+def answer_intervention(run_id: str, choice: str, message: str, *, resume: bool, quality_gate: str = "") -> None:
+    """Record the operator's answer to the run's prompt. ``resume`` is False when the answer ends
+    the run; ``quality_gate`` is how the operator signed it off. An ended run stays ended."""
+    from core.session.intervention import resolve_on
+
+    def mutate(doc: dict) -> None:
+        resolve_on(doc, choice, message, resume=resume)
+        if quality_gate and not is_ended(doc):
+            doc["quality_gate"] = quality_gate
+    _change(run_id, mutate)
+
+
+def set_triage(run_id: str, requested: bool) -> None:
+    """A triage pass was requested, or it is over (done or cancelled)."""
+    from core.session.lifecycle import mark_triage
+    _change(run_id, lambda doc: mark_triage(doc, requested))
+
+
+def note_triage(run_id: str, pending: int) -> dict:
+    """Keep the triage stall clock up to date. Returns the run's document; writes only on progress."""
+    from core.session import lifecycle
+    doc, path = load(run_id)
+    if lifecycle.note_triage(doc, pending):
+        write(run_id, doc, path)
+    return doc
+
+
+def advance_phase(run_id: str, phase: str) -> None:
+    """The operator moved the run on to ``phase``."""
+    from core.session.phases import current_phase, phase_label
+    from core.session.readiness import apply_transition
+    before = []
+
+    def mutate(doc: dict) -> None:
+        before.append(current_phase(doc))
+        apply_transition(doc, phase)
+    _, path = _change(run_id, mutate)
+    append_note(run_id, path, f"PHASE_ADVANCE {before[0]} → {phase} (operator): {phase_label(phase)}")
 
 
 def is_ended(doc: dict) -> bool:

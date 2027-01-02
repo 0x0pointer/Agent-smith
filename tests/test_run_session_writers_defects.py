@@ -86,7 +86,7 @@ def test_run_triage_cancel_clears_flag_in_session_json(monkeypatch, tmp_path):
     r = TestClient(app).post("/api/triage-cancel", json={}, headers=_headers(_run_token("run-tri3")))
     assert r.status_code == 200 and r.json()["ok"] is True
     on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
-    assert on_disk["triage_requested"] is False
+    assert not on_disk.get("triage_requested")
     assert db_store.get_repository().get_run("run-tri3")["workdir"] == str(workdir)
 
 
@@ -316,7 +316,7 @@ def test_triage_is_undone_when_the_agent_cannot_start(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "start", _boom)
     r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-fail")))
     assert r.status_code == 503 and r.json()["error"] == "not signed in"
-    assert json.loads((workdir / "session.json").read_text())["triage_requested"] is False
+    assert not json.loads((workdir / "session.json").read_text()).get("triage_requested")
 
 
 def test_triage_on_a_stopped_run_asks_to_resume_first(monkeypatch, tmp_path, spawned):

@@ -165,4 +165,4 @@ def test_a_missing_or_broken_options_file_falls_back_to_the_row(tmp_path, conten
         (tmp_path / launch.START_OPTIONS_FILENAME).write_text(content)
     spec = launch.recorded({"target": "t", "depth": None, "payload_json": "nope"}, tmp_path)
     assert (spec.target, spec.depth, spec.scope) == ("t", "standard", ["t"])
-    assert launch.source_of(tmp_path) == "" and work_queue._run_source({"workdir": str(tmp_path)}) is None
+    assert launch.source_of(tmp_path) == "" and work_queue.run_source({"workdir": str(tmp_path)}) is None

@@ -54,7 +54,7 @@ def enabled() -> bool:
 
 # ── Source watching ──────────────────────────────────────────────────────────
 
-def _run_source(row: dict) -> dict | None:
+def run_source(row: dict) -> dict | None:
     """The Source this run was started with ({name, url}), or None."""
     name = launch.source_of(row.get("workdir"))
     if not name:
@@ -97,7 +97,7 @@ def poll_sources() -> int:
         if str(row.get("status") or "") not in ACTIVE:
             continue
         run_id = str(row["run_id"])
-        source = _run_source(row)
+        source = run_source(row)
         if not source:
             continue
         notes = _fetch_notes(source["url"])

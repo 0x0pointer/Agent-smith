@@ -908,13 +908,17 @@
     }
   }
 
+  // core/run_status.py ENDED and ACTIVE, for every dashboard page (tests/test_run_status.py compares them).
+  const SCAN_ENDED = ['complete', 'incomplete_with_unresolved_blockers', 'limit_reached', 'stopped', 'failed'];
+  const SCAN_ACTIVE = ['starting', 'running', 'intervention_required'];
+
   // Terminal (stopped) scan states — anything that is not actively running and
   // not paused for human intervention. 'stopped' is what a control-plane run
-  // gets when the operator force-stops it (orchestrator._end_run); treat it like
+  // gets when the operator force-stops it (orchestrator.end_run); treat it like
   // the other ended states so the Command Center retires Complete/Force-stop and
   // offers Triage (and Resume — see _pollSmithStatus).
   function _isTerminalStatus(st) {
-    return ['complete', 'stopped', 'incomplete_with_unresolved_blockers', 'limit_reached'].includes(st);
+    return SCAN_ENDED.includes(st);
   }
 
   let _lastCoverage = null;

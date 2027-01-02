@@ -34,6 +34,8 @@ import logging
 import math
 from datetime import datetime, timezone
 
+from core.run_status import ENDED, normalize
+
 _log = logging.getLogger(__name__)
 UTC = timezone.utc
 
@@ -53,7 +55,7 @@ _DEFAULT_DAYS = 1
 # canceled run is excluded — a fast failure would skew the estimate below a real scan's
 # footprint. 'stopped' is kept: thorough/danger scans are operator-terminated, so
 # 'stopped' is their normal, representative end.
-_COUNTED = {"completed", "complete", "ended", "stopped", "done"}
+_COUNTED = ENDED - {"failed"}
 
 _MIN_SAMPLES = 3         # use observed history only at/above this many finished runs
 _PERCENTILE = 0.90       # conservative: reserve for the long scans, not the median one
@@ -125,7 +127,7 @@ def duration_stats(repo=None) -> dict[str, dict]:
         depth = str((row or {}).get("depth") or "").strip().lower()
         if not depth:
             continue
-        if str((row or {}).get("status") or "").strip().lower() not in _COUNTED:
+        if normalize((row or {}).get("status")) not in _COUNTED:
             continue
         start = _parse(row.get("created_at"))
         end = _parse(row.get("updated_at"))

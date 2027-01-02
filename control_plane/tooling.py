@@ -100,19 +100,8 @@ def run_env(run_id: str, workdir: Path) -> dict:
     # pure wiring — the detection heuristic is unchanged.
     # At first spawn the run's session.json does not exist yet (the seed doc lives only in the
     # DB snapshot), so fall back to that snapshot; otherwise the profile was silently lost.
-    _prof = None
-    try:
-        _doc = json.loads((workdir / "session.json").read_text())
-        _prof = (_doc or {}).get("model_profile")
-    except Exception:
-        pass
-    if not _prof:
-        try:
-            _repo = _db.get_repository()
-            _snap = _repo.load_snapshot(run_id, "session") if _repo is not None else None
-            _prof = (_snap or {}).get("model_profile") if isinstance(_snap, dict) else None
-        except Exception:
-            pass
+    _prof = (run_record.read_workdir(workdir).get("model_profile")
+             or (_db.load_snapshot("session", run_id=run_id) or {}).get("model_profile"))
     if _prof:
         env["SMITH_MODEL_PROFILE"] = str(_prof)
     # The client may start MCP children with a trimmed environment; docker and

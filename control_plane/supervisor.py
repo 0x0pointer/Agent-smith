@@ -158,7 +158,7 @@ def _observe(repo, row: dict, doc: dict, now: float) -> recovery.Signals:
         tool_calls=int(hb.get("seq") or 0), log_mtime=log_mtime,
         log_refusal=_is_refusal(tail), log_cyber_block=_is_cyber_block(tail),
         output=output, phase=str(doc.get("scan_phase") or ""), pending=pending,
-        queue_will_resume=(not alive and work_queue._run_source(row) is not None
+        queue_will_resume=(not alive and work_queue.run_source(row) is not None
                            and any(i.get("status") == "queued" for i in repo.list_work(run_id, limit=100))))
 
 
@@ -368,7 +368,7 @@ def _resume(repo, signals, decision, record: dict, now: float) -> dict:
 def _end(run_id: str, reason: str) -> tuple[dict, str]:
     """End the run as stopped, which the operator can resume: (result, error)."""
     try:
-        return orchestrator._end_run(run_id, "stopped", reason), ""
+        return orchestrator.end_run(run_id, "stopped", reason), ""
     except Exception as exc:
         _log.exception("supervisor: stopping %s (%s) failed", run_id, reason)
         return {}, str(exc)[:200] or type(exc).__name__

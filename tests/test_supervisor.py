@@ -224,7 +224,7 @@ def test_dead_source_bound_run_with_queued_work_is_left_to_work_queue(repo, tmp_
     row = _make_run(repo, "run-src", tmp_root=tmp_path)
     work_queue.enqueue_manual("run-src", "pending item", "do the thing")
     with patch.object(worker, "alive", return_value=False), \
-         patch("control_plane.work_queue._run_source", return_value={"name": "s", "url": "http://x"}), \
+         patch("control_plane.work_queue.run_source", return_value={"name": "s", "url": "http://x"}), \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action is None and not rr.called
@@ -236,7 +236,7 @@ def test_dead_source_bound_run_with_empty_queue_is_resumed(repo, tmp_path):
     # recover it like any other DEAD run instead of abandoning it idle forever.
     row = _make_run(repo, "run-src2", tmp_root=tmp_path)
     with patch.object(worker, "alive", return_value=False), \
-         patch("control_plane.work_queue._run_source", return_value={"name": "s", "url": "http://x"}), \
+         patch("control_plane.work_queue.run_source", return_value={"name": "s", "url": "http://x"}), \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True, "pid": 9}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action["state"] == recovery.DEAD and action["action"] == "resumed"
@@ -280,7 +280,7 @@ def test_cyber_safeguard_block_pauses_run_without_respawn(repo, tmp_path):
     # because the refusal banner writing to worker.log reset the recovery counters.
     row = _make_run(repo, "run-cyber", worker_log=_CYBER_BANNER, tmp_root=tmp_path)
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action["state"] == recovery.CYBER_BLOCKED and action["action"] == "paused"
@@ -295,7 +295,7 @@ def test_cyber_block_while_alive_kills_worker_then_pauses(repo, tmp_path):
     row = _make_run(repo, "run-cyber-alive", worker_log=_CYBER_BANNER, tmp_root=tmp_path)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, repo.get_run("run-cyber-alive"), time.time())
     assert action["state"] == recovery.CYBER_BLOCKED and action["action"] == "paused"
@@ -309,7 +309,7 @@ def test_cyber_block_ignored_while_a_tool_is_in_flight(repo, tmp_path):
     Path(row["workdir"], "heartbeat.json").write_text(
         json.dumps({"seq": 2, "ts": time.time(), "in_flight": True}), encoding="utf-8")
     with patch.object(worker, "alive", return_value=True), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, repo.get_run("run-cyber-busy"), time.time() + 5)
     assert not end.called                                  # not paused
@@ -322,7 +322,7 @@ def test_productive_run_with_cyber_tail_is_not_paused(repo, tmp_path):
     row = _make_run(repo, "run-cyber-prod", worker_log=_CYBER_BANNER,
                     heartbeat_seq=50, tmp_root=tmp_path)
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action["state"] == recovery.DEAD and rr.called and not end.called
@@ -364,7 +364,7 @@ def test_recovery_cap_pauses_after_max_restarts(repo, monkeypatch, tmp_path):
     repo.save_snapshot("run-cap", recovery.SNAPSHOT,
                        {"restarts": recovery._MAX_PER_RUN, "last_restart_ts": 0})
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
     assert action["action"] == "capped" and action["status"] == "stopped" and not rr.called
@@ -410,7 +410,7 @@ def test_total_recovery_cap_stops_even_after_output_progress(repo, monkeypatch, 
     )
 
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
 
@@ -448,7 +448,7 @@ def test_total_cap_extends_for_productive_run_with_pending_matrix(repo, monkeypa
         "last_restart_ts": 0,
     })
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run", return_value={"resumed": True}) as rr:
         action = supervisor.supervise_run(repo, row, time.time())
 
@@ -470,7 +470,7 @@ def test_total_cap_stops_productive_run_when_matrix_drained(repo, monkeypatch, t
         "total_extensions": 0, "last_restart_ts": 0,
     })
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
 
@@ -489,7 +489,7 @@ def test_total_cap_stops_after_extensions_exhausted(repo, monkeypatch, tmp_path)
         "total_extensions": recovery._MAX_TOTAL_EXTENSIONS, "last_restart_ts": 0,
     })
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, row, time.time())
 
@@ -510,7 +510,7 @@ def test_recovery_cap_beats_min_gap(repo, monkeypatch, tmp_path):
     )
 
     with patch.object(worker, "alive", return_value=False), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         action = supervisor.supervise_run(repo, row, time.time())
 
@@ -667,7 +667,7 @@ def test_stalled_run_raises_operator_hir(repo, monkeypatch, tmp_path):
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         assert supervisor.supervise_run(repo, repo.get_run("run-stall"), t0) is None          # arm
         _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)   # still churning, output frozen
@@ -703,7 +703,7 @@ def test_stalled_run_with_pending_cells_steers_not_pauses(repo, monkeypatch, tmp
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr, \
          patch.object(orchestrator.run_record, "raise_intervention") as hir, \
          patch("core.steering.steering_queue.add_directive", return_value="steer-1") as steer:
@@ -736,7 +736,7 @@ def test_stall_kept_alive_when_budget_spent_but_cells_pending(repo, monkeypatch,
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr, \
          patch.object(orchestrator.run_record, "raise_intervention") as hir, \
          patch.object(supervisor, "_notify") as notify, \
@@ -768,7 +768,7 @@ def test_stall_raises_hir_only_when_coverage_exhausted(repo, monkeypatch, tmp_pa
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}), \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}), \
          patch.object(orchestrator, "resume_run"), \
          patch("core.steering.steering_queue.add_directive") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-exhaust"), t0) is None          # arm
@@ -794,7 +794,7 @@ def test_running_half_state_with_unresolved_prompt_is_not_recovered(repo, monkey
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     with patch.object(worker, "alive", return_value=False), \
          patch.object(orchestrator, "resume_run") as rr, \
-         patch.object(orchestrator, "_end_run") as end:
+         patch.object(orchestrator, "end_run") as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-split"), time.time())
     assert action is None and not rr.called and not end.called   # left paused, not respawned/stopped
 
@@ -826,7 +826,7 @@ def test_benchmark_stall_hard_stops(repo, monkeypatch, tmp_path):
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]) as stop, \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-bench"), t0)
         _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
@@ -846,7 +846,7 @@ def test_stall_pause_clears_output_tracker_so_resume_rearms(repo, monkeypatch, t
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
          patch.object(worker, "stop", return_value=[]), \
-         patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}), \
+         patch.object(orchestrator, "end_run", return_value={"status": "stopped"}), \
          patch.object(orchestrator, "resume_run"):
         supervisor.supervise_run(repo, repo.get_run("run-stall-rearm"), t0)
         _bump_heartbeat(wd, seq=99, ts=t0 + recovery._STALL_SECONDS)
@@ -866,7 +866,7 @@ def test_unanswered_stall_hir_is_hardstopped_after_grace(repo, monkeypatch, tmp_
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     now = time.time()
     supervisor._save_state(repo, "run-unanswered", {"stall_hir_ts": now - recovery._STALL_HIR_GRACE - 1})
-    with patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end:
+    with patch.object(orchestrator, "end_run", return_value={"status": "stopped"}) as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-unanswered"), now)
     assert action["action"] == "hardstopped_unanswered"
     end.assert_called_once()
@@ -883,7 +883,7 @@ def test_stall_hir_within_grace_is_left_paused(repo, monkeypatch, tmp_path):
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     now = time.time()
     supervisor._save_state(repo, "run-waiting", {"stall_hir_ts": now - 60})
-    with patch.object(orchestrator, "_end_run") as end:
+    with patch.object(orchestrator, "end_run") as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-waiting"), now)
     assert action is None and not end.called
 
@@ -898,7 +898,7 @@ def test_non_stall_intervention_is_left_alone(repo, monkeypatch, tmp_path):
     (wd / "session.json").write_text(json.dumps(doc), encoding="utf-8")
     now = time.time()
     supervisor._save_state(repo, "run-scope", {"stall_hir_ts": now - recovery._STALL_HIR_GRACE - 1})
-    with patch.object(orchestrator, "_end_run") as end:
+    with patch.object(orchestrator, "end_run") as end:
         action = supervisor.supervise_run(repo, repo.get_run("run-scope"), now)
     assert action is None and not end.called
     assert "stall_hir_ts" not in supervisor._load_state(repo, "run-scope")   # stale flag cleared
@@ -911,7 +911,7 @@ def test_stall_not_triggered_before_threshold(repo, tmp_path):
     t0 = time.time()
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-stall-early"), t0)
         _bump_heartbeat(wd, seq=50, ts=t0 + recovery._STALL_SECONDS - 100)
@@ -928,7 +928,7 @@ def test_new_output_resets_the_stall_timer(repo, tmp_path):
     t0 = time.time()
     _bump_heartbeat(wd, seq=10, ts=t0)
     with patch.object(worker, "alive", return_value=True), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-productive"), t0)
         _seed_output(wd, findings=6, cells=12)                 # new finding + cells since last tick
@@ -948,7 +948,7 @@ def test_stall_ignored_while_a_tool_is_in_flight(repo, tmp_path):
     (wd / "heartbeat.json").write_text(
         json.dumps({"seq": 9, "ts": t0, "in_flight": True}), encoding="utf-8")
     with patch.object(worker, "alive", return_value=True), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-stall-busy"), t0)
         # in_flight_age kept under the WEDGE/MAX_TOOL ceiling so it classifies WORKING
@@ -962,7 +962,7 @@ def test_stall_not_triggered_when_no_output_yet(repo, tmp_path):
     row = _make_run(repo, "run-recon", tmp_root=tmp_path)   # no findings/coverage written
     t0 = time.time()
     with patch.object(worker, "alive", return_value=True), \
-         patch.object(orchestrator, "_end_run") as end, \
+         patch.object(orchestrator, "end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr:
         supervisor.supervise_run(repo, repo.get_run("run-recon"), t0)
         action = supervisor.supervise_run(repo, repo.get_run("run-recon"), t0 + recovery._STALL_SECONDS + 1)

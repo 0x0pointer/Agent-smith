@@ -75,3 +75,24 @@ def test_a_failed_database_write_is_not_reported_as_ended(run, monkeypatch):
         with pytest.raises(RuntimeError, match="locked"):
             change()
     assert run()[0]["status"] == "running"            # the stores still agree
+
+
+def test_a_finished_run_keeps_how_it_ended(run):
+    """Stopping a completed run used to turn it into "stopped", which Resume would start again."""
+    assert run_record.end("run-a", "complete", "operator_complete") == "complete"
+    assert run_record.end("run-a", "stopped", "operator_stop") == "complete"
+    run_record.revive("run-a")
+    doc, _ = run_record.load("run-a")
+    assert (doc["status"], doc["stop_reason"]) == ("complete", "operator_complete")
+    assert db.get_repository().get_run("run-a")["status"] == "complete"
+
+
+def test_a_stopped_run_can_still_be_completed(run):
+    run_record.end("run-a", "stopped", "operator_pause")
+    assert run_record.end("run-a", "complete", "operator_complete") == "complete"
+
+
+def test_ending_an_unknown_run_creates_nothing(run):
+    with pytest.raises(KeyError):
+        run_record.end("run-nope", "stopped", "operator_stop")
+    assert db.get_repository().get_run("run-nope") is None

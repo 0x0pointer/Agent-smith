@@ -14,7 +14,7 @@ import core.api_server as _api
 import core.api_server.smith as _smith
 from core.coverage.health import is_addressed, is_open
 
-from ._common import _log, _WATCHDOG_MAX_NO_PROGRESS
+from ._common import local_scan, _log, _WATCHDOG_MAX_NO_PROGRESS
 
 
 def _scan_progress_snapshot() -> tuple:
@@ -209,7 +209,7 @@ def _escalate_no_progress_hir() -> None:
         )
         tried = [f"{n} consecutive respawns with no progress and no pending cells to test"]
         from core.session.completion import last_blocked_by
-        blocked_by = last_blocked_by(_api._read_json(_api._SESSION_FILE))
+        blocked_by = last_blocked_by(local_scan())
         if blocked_by:
             tried.append(f"the last attempt to finish was blocked by: {'; '.join(blocked_by[:5])}")
         options = [

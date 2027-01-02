@@ -321,56 +321,42 @@ def _schedule_source_digest_writeback(current: dict) -> None:
         pass
 
 
-def set_triage_requested(value: bool = True) -> None:
-    """Mark/clear that a standalone triage (adjudication) pass is in flight.
+def mark_triage(doc: dict, requested: bool) -> None:
+    """Record on a session document that an operator's triage (adjudication) pass is in flight, or
+    that it is over. Allowed on an ended scan too: triage is a post-scan step.
 
-    Drives the dashboard's adjudication banner. Set when the operator triggers
-    POST /api/triage; cleared (by api_session self-heal) once every in-scope
-    finding carries a verdict. Triage never completes the scan, so there is no
-    force_complete coupling — completion stays an independent operator action.
-    """
+    The stall clock starts now and restarts whenever a verdict lands (``note_triage``): a progress
+    signal that, unlike the MCP heartbeat, isn't fooled by an agent busy with unrelated testing."""
+    for key in ("triage_requested", "triage_requested_at", "triage_progress_at", "triage_pending_last"):
+        doc.pop(key, None)
+    if requested:
+        now = time.time()
+        doc.update(triage_requested=True, triage_requested_at=now, triage_progress_at=now)
+
+
+def note_triage(doc: dict, pending: int) -> bool:
+    """Restart the stall clock when the number of findings without a verdict drops (or is seen for
+    the first time). True when the document changed."""
+    last = doc.get("triage_pending_last")
+    if not doc.get("triage_requested") or (last is not None and pending >= last):
+        return False
+    doc.update(triage_pending_last=pending, triage_progress_at=time.time())
+    return True
+
+
+def set_triage_requested(value: bool = True) -> None:
+    """``mark_triage`` on this process's own scan. Drives the dashboard's adjudication banner;
+    completion stays an independent operator action."""
     _sess._reconcile_if_external_write()
-    if not _sess._current:
+    if not _sess._current or (value and not _sess._current.get("status")):
         return
-    if value:
-        # Triage is a post-scan step now: the flag must be settable on a STOPPED
-        # scan (status complete/limit_reached/...), not only while running. Any
-        # live session can carry it; completion never clears it.
-        if _sess._current.get("status"):
-            _sess._current["triage_requested"] = True
-            # Stall clock: stamped now and re-stamped whenever a verdict lands
-            # (see note_triage_progress). The dashboard flips the banner to a
-            # "stalled" warning when this stops advancing — a progress signal
-            # that, unlike the MCP heartbeat, isn't fooled by Smith staying
-            # busy on unrelated testing while the triage pass is abandoned.
-            now = time.time()
-            _sess._current["triage_requested_at"] = now
-            _sess._current["triage_progress_at"] = now
-            _sess._current.pop("triage_pending_last", None)
-            _sess._flush()
-    else:
-        _sess._current.pop("triage_requested", None)
-        _sess._current.pop("triage_requested_at", None)
-        _sess._current.pop("triage_progress_at", None)
-        _sess._current.pop("triage_pending_last", None)
-        _sess._flush()
+    mark_triage(_sess._current, value)
+    _sess._flush()
 
 
 def note_triage_progress(pending_count: int) -> None:
-    """Advance the triage stall clock when the pending-verdict count drops.
-
-    Called from the /api/session self-heal with the live pending count. The
-    clock resets only on real progress (count decreased, or first observation),
-    so a slow-but-advancing pass never looks stalled, while a pass that stops
-    making verdicts — whether Smith went idle or wandered off to other work —
-    trips the dashboard's stalled warning after the threshold.
-    """
-    if not _sess._current or not _sess._current.get("triage_requested"):
-        return
-    last = _sess._current.get("triage_pending_last")
-    if last is None or pending_count < last:
-        _sess._current["triage_pending_last"] = pending_count
-        _sess._current["triage_progress_at"] = time.time()
+    """``note_triage`` on this process's own scan (the /api/session self-heal calls it)."""
+    if _sess._current and note_triage(_sess._current, pending_count):
         _sess._flush()
 
 

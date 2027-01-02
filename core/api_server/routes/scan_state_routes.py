@@ -367,11 +367,10 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     appended to the run's own pentest.log."""
     from control_plane import run_record
     from core.session import phases as _phases
-    from core.session.readiness import apply_transition
     from core.steering import steering_queue, RESUME_REQUIRED
 
     try:                                   # workdir session.json (worker's truth), snapshot fallback
-        doc, path = run_record.load(run_id)
+        doc, _ = run_record.load(run_id)
     except run_record.UnsafeRunPath:
         return JSONResponse({"ok": False, "error": "run not found"}, status_code=404)
     cur = _phases.current_phase(doc)
@@ -381,11 +380,7 @@ def _advance_run_phase(run_id: str, target) -> JSONResponse:
     if _phases.PHASES.index(tgt) <= _phases.PHASES.index(cur):
         return JSONResponse({"ok": False, "error": "phase only moves forward"}, status_code=400)
     label = _phases.phase_label(tgt)
-    apply_transition(doc, tgt)
-    # One writer for all three stores: the worker reconciles session.json, the dashboard
-    # reflects the snapshot immediately, and the runs row stays in lockstep.
-    run_record.write(run_id, doc, path)
-    run_record.append_note(run_id, path, f"PHASE_ADVANCE {cur} → {tgt} (operator): {label}")
+    run_record.advance_phase(run_id, tgt)  # all three stores, and a note in the run's own log
     steering_queue.add_directive(          # reliable cross-process transition signal
         code=RESUME_REQUIRED,
         message=f"OPERATOR advanced the scan to Phase {tgt} ({label}). Wrap up the current "

@@ -620,13 +620,11 @@ function _scanTypeCell(r) {
   return `${depth}${auto}`;
 }
 
-// Runs we treat as live (mirror of orchestrator._ACTIVE_STATUSES).
-const _ACTIVE_RUN_STATUSES = new Set(['running', 'starting', 'intervention_required']);
-function _isActiveRun(r) { return _ACTIVE_RUN_STATUSES.has(_runStatus(r)); }
+function _isActiveRun(r) { return SCAN_ACTIVE.includes(_runStatus(r)); }
 
 // Finished (terminal) runs: a scan has ended and so has findings to report. The
 // "Report" buttons only show for these — a running scan has nothing final yet.
-const _FINISHED_RUN_STATUSES = new Set(['complete', 'stopped', 'limit_reached', 'incomplete_with_unresolved_blockers']);
+const _FINISHED_RUN_STATUSES = new Set(SCAN_ENDED.filter(s => s !== 'failed'));
 
 // Top-bar scan switcher (#3): only ACTIVE scans, newest first — plus whatever run
 // is currently open, so the control always matches the view. Finished/stopped scans
