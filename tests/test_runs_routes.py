@@ -436,6 +436,7 @@ def test_run_token_triage_start_and_cancel_update_only_authenticated_run(monkeyp
         patch("core.adjunction.pending_findings", return_value=[{"id": "finding-a"}]),
         patch("core.adjunction.directive.build_adjudication_directive", return_value="ADJUDICATE A"),
         patch("core.adjunction.log.log_directive"),
+        patch.object(worker, "start", return_value=4321),       # no agent command needed here
     ):
         started = client.post("/api/triage", headers=_headers(token_a))
     cancelled = client.post("/api/triage-cancel", headers=_headers(token_a))
