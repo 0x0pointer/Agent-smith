@@ -37,7 +37,15 @@ def test_unknown_and_unpromoted_hosts_change_nothing(hosts):
     ("ai-redteam", "ai_endpoint", False, ("discovered", "covered", "unreachable")),
 ])
 def test_imported_context_keeps_hosts_owed(skill, unit, resuming, kept):
-    assert host_reach.carried_over(skill, unit, resuming) == kept
+    from core import session
+    session.start("https://t.example")
+    try:
+        prior = {skill: {"unit": unit, "discovered": ["a", "b", "c"], "covered": ["a"], "unreachable": ["b"]}}
+        host_reach.restore(prior, resuming=resuming)
+        entry = session.get()["surface_coverage"][skill]
+        assert tuple(k for k in ("discovered", "covered", "unreachable") if entry.get(k)) == kept
+    finally:
+        session._current = None
 
 
 def test_a_documented_dead_end_is_pending_nowhere(hosts):
@@ -53,3 +61,20 @@ def test_still_owed_survives_malformed_entries():
     from core.session.surface_ledger import still_owed
     assert still_owed(None) == [] and still_owed({"discovered": None}) == []
     assert still_owed({"discovered": ["a", "", "b"], "covered": ["a"], "unreachable": None}) == ["b"]
+
+
+def test_a_reach_covers_the_exploitation_skill_at_work_only():
+    from core import session
+    from core.session import host_reach
+    session.start("https://t.example")
+    try:
+        host_reach.owe_exploitation(["t.example"])
+        host_reach.credit({"t.example": "reached"})
+        cov = session.get()["surface_coverage"]
+        assert cov["post-exploit"]["covered"] == []              # no exploitation skill is active
+        session.get()["skill"] = "post-exploit"
+        assert host_reach.tracked() == ["t.example"]
+        host_reach.credit({"t.example": "reached"})
+        assert cov["post-exploit"]["covered"] == ["t.example"] and cov["reverse-shell"]["covered"] == []
+    finally:
+        session._current = None

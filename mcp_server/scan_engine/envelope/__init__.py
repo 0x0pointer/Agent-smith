@@ -146,14 +146,16 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
          left pending, never marked unreachable."""
     try:
         from core import session as _sess
-        if not _sess.deep_pivot_enabled(_sess.get()):
-            return
-        from core import pivot as _pivot
-        text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
-        _pivot.handle_internal_host_discovery(text, source=tool)
         from core.session import host_reach
         from mcp_server.pivot.reach import observe
-        host_reach.credit(observe(tool, ctx, result, raw_output, host_reach.promoted()))
+        sess = _sess.get() or {}
+        if _sess.deep_pivot_enabled(sess):
+            from core import pivot as _pivot
+            text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
+            _pivot.handle_internal_host_discovery(text, source=tool)
+        elif sess.get("skill") not in host_reach.HOST_SKILLS:
+            return                      # no host is owed to the work at hand
+        host_reach.credit(observe(tool, ctx, result, raw_output, host_reach.tracked()))
     except Exception:
         pass
 

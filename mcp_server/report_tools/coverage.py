@@ -323,31 +323,10 @@ def _restore_prior_surface_coverage(prior: dict, notes: list, mode: str = "resum
     """Restore the prior store's per-instance surface ledger (deep-pivot network-assess host
     coverage, AI endpoints, etc.) into the live session, set-union per skill, so a resumed
     scan CONTINUES the pivot obligation instead of silently dropping every prior-discovered
-    internal host. ``host_reach.carried_over`` decides what a host entry keeps. Fail-soft."""
-    sc = prior.get("surface_coverage") or {}
-    if not sc:
-        return 0
+    internal host. ``host_reach`` decides what a host entry keeps. Fail-soft."""
     try:
-        import core.session as _sess
         from core.session import host_reach
-        if not _sess._current:
-            return 0
-        live = _sess._current.setdefault("surface_coverage", {})
-        restored = 0
-        for skill, e in sc.items():
-            if not isinstance(e, dict):
-                continue
-            le = live.setdefault(skill, {"unit": e.get("unit"), "discovered": [], "covered": []})
-            if e.get("unit") and not le.get("unit"):
-                le["unit"] = e["unit"]
-            for key in host_reach.carried_over(skill, e.get("unit"), resuming=mode == "resume"):
-                cur = le.setdefault(key, [])
-                for v in (e.get(key) or []):
-                    if v not in cur:
-                        cur.append(v)
-                        restored += 1
-        _sess._flush()
-        return restored
+        return host_reach.restore(prior.get("surface_coverage") or {}, resuming=mode == "resume")
     except Exception as ex:
         notes.append(f"surface-coverage restore partial ({ex})")
         return 0

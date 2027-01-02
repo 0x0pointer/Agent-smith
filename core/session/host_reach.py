@@ -40,6 +40,26 @@ def promote(hosts) -> None:
             _ledger.record_discovered(sk, h, "host")
 
 
+def owe_exploitation(hosts) -> None:
+    """Credentials were found: the exploitation skills are owed on the scan's hosts."""
+    for h in hosts:
+        for sk in HOST_SKILLS[1:]:
+            _ledger.record_discovered(sk, h, "host")
+
+
+def _active(sess: dict | None) -> dict:
+    """The ledger entry of the exploitation skill now at work, or {}."""
+    skill = (sess or {}).get("skill")
+    e = ((sess or {}).get("surface_coverage") or {}).get(skill) if skill in HOST_SKILLS[1:] else None
+    return e if isinstance(e, dict) else {}
+
+
+def tracked() -> list[str]:
+    """The hosts a tool call can say something about now: the promoted ones, and those owed to the
+    exploitation skill at work."""
+    return list(dict.fromkeys([*promoted(), *_active(_sess._current).get("discovered", [])]))
+
+
 def promoted(sess: dict | None = None) -> list[str]:
     return [h for h in _recon(sess or _sess._current).get("discovered", []) if h]
 
@@ -62,8 +82,8 @@ def route_exists(sess: dict | None) -> bool:
 def credit(verdicts: dict[str, str]) -> None:
     """Apply the verdicts of one probe, whichever skill was active.
 
-    A reach covers ``network-assess`` only: a port scan is not a shell, a pivot or a reused
-    credential, so the exploitation skills stay pending. A dead-end counts for every host skill,
+    A reach covers ``network-assess``, and the exploitation skill at work when there is one: a port
+    scan by itself is not a shell, a pivot or a reused credential, so the others stay pending. A dead-end counts for every host skill,
     and never downgrades a host that was reached. Reaches are applied first, because a new route
     reopens earlier dead-ends and must not reopen one from this same probe."""
     try:
@@ -84,9 +104,10 @@ def _reach(host: str) -> bool:
     improved = (not route_exists(_sess._current)
                 or any(host in e.get("unreachable", []) for e in entries))
     changed = False
-    if host in recon.get("discovered", []) and host not in recon.setdefault("covered", []):
-        recon["covered"].append(host)
-        changed = True
+    for e in (recon, _active(_sess._current)):
+        if host in e.get("discovered", []) and host not in e.setdefault("covered", []):
+            e["covered"].append(host)
+            changed = True
     # Reachability provably improved, so what the old route could not reach deserves a new probe.
     # Only a proven improvement reopens hosts, so a genuinely dead host cannot loop.
     if improved:
@@ -107,9 +128,29 @@ def _dead_end(host: str) -> bool:
     return changed
 
 
-def carried_over(skill: str, unit: str | None, resuming: bool) -> tuple[str, ...]:
+def _carried_over(skill: str, unit: str | None, resuming: bool) -> tuple[str, ...]:
     """Which lists of a prior scan's ledger entry carry over. Importing a prior scan as context
     skips nothing, so its hosts come back owed; only a resume trusts that they were scanned."""
     if not resuming and "host" in (unit, _ledger.SKILL_UNITS.get(skill)):
         return ("discovered",)
     return ("discovered", "covered", "unreachable")
+
+
+def restore(prior: dict, *, resuming: bool) -> int:
+    """Merge a prior scan's whole surface ledger into this one. Returns how many entries were added."""
+    if not prior or not _sess._current:
+        return 0
+    live = _sess._current.setdefault("surface_coverage", {})
+    added = 0
+    for skill, e in prior.items():
+        if not isinstance(e, dict):
+            continue
+        entry = live.setdefault(skill, {"unit": e.get("unit"), "discovered": [], "covered": []})
+        entry["unit"] = entry.get("unit") or e.get("unit")
+        for key in _carried_over(skill, e.get("unit"), resuming):
+            have = entry.setdefault(key, [])
+            new = [v for v in e.get(key) or [] if v not in have]
+            have.extend(new)
+            added += len(new)
+    _sess._flush()
+    return added

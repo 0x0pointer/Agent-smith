@@ -166,9 +166,8 @@ _CLOUD_TECH = ("aws", "amazon", "azure", "gcp", "google cloud", "s3",
 
 
 def _ledger_record_creds(_ledger) -> None:
-    for h in _host_instances():
-        for sk in ("post-exploit", "lateral-movement", "reverse-shell"):
-            _ledger.record_discovered(sk, h, "host")
+    from core.session import host_reach
+    host_reach.owe_exploitation(_host_instances())
 
 
 def _ledger_record_auth_endpoints(_ledger, items: list) -> None:

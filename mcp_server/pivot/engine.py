@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 from urllib.parse import quote
 
 from core.netextract import valid_host
+from core.session.host_reach import DEAD_END, REACHED, UNKNOWN
+from mcp_server.pivot.reach import failure_verdict
 
 # A compact, high-signal internal service port set (scan breadth without a 1000-port
 # sweep through a slow foothold/SSRF channel).
@@ -200,8 +202,8 @@ def build_blind_recon_cmd(hosts, ports, *, per_timeout: int = 2) -> str:
     ``/dev/tcp`` and emits unambiguous markers we can parse out of noisy RCE output.
 
     ``timeout`` exit 124 == connect timed out (filtered / host down); exit 0 == open;
-    anything else == connection refused (a TCP RST — the host is UP and routable from the
-    foothold, which still proves network reach for pivot mapping)."""
+    otherwise the shell's message tells: refused (a TCP RST: the host is UP and routable from the
+    foothold, which still proves network reach for pivot mapping), no route, or unknown."""
     hs = [h for h in hosts if valid_host(h)]
     ps = [str(int(p)) for p in ports if _valid_port(p)]
     if not hs or not ps:
@@ -210,14 +212,15 @@ def build_blind_recon_cmd(hosts, ports, *, per_timeout: int = 2) -> str:
     port_list = " ".join(ps)
     return (
         f"for h in {host_list}; do for p in {port_list}; do "
-        f"timeout {int(per_timeout)} bash -c \": </dev/tcp/$h/$p\" 2>/dev/null; rc=$?; "
+        f"e=$(timeout {int(per_timeout)} bash -c \": </dev/tcp/$h/$p\" 2>&1); rc=$?; "
         f'if [ "$rc" = 0 ]; then echo "PIVOTOPEN $h:$p"; '
         f'elif [ "$rc" = 124 ]; then echo "PIVOTTIMEOUT $h:$p"; '
-        f'else echo "PIVOTREFUSED $h:$p"; fi; done; done'
+        f'else case "$e" in *efused*) echo "PIVOTREFUSED $h:$p";; '
+        f'*oute*|*nreachable*) echo "PIVOTNOROUTE $h:$p";; *) echo "PIVOTERROR $h:$p";; esac; fi; done; done'
     )
 
 
-_MARK_RE = re.compile(r"PIVOT(OPEN|REFUSED|TIMEOUT)\s+([^\s:]+):(\d+)")
+_MARK_RE = re.compile(r"PIVOT(OPEN|REFUSED|TIMEOUT|NOROUTE|ERROR)\s+([^\s:]+):(\d+)")
 
 
 def parse_blind_recon(stdout: str) -> dict:
@@ -226,8 +229,8 @@ def parse_blind_recon(stdout: str) -> dict:
     is routable from the foothold); all-TIMEOUT ⇒ reached False (documented dead-end)."""
     out: dict[str, dict] = {}
     for kind, host, port in _MARK_RE.findall(stdout or ""):
-        rec = out.setdefault(host, {"open": [], "refused": [], "timeout": []})
-        rec[{"OPEN": "open", "REFUSED": "refused", "TIMEOUT": "timeout"}[kind]].append(int(port))
+        rec = out.setdefault(host, {"open": [], "refused": [], "timeout": [], "unroutable": [], "error": []})
+        rec[{"OPEN": "open", "REFUSED": "refused", "TIMEOUT": "timeout", "NOROUTE": "unroutable", "ERROR": "error"}[kind]].append(int(port))
     for host, rec in out.items():
         rec["reached"] = bool(rec["open"] or rec["refused"])
     return out
@@ -245,22 +248,15 @@ async def blind_recon(foothold: Foothold, hosts, ports=None, *, sender, timeout_
 
 # ── Class 3: SSRF-as-internal-scanner ──────────────────────────────────────────────
 
-_SSRF_CLOSED_MARKERS = (
-    "connection refused", "refused", "could not connect", "no route to host",
-    "connection reset", "econnrefused", "failed to connect", "actively refused",
-)
-_SSRF_FILTERED_MARKERS = (
-    "timed out", "timeout", "etimedout", "operation timed out", "timeout exceeded",
-)
-
-
 def classify_ssrf(resp: dict, *, timeout_s: int, baseline: dict | None = None) -> str:
     """Classify one SSRF probe response → ``open`` | ``closed`` | ``filtered`` | ``error``.
 
     ``open``     — the target reached an internal service and got an answer.
     ``closed``   — the target got a TCP RST (host UP, port closed) — still a network reach.
-    ``filtered`` — the fetch timed out (no RST) — port filtered or host down from the target.
-    ``error``    — the probe itself failed (our template / transport), not a signal.
+    ``filtered`` — the fetch timed out or had no route: filtered, or host down from the target.
+    ``error``    — the probe failed without saying why (or our template did), not a signal.
+
+    What an error text means for the host is ``reach.failure_verdict``'s call.
 
     With a ``baseline`` response (a probe to a KNOWN-CLOSED host:port), a reply whose
     status matches and whose body length is within 10% is treated as ``closed`` — the
@@ -271,15 +267,18 @@ def classify_ssrf(resp: dict, *, timeout_s: int, baseline: dict | None = None) -
     elapsed = resp.get("elapsed") or 0
     text = err + " " + body[:2000].lower()
 
-    if any(m in text for m in _SSRF_FILTERED_MARKERS) or elapsed >= max(1.0, timeout_s * 0.9):
+    failure = failure_verdict(text)
+    if failure == DEAD_END or elapsed >= max(1.0, timeout_s * 0.9):
         return "filtered"
-    if any(m in text for m in _SSRF_CLOSED_MARKERS):
+    if failure == REACHED:
         return "closed"
     if baseline:
         b_status = baseline.get("status") or 0
         b_len = len(baseline.get("body") or "")
         if status and status == b_status and b_len and abs(len(body) - b_len) <= max(1, b_len // 10):
             return "closed"
+    if failure == UNKNOWN:
+        return "error"
     if status and status != 0:
         return "open"
     if body:

@@ -343,3 +343,16 @@ async def test_pivot_ssrf_scan_credits_reach(danger_session, monkeypatch):
 async def test_pivot_status_reports_reachability(danger_session, monkeypatch):
     out = json.loads(await pivot("status", options={}))
     assert out["deep_pivot_enabled"] is True and "internal_hosts_pending" in out
+
+
+@pytest.mark.parametrize("error, verdict", [
+    ("Failed to connect to 10.0.0.5 port 80: No route to host", "filtered"), ("Network is unreachable", "filtered"),
+    ("Could not resolve host: redis", "error"), ("could not connect", "error"), ("Connection refused", "closed")])
+def test_a_host_that_never_answered_is_not_reached(error, verdict):
+    assert engine.classify_ssrf({"status": 200, "body": error}, timeout_s=15) == verdict
+
+
+def test_blind_recon_tells_a_refusal_from_no_route():
+    res = engine.parse_blind_recon("PIVOTNOROUTE 10.0.0.5:22\nPIVOTERROR nosuch:22\n")
+    assert not res["10.0.0.5"]["reached"] and not res["nosuch"]["reached"]
+    assert probe_verdict(res["10.0.0.5"]) == "dead_end" and probe_verdict(res["nosuch"]) == "unknown"

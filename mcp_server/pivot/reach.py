@@ -38,6 +38,9 @@ _LINE_OPEN_RE = re.compile(r"(?<!to )(?<!-)\bopen\b|succeeded|pivotopen|\bconnec
 # A line reporting a local failure ("failed to open socket to X", "error: could not open X")
 # is never proof of reach, even though it contains "open".
 _LINE_FAIL_RE = re.compile(r"fail|error|unable|cannot|can't|could not|couldn't", re.IGNORECASE)
+# A connection that failed for a reason it does not name.
+_CONNECT_FAIL_RE = re.compile(r"could not connect|couldn't connect|failed to connect|could not resolve|"
+                              r"couldn't resolve|name or service not known|name resolution", re.IGNORECASE)
 # Port-scanner output lines that list an open port for one host: naabu text "10.0.0.5:80",
 # naabu JSON lines '{"host":"…","port":80}'.
 _LINE_HOSTPORT_RE = re.compile(r'^\s*[\w.\-\[\]:]+:\d{1,5}\s*$|^\s*\{.*"port"\s*:\s*"?\d')
@@ -215,12 +218,22 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
     return out
 
 
+def failure_verdict(text: str) -> str | None:
+    """What an error text says about the host it concerns: REACHED when it refused, DEAD_END when it
+    timed out or has no route, UNKNOWN for a failure without a cause, None when it is no failure."""
+    if _LINE_REFUSED_RE.search(text):
+        return REACHED
+    if _LINE_NEG_RE.search(text) or "filtered" in text.lower():
+        return DEAD_END
+    return UNKNOWN if _CONNECT_FAIL_RE.search(text) else None
+
+
 def probe_verdict(rec: dict) -> str:
     """Verdict on one host record of the pivot engine (``blind_recon`` / ``ssrf_scan``). The probe
     ran through a working foothold, so silence is a dead-end, unless a template error explains it."""
     if rec.get("reached"):
         return REACHED
-    if (rec.get("timeout") or rec.get("filtered")) and not rec.get("error"):
+    if (rec.get("timeout") or rec.get("filtered") or rec.get("unroutable")) and not rec.get("error"):
         return DEAD_END
     return UNKNOWN
 
