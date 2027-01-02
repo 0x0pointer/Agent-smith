@@ -195,3 +195,18 @@ def test_manual_items_are_idempotent_and_carry_their_text(env):
     assert work_queue.summary(run_id)["queued"] == 1
     with pytest.raises(KeyError):
         work_queue.enqueue_manual("run-missing", "x", "y")
+
+
+def test_only_work_a_person_queued_renews_the_recovery_budget(env):
+    """A watched Source that keeps producing items must not keep a broken run alive forever."""
+    env.notes = {}
+    run_id = _start_run()
+    work_queue.poll_sources()
+    env.notes["prs/1.md"] = "h1"
+    work_queue.poll_sources()
+    work_queue.enqueue_manual(run_id, "PR 7", "test it")
+    with patch.object(worker, "alive", return_value=False), patch.object(work_queue, "_MIN_WORK_SECONDS", 0), \
+         patch("control_plane.orchestrator.resume_run", return_value={"resumed": True}) as resume:
+        work_queue.dispatch()
+        work_queue.dispatch()
+    assert [c.kwargs["by_operator"] for c in resume.call_args_list] == [False, True]

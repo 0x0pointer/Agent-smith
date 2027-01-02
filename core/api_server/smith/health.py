@@ -11,9 +11,8 @@ from __future__ import annotations
 
 import core.api_server as _api
 import core.api_server.smith as _smith
-from core.coverage.health import is_open
 
-from ._common import _log, _SMITH_STALL_SECONDS
+from ._common import local_scan, _log, _SMITH_STALL_SECONDS
 
 
 def _smith_hung_pid() -> int | None:
@@ -121,12 +120,7 @@ def _scan_has_pending_cells() -> bool:
     whose cells are all addressed but isn't formally completed is left for the
     operator / the 30-min fallback, not auto-respawned in a loop.
     """
-    import json as _json
-    try:
-        cov = _json.loads(_api._COVERAGE_FILE.read_text())
-    except (OSError, ValueError):
-        return False
-    return any(is_open(c) for c in cov.get("matrix", []))
+    return _smith._pending_cell_count() > 0
 
 
 def _in_converged_synthesis() -> bool:
@@ -137,12 +131,7 @@ def _in_converged_synthesis() -> bool:
     any phase with real pending work keeps the snappy cadence. Reads scan_phase from session.json
     (parent-owned path) and defers the pending-cell test to the sibling helper.
     """
-    import json as _json
-    try:
-        sd = _json.loads(_api._SESSION_FILE.read_text())
-    except (OSError, ValueError):
-        return False
-    if sd.get("scan_phase") != "synthesis":
+    if local_scan().get("scan_phase") != "synthesis":
         return False
     return not _smith._scan_has_pending_cells()
 

@@ -48,6 +48,11 @@ _HTTP_TIMEOUT_S = 4
 _lock = threading.Lock()        # one tick at a time in this process
 
 
+# The source of items a person queued. Only those renew a run's recovery budget: a watched Source
+# that keeps producing items must not keep a broken run alive.
+MANUAL = "manual"
+
+
 def enabled() -> bool:
     return os.environ.get("SMITH_WORK_QUEUE_DISABLED", "").strip().lower() not in ("1", "true", "yes")
 
@@ -204,7 +209,7 @@ def dispatch() -> int:
         if not item:
             continue
         try:
-            result = orchestrator.resume_run(run_id, prompt=work_prompt(item))
+            result = orchestrator.resume_run(run_id, prompt=work_prompt(item), by_operator=item.get("source") == MANUAL)
         except Exception as exc:                   # spawn failed: give the item back
             repo.finish_work(item["id"], False, f"could not start the agent: {exc}"[:300])
             _log.exception("work item %s of %s: could not start the agent", item["id"], run_id)
@@ -253,4 +258,4 @@ def enqueue_manual(run_id: str, title: str, text: str) -> int | None:
     title = str(title or "").strip()[:200] or "Operator work item"
     text = str(text or "").strip()[:8000]
     key = "manual:" + hashlib.sha256(f"{title}\n{text}".encode()).hexdigest()[:32]
-    return repo.enqueue_work(run_id, "manual", key, title, {"text": text})
+    return repo.enqueue_work(run_id, MANUAL, key, title, {"text": text})
