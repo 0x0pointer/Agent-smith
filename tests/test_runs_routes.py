@@ -1060,3 +1060,16 @@ def test_run_report_masks_generation_failure(monkeypatch, tmp_path):
     assert r.status_code == 500
     assert r.json() == {"error": "report generation failed"}
     assert "boom" not in r.text
+
+
+def test_a_late_answer_does_not_restart_a_stopped_run(monkeypatch, tmp_path):
+    """Only an explicit Resume starts an ended run again; even ABORT used to respawn its agent."""
+    for i, choice in enumerate(("SKIP", "ABORT")):
+        rid = f"run-late{i}"
+        workdir = _setup_run_with_session(monkeypatch, tmp_path, rid, {**_HIR_DOC, "status": "stopped"})
+        with patch("control_plane.orchestrator.resume_run") as rr:
+            r = TestClient(app).post(f"/api/runs/{rid}/intervention/respond", json={"choice": choice},
+                                     headers=_headers(dashboard_auth.mint_operator_token()))
+        assert r.status_code == 200 and r.json()["resumed"] is False and not rr.called
+        doc = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
+        assert doc["status"] == "stopped" and doc["intervention"] is None

@@ -248,6 +248,10 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
             return _service_unavailable("intervention_terminal", exc if isinstance(exc, RuntimeError) else RuntimeError(str(exc)))
         return JSONResponse({"ok": True, "completed": True, "instruction": human_instruction})
 
+    if already_terminal:
+        # A late answer is recorded, but only an explicit Resume starts an ended run again.
+        return JSONResponse({"ok": True, "resumed": False, "status": doc["status"], "instruction": human_instruction})
+
     # Non-terminal: a RUN-SCOPED directive (steering_queue is already run-aware).
     steering_queue.add_directive(
         code=RESUME_REQUIRED,
