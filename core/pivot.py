@@ -35,41 +35,20 @@ def _known_hosts(cur: dict) -> set[str]:
     return {h for h in out if h}
 
 
-# K8s service DNS collapses: a short name and its FQDN are the SAME service, so promoting both
-# (across separate SSRF leaks) double-counts one host. Normalize to a base identity for dedup.
-_CLUSTER_SUFFIXES = (".svc.cluster.local", ".cluster.local", ".svc")
-
-
-def _cluster_base(host: str) -> str | None:
-    """Base identity of a K8s service DNS name (short name == FQDN); None if not cluster-family."""
-    hl = (host or "").lower()
-    for suf in _CLUSTER_SUFFIXES:
-        if hl.endswith(suf):
-            return hl[: -len(suf)]
-    return "kubernetes.default" if hl.startswith("kubernetes.default") else None
-
-
 def _new_internal_hosts(text: str, cur: dict) -> list[str]:
     """Internal host keys named in `text` that aren't already known/out-of-scope. Collapses K8s
     service short-name/FQDN variants so one service isn't promoted as several hosts. Loopback
     (127/8) is never promoted — see ``netextract.extract_internal_hosts``."""
     from core.session import surface_ledger as _ledger
-    known = _known_hosts(cur)
-    known_bases = {b for b in (_cluster_base(k) for k in known) if b}
+    seen = {netextract.host_identity(k) for k in _known_hosts(cur)}
     new: list[str] = []
-    seen: set[str] = set()
-    seen_bases: set[str] = set()
-    for h in netextract.extract_internal_hosts(text or ""):
+    # Longest first, so of a service's variants named together the FQDN is the one kept.
+    for h in sorted(netextract.extract_internal_hosts(text or ""), key=lambda h: (-len(h), h)):
         hk = _ledger.host_key(h)
-        if not hk or hk in known or hk in seen:
-            continue
-        base = _cluster_base(hk)
-        if base and (base in known_bases or base in seen_bases):
-            continue          # a K8s short-name/FQDN variant of an already-known service
-        seen.add(hk)
-        if base:
-            seen_bases.add(base)
-        new.append(hk)
+        identity = netextract.host_identity(hk)
+        if hk and identity not in seen:
+            seen.add(identity)
+            new.append(hk)
     return new
 
 
@@ -150,7 +129,7 @@ def promote_internal_hosts(text: str, source: str = "") -> list[str]:
         # A genuine (non-metadata) internal host reached AFTER an 'no internal network' dismissal
         # CONTRADICTS it — trigger_gate alone won't re-open a not_applicable gate (same skills), so
         # re-open it once with a clear directive instead of silently skipping the pivot.
-        if any(h not in netextract._META_HOSTS for h in new):
+        if any(not netextract.is_metadata_host(h) for h in new):
             scan_session.reopen_gate_on_evidence(
                 "internal_network",
                 reason=f"internal host(s) reached post-dismissal: {', '.join(new[:5])}",

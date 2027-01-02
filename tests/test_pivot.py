@@ -12,6 +12,7 @@ import json
 
 import pytest
 
+from core import netextract
 from core.session import host_reach
 import core.session as scan_session
 import core.wishlist as wl
@@ -274,9 +275,9 @@ def test_probe_verdict():
 
 
 def test_host_in_collision_net():
-    assert engine.host_in_collision_net("172.20.0.2") is True
-    assert engine.host_in_collision_net("172.19.0.5:5000") is True
-    assert engine.host_in_collision_net("10.150.0.158") is False
+    assert netextract.in_smith_network("172.20.0.2") is True
+    assert netextract.in_smith_network("172.19.0.5:5000") is True
+    assert netextract.in_smith_network("10.150.0.158") is False
 
 
 # ── dispatcher: gate + reach crediting ──────────────────────────────────────────────

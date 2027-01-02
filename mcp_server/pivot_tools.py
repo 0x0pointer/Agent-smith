@@ -19,10 +19,10 @@ are actually reached, exactly the gap the investigation found. depth=danger / be
 from __future__ import annotations
 
 import json
-import re
 
 from core import cost as cost_tracker
 from core import logger as log
+from core import netextract
 from core import session as scan_session
 from core.session import host_reach
 from mcp_server._app import mcp, _ensure_dict, _record
@@ -33,8 +33,6 @@ from mcp_server.pivot.reach import probe_verdict, reach_verdicts
 _GATE_MSG = ("pivot() is deep-pivot only (depth=danger or scan_mode=benchmark). A normal scan "
              "raises a non-blocking wishlist 'scope' item for the operator to approve pivoting "
              "instead of auto-scanning hosts reached only through the perimeter.")
-
-_HOST_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,253})$")
 
 
 async def _http_sender(method="GET", url="", headers=None, body=None, timeout_s=20) -> dict:
@@ -78,11 +76,11 @@ def _promote(blob: str) -> None:
 
 
 def _collision_note(hosts) -> str | None:
-    hits = [h for h in (hosts or []) if _engine.host_in_collision_net(h)]
+    hits = [h for h in (hosts or []) if netextract.in_smith_network(h)]
     if not hits:
         return None
     return (f"NOTE: {', '.join(hits[:6])} sit in smith's own Docker ranges "
-            f"({', '.join(_engine.LOCAL_COLLISION_NETS)}). Through a foothold/tunnel they resolve "
+            f"({', '.join(netextract.SMITH_COLLISION_NETS)}). Through a foothold/tunnel they resolve "
             "on the REMOTE side (no self-collision); a DIRECT Kali scan of them would hit Kali's "
             "own neighbour — use pivot()/tunnel_scan, never a direct nmap.")
 
@@ -237,7 +235,7 @@ async def _do_tunnel_scan(opts: dict) -> dict:
     hosts = _hosts_opt(opts)
     ports = opts.get("ports") or list(_engine.DEFAULT_INTERNAL_PORTS)
     port_spec = ",".join(str(int(p)) for p in ports if 0 < int(p) < 65536)
-    host_spec = " ".join(h for h in hosts if _HOST_RE.match(str(h).strip()))
+    host_spec = " ".join(h for h in hosts if netextract.valid_host(h))
     # nmap over SOCKS MUST be a TCP connect scan (-sT); -Pn skips ICMP (blocked over proxy).
     cmd = f"nmap -sT -Pn -n -p {port_spec} {host_spec}"
     from tools import kali_runner

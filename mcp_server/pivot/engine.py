@@ -22,6 +22,8 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import quote
 
+from core.netextract import valid_host
+
 # A compact, high-signal internal service port set (scan breadth without a 1000-port
 # sweep through a slow foothold/SSRF channel).
 DEFAULT_INTERNAL_PORTS = (
@@ -29,25 +31,7 @@ DEFAULT_INTERNAL_PORTS = (
     6379, 8000, 8080, 8443, 9000, 9200, 11211, 27017,
 )
 
-# Smith's OWN pentest Docker networks. A DIRECT Kali scan of a target-claimed-internal
-# address in these ranges hits Kali's own neighbour (the bogus 172.20.0.2:5000 the
-# investigation caught). Every pivot class here probes THROUGH the target/tunnel, so the
-# collision can't occur — but we still FLAG an overlap so the operator understands a host
-# in this range resolves remotely, not on Kali's bridge.
-LOCAL_COLLISION_NETS = ("172.19.", "172.20.")
-
-_HOST_RE = re.compile(r"^(?:\d{1,3}(?:\.\d{1,3}){3}|[A-Za-z0-9_][A-Za-z0-9_.-]{0,253})$")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*([A-Z_]+)\s*\}\}")
-
-
-def host_in_collision_net(host: str) -> bool:
-    """True when ``host`` sits in smith's own Docker ranges (advisory flag only)."""
-    h = (host or "").split(":", 1)[0]
-    return any(h.startswith(n) for n in LOCAL_COLLISION_NETS)
-
-
-def _valid_host(h: str) -> bool:
-    return bool(_HOST_RE.match((h or "").strip()))
 
 
 def _valid_port(p) -> bool:
@@ -218,7 +202,7 @@ def build_blind_recon_cmd(hosts, ports, *, per_timeout: int = 2) -> str:
     ``timeout`` exit 124 == connect timed out (filtered / host down); exit 0 == open;
     anything else == connection refused (a TCP RST — the host is UP and routable from the
     foothold, which still proves network reach for pivot mapping)."""
-    hs = [h for h in hosts if _valid_host(h)]
+    hs = [h for h in hosts if valid_host(h)]
     ps = [str(int(p)) for p in ports if _valid_port(p)]
     if not hs or not ps:
         raise ValueError("blind_recon needs at least one valid host and port")
@@ -323,7 +307,7 @@ async def ssrf_scan(foothold: Foothold, hosts, ports=None, *, sender, timeout_s:
     results: dict[str, dict] = {}
     probes = 0
     for host in hosts:
-        if not _valid_host(host):
+        if not valid_host(host):
             continue
         rec = results.setdefault(host, {"open": [], "closed": [], "filtered": [], "error": []})
         for port in ports:
