@@ -18,7 +18,7 @@ _PLANNER_MAX = 4000
 _UPCOMING_DAYS = 180                  # how far ahead a producer's read-only plan view projects
 _UPCOMING_MAX = 500
 
-_SCAN_KEYS = ("target", "depth", "scope", "out_of_scope", "client", "model",
+_SCAN_KEYS = ("target", "codebase", "depth", "scope", "out_of_scope", "client", "model",
               "skills", "max_cost_usd", "max_time_minutes", "source", "notes")
 
 
@@ -40,11 +40,11 @@ def build(body: dict, producer: str, subject: str, status: str = "active") -> di
     (Source) that awaits operator acceptance. Raises ValueError (RecurrenceError is one)."""
     if not isinstance(body, dict):
         raise ValueError("request body must be an object")
-    # An operator schedule (status 'active') may be a white-box codebase scan with no
+    # An operator's own schedule (any status but 'proposed') may be a white-box codebase scan with no
     # live target, like New Scan; a producer proposal ('proposed') may not — its
     # codebase is stripped and a target is required. ``status`` is server-set per role
     # (not from the producer-supplied body), so this can't be spoofed by a producer.
-    payload = orchestrator.validate_scan_request(body, allow_codebase=(status == "active"))  # scan params
+    payload = orchestrator.validate_scan_request(body, allow_codebase=(status != "proposed"))  # scan params
     reason = str(body.get("reason") or "").strip()[:500]
     if reason:
         payload["proposal_reason"] = reason                # the producer's "why", shown in the Proposals tab

@@ -77,6 +77,7 @@ def test_run_token_scopes_sessions_and_session_log_to_run_workdir(monkeypatch, t
     monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{db_path}")
     monkeypatch.setenv("SMITH_DASHBOARD_AUTH", "1")
     monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
+    monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
 
     global_events = tmp_path / "global" / "logs" / "smith-events"
     _write_event_stream(global_events, "sess-a", "https://global-a.example", "GLOBAL A LEAK")

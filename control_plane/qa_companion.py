@@ -35,7 +35,6 @@ and continues; it never crashes the loop or the worker.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
@@ -60,12 +59,9 @@ def _session_status() -> str | None:
     ``core.paths.SESSION_FILE`` is this run's session.json because the process
     was started with ``SMITH_WORKDIR`` set to the run's workdir.
     """
+    from control_plane import run_record
     from core import paths as _paths
-    try:
-        data = json.loads(_paths.SESSION_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    status = data.get("status") if isinstance(data, dict) else None
+    status = run_record.read_workdir(_paths.SESSION_FILE.parent).get("status")
     return str(status) if status else None
 
 

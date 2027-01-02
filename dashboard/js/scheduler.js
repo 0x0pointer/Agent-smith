@@ -645,7 +645,7 @@ async function schSubmit(ev) {
   if (!target && !codebase) { _schErr('Enter a target URL, or a codebase folder for a code-only review.'); return false; }
   const body = { depth: _schV('sch-f-depth') };
   if (target) body.target = target;
-  if (codebase) body.codebase = codebase;
+  if (codebase || _schEditId) body.codebase = codebase;      // '' on an edit clears the folder
   const client = _schV('sch-f-client'); if (client) body.client = client;
   const model = _schV('sch-f-model'); if (model) body.model = model;
   const scope = _schV('sch-f-scope'); if (scope) body.scope = scope.split(',').map(s => s.trim()).filter(Boolean);

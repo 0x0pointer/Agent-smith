@@ -173,6 +173,8 @@ def raise_intervention(run_id: str, code: str, situation: str, options: list[str
         doc, path = load(run_id)
     except UnsafeRunPath:
         return False
+    if is_ended(doc):
+        return False                # its worker finished while the supervisor was deciding
     if doc.get("status") == "intervention_required" and isinstance(doc.get("intervention"), dict):
         return False
     return write(run_id, {"run_id": run_id, **doc, "status": "intervention_required",

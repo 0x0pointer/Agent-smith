@@ -96,3 +96,9 @@ def test_ending_an_unknown_run_creates_nothing(run):
     with pytest.raises(KeyError):
         run_record.end("run-nope", "stopped", "operator_stop")
     assert db.get_repository().get_run("run-nope") is None
+
+
+def test_a_finished_run_gets_no_new_prompt(run):
+    run_record.end("run-a", "complete", "operator_complete")
+    assert run_record.raise_intervention("run-a", "HIR_X", "stuck", ["SKIP"]) is False
+    assert run_record.load("run-a")[0]["status"] == "complete"

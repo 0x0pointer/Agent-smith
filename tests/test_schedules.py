@@ -63,3 +63,26 @@ def test_moving_a_scan_forgets_its_old_time(repo):
     schedules.edit(repo, repo.get_schedule(sched["id"]), {"run_at": (DAY + timedelta(days=3)).isoformat()})
     assert [o["id"] for o in repo.list_occurrences(schedule_id=sched["id"])] == [ran]
     assert repo.get_schedule(sched["id"])["run_at"].startswith("2031-05-08")
+
+
+def test_a_code_folder_survives_and_follows_an_edit(repo, tmp_path):
+    first, second = tmp_path / "a", tmp_path / "b"
+    first.mkdir(), second.mkdir()
+    sched = schedules.create(repo, schedules.build({"codebase": str(first), "depth": "recon", "schedule_kind": "once",
+                                                    "run_at": DAY.isoformat()}, "operator", ""))
+    repo.update_schedule(sched["id"], status="paused")
+    schedules.edit(repo, repo.get_schedule(sched["id"]), {"label": "x", "depth": "recon"})
+    assert repo.get_schedule(sched["id"])["payload"]["codebase"] == str(first.resolve())
+    schedules.edit(repo, repo.get_schedule(sched["id"]), {"codebase": str(second)})
+    assert repo.get_schedule(sched["id"])["payload"]["codebase"] == str(second.resolve())
+
+
+def test_how_a_run_behaves_survives_scheduling_for_the_operator_only(repo):
+    from control_plane import orchestrator
+    body = {"autonomous": True, "operator_gated": True, "model_profile": "small"}
+    payload = _once(DAY, **body)["payload"]
+    assert orchestrator._validate_scan_mode(payload) == "benchmark"
+    assert payload["operator_gated"] is True and payload["model_profile"] == "small"
+    proposed = schedules.build({"target": "https://t.example", "depth": "recon", "run_at": DAY.isoformat(), **body},
+                               "ci", "ci", status="proposed")["payload"]
+    assert orchestrator._validate_scan_mode(proposed) == "pentest" and "operator_gated" not in proposed

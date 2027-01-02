@@ -290,7 +290,8 @@ def _validate_scan_mode(payload: object) -> str:
     Benchmark mode is fully hands-off: the worker auto-resolves every would-be
     human-intervention pause (core.qa_agent.hir) instead of waiting for the operator.
     """
-    autonomous = isinstance(payload, dict) and bool(payload.get("autonomous"))
+    autonomous = isinstance(payload, dict) and (
+        bool(payload.get("autonomous")) or payload.get("scan_mode") == "benchmark")     # a stored schedule
     return "benchmark" if autonomous else "pentest"
 
 
@@ -604,6 +605,13 @@ def validate_scan_request(payload: object, allow_codebase: bool = False) -> dict
     if source:
         norm["source"] = source
     norm.update(extras)
+    if allow_codebase:                  # how the run behaves is the operator's choice, never a producer's
+        if _validate_operator_gated(payload):
+            norm["operator_gated"] = True
+        if profile := _validate_model_profile(payload):
+            norm["model_profile"] = profile
+    else:
+        norm["scan_mode"] = "pentest"
     if isinstance(payload, dict) and isinstance(payload.get("skills"), list):
         norm["skills"] = [str(s).strip() for s in payload["skills"] if str(s).strip()][:20]
     return norm
