@@ -208,6 +208,10 @@ def _escalate_no_progress_hir() -> None:
             "stuck mid-test. Decide how to close it out."
         )
         tried = [f"{n} consecutive respawns with no progress and no pending cells to test"]
+        from core.session.completion import last_blocked_by
+        blocked_by = last_blocked_by(_api._read_json(_api._SESSION_FILE))
+        if blocked_by:
+            tried.append(f"the last attempt to finish was blocked by: {'; '.join(blocked_by[:5])}")
         options = [
             "COMPLETE: accept the current findings + documented coverage gaps and finish",
             "GUIDE: point to untested surface (endpoints/findings to focus on) and resume",

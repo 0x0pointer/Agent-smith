@@ -4,6 +4,8 @@ import json
 from core import cost as cost_tracker
 from core import findings as findings_store
 from core import session as scan_session
+from core.coverage import health
+from core.session.completion_gates import _AI_TOOLS, _WEB_TOOLS, empty_matrix_rows
 from core.session.readiness import owed_gates
 
 import mcp_server.session_tools as _st
@@ -80,9 +82,10 @@ def _build_status_base(
             "candidate_endpoints": meta.get("candidate_endpoints", 0),
         },
     }
-    web_work_done = any(t in all_tools for t in ("httpx", "spider", "ffuf", "nuclei"))
-    ai_work_done = any(t in all_tools for t in ("garak", "transform"))
-    if meta.get("total_cells", 0) == 0 and web_work_done and not _st._has_ctf_flag(data):
+    empty = {b.kind for b in empty_matrix_rows(
+        ctf=_st._has_ctf_flag(data), web_work=bool(set(_WEB_TOOLS) & set(all_tools)),
+        ai_work=bool(set(_AI_TOOLS) & set(all_tools)))} if meta.get("total_cells", 0) == 0 else set()
+    if "coverage_empty_matrix" in empty:
         result["coverage_warning"] = (
             "MATRIX EMPTY: web tools have run but no endpoints are registered. "
             "Register every discovered endpoint with report(action='coverage', "
@@ -91,7 +94,7 @@ def _build_status_base(
             "per-cell testing and prevents you from forgetting which params you tested. "
             "complete_scan will be blocked until at least one endpoint is registered."
         )
-    elif meta.get("total_cells", 0) == 0 and ai_work_done and not _st._has_ctf_flag(data):
+    elif "coverage_empty_ai_matrix" in empty:
         result["coverage_warning"] = (
             "MATRIX EMPTY: AI red-team tools have run but no LLM/MCP endpoint is registered. "
             "Register the chat/LLM endpoint with report(action='coverage', data={'type':'endpoint', "
@@ -151,7 +154,7 @@ def _add_status_work_queue(result: dict, cov: dict) -> None:
     """Append next_work queue to the status result dict (in-place)."""
     all_cells = cov.get("matrix", [])
     ep_map = {ep["id"]: ep["path"] for ep in cov.get("endpoints", [])}
-    pending_cells = [c for c in all_cells if c["status"] == "pending"]
+    pending_cells = [c for c in all_cells if c["status"] == "pending" and health.is_outstanding(c)]
     in_progress_cells = [c for c in all_cells if c["status"] == "in_progress"]
     if not in_progress_cells and not pending_cells:
         return

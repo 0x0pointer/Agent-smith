@@ -26,10 +26,7 @@ from core.session.readiness import Evidence, Readiness, _is_high, owed_skills_by
 # Endpoint-default / cross-cutting cell types — closed by Phase 0 auto-close, NOT by the model
 # mapping its exploitation findings. Excluded when checking that injection findings are reflected
 # in the matrix.
-CROSSCUTTING_CELL_TYPES = {
-    "cors", "csrf", "security_headers", "cache",
-    "rate_limit", "method_tampering", "jwt", "race", "bfla",
-}
+CROSSCUTTING_CELL_TYPES = health.NO_AUTOCLOSER_TYPES | {"cors", "csrf", "security_headers", "cache"}
 # Keywords that mark a finding as an injection-class exploit — one that SHOULD be reflected as a
 # vulnerable injection cell in the matrix.
 INJECTION_FINDING_KEYWORDS = (
@@ -205,7 +202,9 @@ def surface_rows(gap: SurfaceGap | None, nudged: str | None) -> list[Blocker]:
 
 # ── findings ────────────────────────────────────────────────────────────────────────────
 
-def lead_rows(findings_data: Mapping | None) -> list[Blocker]:
+def pending_leads(findings_data: Mapping | None) -> list[tuple[dict, dict]]:
+    """(finding, lead) for every escalation lead still pending on a finding that is not a false
+    positive. Completion, status, the recovery brief and the response envelope count these."""
     pending: list[tuple[dict, dict]] = []
     fd = findings_data if isinstance(findings_data, Mapping) else {}
     for f in fd.get("findings", []) or []:
@@ -214,6 +213,11 @@ def lead_rows(findings_data: Mapping | None) -> list[Blocker]:
         for lead in _ph.lead_dicts(f):
             if lead.get("status") == "pending":
                 pending.append((f, lead))
+    return pending
+
+
+def lead_rows(findings_data: Mapping | None) -> list[Blocker]:
+    pending = pending_leads(findings_data)
     if not pending:
         return []
     ev: list[Evidence] = []

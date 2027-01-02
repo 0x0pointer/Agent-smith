@@ -68,13 +68,9 @@ def get_state() -> dict:
 
     # Pending escalation leads count
     try:
-        from core.findings import findings_store
-        findings_data = findings_store._load()
-        pending_escalations = sum(
-            1 for f in findings_data.get("findings", [])
-            for lead in f.get("escalation_leads", [])
-            if lead.get("status") == "pending"
-        )
+        from core import findings
+        from core.session.completion_gates import pending_leads
+        pending_escalations = len(pending_leads(findings._load()))
     except Exception:
         pending_escalations = 0
 

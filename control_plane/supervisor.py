@@ -414,6 +414,8 @@ def _pause_stalled(repo, doc: dict, signals, decision, record: dict, now: float)
     to answer, and a prompt that can't be raised helps nobody: those are stopped (resumable)."""
     run_id, mins, (findings_n, cells_n) = record["run_id"], int(decision.frozen_for // 60), signals.output
     worker.stop(run_id)                         # halt the unproductive churn
+    from core.session.completion import last_blocked_by
+    blocked_by = last_blocked_by(doc)
     raised = False
     if doc.get("scan_mode") != "benchmark":
         try:
@@ -421,7 +423,9 @@ def _pause_stalled(repo, doc: dict, signals, decision, record: dict, now: float)
                 run_id, HIR_STALLED_DEPTH,
                 f"The scan has run {mins} min with no new findings and no new coverage cells "
                 f"(held at {findings_n} findings / {cells_n} cells) while still making tool calls — "
-                "it looks stuck repeating unproductive work. How should it proceed?",
+                "it looks stuck repeating unproductive work."
+                + (f" Its last attempt to finish was blocked by: {'; '.join(blocked_by[:5])}." if blocked_by else "")
+                + " How should it proceed?",
                 _STALL_HIR_OPTIONS)
         except Exception:
             _log.exception("supervisor: raising stall HIR for %s failed", run_id)

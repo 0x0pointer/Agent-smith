@@ -280,8 +280,8 @@ def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None,
 _COUNTER_KEYS = ("completion",) + C.LEGACY_COUNTER_KEYS
 
 
-def _write_counters(counters: C.Counters) -> bool:
-    """``counters`` → the session doc (only the counter keys), ONE flush — skipped when the doc
+def _write_counters(counters: C.Counters, verdict: dict | None = None) -> bool:
+    """``counters`` (and the verdict, for readers outside this process) → the session doc, ONE flush — skipped when the doc
     already holds exactly these values. An external write since the last load (the dashboard /
     control plane) is reconciled first so only the counter keys are overwritten. Returns whether
     a flush happened."""
@@ -290,9 +290,12 @@ def _write_counters(counters: C.Counters) -> bool:
     cur = ss.get()
     if not cur:
         return False
-    before = {k: cur.get(k) for k in _COUNTER_KEYS}
+    keys = (*_COUNTER_KEYS, C.VERDICT_KEY)
+    before = {k: cur.get(k) for k in keys}
     counters.to_doc(cur)
-    if {k: cur.get(k) for k in _COUNTER_KEYS} == before:
+    if verdict is not None:
+        cur[C.VERDICT_KEY] = verdict
+    if {k: cur.get(k) for k in keys} == before:
         return False
     ss._flush()
     return True
@@ -351,7 +354,7 @@ def apply(v: C.Verdict, notes: str | None = None) -> C.Verdict:
     # C2b: what the doc held before a finalize verdict's counter reset, restored on a no-op.
     before = _safe(doc_counters, None) if v.finalize is not None else None
     if v.counters is not None:
-        step("counters", lambda: _write_counters(v.counters))
+        step("counters", lambda: _write_counters(v.counters, v.to_doc()))
     step("log", lambda: _log(v))
     if v.hir is not None:
         step(f"hir:{v.hir.code}", lambda: raise_hir(v.hir, v.readiness))

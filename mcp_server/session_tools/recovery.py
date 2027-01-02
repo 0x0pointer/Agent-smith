@@ -5,6 +5,7 @@ from core.run_status import FINISHED
 from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
+from core.session.completion_gates import pending_leads
 from core.session.readiness import owed_gates
 
 from .recovery_build import (
@@ -190,16 +191,11 @@ def _do_recovery():
 
     # Findings with pending escalation leads
     data = findings_store._load()
-    pending_escalations = []
-    for f in data.get("findings", []):
-        leads = [l for l in f.get("escalation_leads", [])
-                 if isinstance(l, dict) and l.get("status") == "pending"]
-        if leads:
-            pending_escalations.append({
-                "finding_id": f["id"],
-                "title": f["title"],
-                "pending_leads": [l.get("lead") for l in leads],
-            })
+    leads_by_finding: dict = {}
+    for f, lead in pending_leads(data):
+        leads_by_finding.setdefault(f["id"], {"finding_id": f["id"], "title": f["title"], "pending_leads": []}
+                                    )["pending_leads"].append(lead.get("lead"))
+    pending_escalations = list(leads_by_finding.values())
 
     # Saturation-driven phase transition (exploit → coverage → synthesis), then read the
     # current phase so the next-call + brief are phase-aware.

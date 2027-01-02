@@ -34,6 +34,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping
 
+from core.coverage import health
 from core.run_status import FINISHED
 
 from core.session.readiness import Evidence, Readiness
@@ -525,6 +526,17 @@ class HirRequest:
 _BLOCKING_OUTCOMES = frozenset({"blocked", "escalate", "terminate_partial"})
 
 
+VERDICT_KEY = "completion_verdict"    # where the last verdict is kept in the session doc
+
+
+def last_blocked_by(doc: Mapping | None) -> list[str]:
+    """What the last completion attempt was blocked by, as code-owned text, for readers outside the
+    worker (the supervisor, the watchdog, the dashboard). Empty when it was not blocked."""
+    stored = (doc or {}).get(VERDICT_KEY)
+    rows = stored.get("blockers") if isinstance(stored, dict) else None
+    return [str(b["tag"]) for b in rows or [] if isinstance(b, dict) and b.get("tag")]
+
+
 @dataclass(frozen=True)
 class Verdict:
     outcome: str
@@ -543,6 +555,12 @@ class Verdict:
 
     def __post_init__(self):
         _check_invariants(self)
+
+    def to_doc(self) -> dict:
+        """The verdict as the session doc keeps it: code-owned text only, no target data."""
+        return {"outcome": self.outcome,
+                "blockers": [{"kind": b.kind, "tag": b.tag, "why": b.why, "count": b.count,
+                              "operator": b.effective_discharger == "operator"} for b in self.blockers]}
 
     def top(self) -> Blocker | None:
         """What condensed shows: the blocker with the lowest (priority, collection index)."""
@@ -892,7 +910,7 @@ def nudge(pre: PreInputs) -> Verdict | None:
 
 def _pending_cells(matrix: Mapping | None) -> int:
     cells = (matrix or {}).get("matrix", []) if isinstance(matrix, Mapping) else []
-    return sum(1 for c in cells or [] if isinstance(c, dict) and c.get("status") == "pending")
+    return health.counts(cells or [])["outstanding"]
 
 
 def _directive(inp: CompletionInputs, thorough_pass: tuple[int, int] | None = None) -> Directive:

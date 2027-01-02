@@ -105,11 +105,11 @@ def test_blocked_counters_reach_the_doc_with_one_flush(live, monkeypatch):
     real_write, real_flush = run_mod._write_counters, scan_session._flush
     flushes_in_write = []
 
-    def write(counters):
+    def write(counters, verdict=None):
         n = []
         monkeypatch.setattr(scan_session, "_flush", lambda *a, **k: n.append(1) or real_flush())
         try:
-            return real_write(counters)
+            return real_write(counters, verdict)
         finally:
             monkeypatch.setattr(scan_session, "_flush", real_flush)
             flushes_in_write.append(len(n))
@@ -118,7 +118,11 @@ def test_blocked_counters_reach_the_doc_with_one_flush(live, monkeypatch):
     assert v.outcome == "blocked" and v.counters.attempts == 1
     assert v.applied[0] == "counters" and flushes_in_write == [1]
     doc = _disk()
-    assert doc["completion"]["attempts"] == 1 and doc["completion"]["attempts"] == 1   # H5
+    assert doc["completion"]["attempts"] == 1
+    # The same write carries the verdict, for the dashboard and the supervisor.
+    stored = doc[run_mod.C.VERDICT_KEY]
+    assert stored["outcome"] == "blocked" and len(stored["blockers"]) == len(v.blockers)
+    assert run_mod.C.last_blocked_by(doc) == [b.tag for b in v.blockers]
 
 
 def test_counters_write_is_skipped_when_unchanged(live, monkeypatch):
