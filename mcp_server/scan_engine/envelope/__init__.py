@@ -11,7 +11,6 @@ tests that patch attributes on this module.
 """
 from __future__ import annotations
 
-import re
 
 from mcp_server.scan_engine.artifacts import store_artifact
 from mcp_server.scan_engine.budget import enforce_budget, get_tool_budget, get_profile
@@ -139,51 +138,6 @@ def _attribute_http_surface_coverage(tool: str, ctx: dict) -> None:
         pass
 
 
-_REACH_POS = (
-    "open port", "http/1", "http/2", "200 ok",
-    "status: 2", "status: 3", "status: 4", "status: 5", "banner",
-)
-_REACH_MAX = 20_000
-
-
-_REACH_POS_VETO = re.compile(r"\b(?:no|0) open ports?\b", re.IGNORECASE)
-_PORT_SCAN_CMD_RE = re.compile(r"^\s*(?:sudo\s+)?(?:proxychains4?\s+(?:-q\s+)?)?(nmap|naabu)\b")
-_NMAP_NO_PING_RE = re.compile(r"(?<!\S)-P(?:n|0)\b", re.IGNORECASE)
-
-
-def _structured_contact(result) -> bool:
-    """Positive contact evidence that is NOT attributable per host (structured evidence /
-    summary keywords). Only used to credit a scan that targeted exactly ONE host; it never
-    marks a host unreachable."""
-    ev = getattr(result, "evidence", {}) or {}
-    if isinstance(ev, dict) and (ev.get("ports") or ev.get("findings") or ev.get("tech")
-                                 or ev.get("status") or ev.get("server")):
-        return True
-    s = f"{getattr(result, 'summary', '')}".lower()
-    if _REACH_POS_VETO.search(s):        # "no open ports found" contains "open port"
-        return False
-    return any(m in s for m in _REACH_POS)
-
-
-def _evidence_hosts(result) -> set[str]:
-    """Hosts the summarizer's STRUCTURED evidence names as contacted — naabu
-    ``evidence['hosts']`` (hosts with an open port) and ``ports`` entries carrying host/ip.
-    Attributable per host, so usable however many hosts were targeted."""
-    ev = getattr(result, "evidence", {}) or {}
-    if not isinstance(ev, dict):
-        return set()
-    named: set[str] = set()
-    for h in ev.get("hosts") or []:
-        if isinstance(h, str):
-            named.add(h)
-        elif isinstance(h, dict):
-            named.update(str(h[k]) for k in ("host", "ip") if h.get(k))
-    for p in ev.get("ports") or []:
-        if isinstance(p, dict):
-            named.update(str(p[k]) for k in ("host", "ip") if p.get(k))
-    return {n.strip().lower() for n in named if n and n.strip() not in ("?", "")}
-
-
 def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> None:
     """Deep-pivot (danger/benchmark), fail-soft, NON-BLOCKING:
       1) PROMOTE internal hosts from ANY tool's output (not just finding-prose/http_request) —
@@ -200,54 +154,15 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
         text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
         _pivot.handle_internal_host_discovery(text, source=tool)
         from core.session import surface_ledger as _ledger
-        from mcp_server.pivot.command import describe
-        from mcp_server.pivot.reach import reach_verdicts, mentions_host, REACHED, DEAD_END
+        from mcp_server.pivot.reach import observe, REACHED, DEAD_END
         na = (_sess.get().get("surface_coverage") or {}).get("network-assess") or {}
-        promoted = [h for h in na.get("discovered", []) if h]
-        if not promoted:
-            return
-        out = (raw_output or "")[:_REACH_MAX]
-        command = str(ctx.get("command") or "")
-        named, probe_out, proxied = describe(tool, ctx, out)
-        requested = [h for h in promoted if mentions_host(named, h)]
-        ev_hosts = _evidence_hosts(result)
-        targeted = [h for h in promoted
-                    if h in requested or h.lower() in ev_hosts or mentions_host(probe_out, h)]
-        if not targeted:
-            return
-        cmd_m = _PORT_SCAN_CMD_RE.match(command)
-        scanner = tool if tool in ("nmap", "naabu") else (cmd_m.group(1) if cmd_m else "")
-        # nmap WITHOUT -Pn prints "Host is up" only for hosts that answered discovery. Only
-        # known when we see the command line (kali); scan(tool='nmap') hides its flags.
-        if tool == "nmap":
-            # scan(tool='nmap'): discovery runs unless the caller's flags disable it.
-            host_up = not _NMAP_NO_PING_RE.search(str(ctx.get("flags") or ""))
-        else:
-            host_up = bool(cmd_m and cmd_m.group(1) == "nmap" and not _NMAP_NO_PING_RE.search(command))
-        # Through a SOCKS tunnel the proxy answers connects / pings itself, so closed ports,
-        # "Host is up" and silence prove nothing — only open ports count.
-        # (``proxied``, from describe().) Hosts are judged on probe output. Only when the call named exactly ONE host is all of
-        # its output about that host.
-        kw = {"port_scan": bool(scanner), "proxied": proxied, "host_up_is_evidence": host_up}
-        verdicts = reach_verdicts(probe_out, targeted, **kw)
-        if len(requested) == 1:
-            verdicts.update(reach_verdicts(out, requested, **kw))
-        for h in targeted:
-            if h.lower() in ev_hosts:
-                verdicts[h] = REACHED
-        # Whole-result contact evidence (a status, an open port) belongs to the ONE host the call
-        # was pointed at — never to a host that only appears in the output.
-        if (targeted == requested and len(requested) == 1
-                and verdicts[requested[0]] != DEAD_END and _structured_contact(result)):
-            verdicts[requested[0]] = REACHED
+        verdicts = observe(tool, ctx, result, raw_output, na.get("discovered", []))
         # Reached first: a NEW reach re-opens earlier dead-ends, so recording a dead-end from
         # this same output before a reach would undo it.
-        for h in targeted:
-            if verdicts[h] == REACHED:
-                _ledger.record_host_scanned(h, True)
-        for h in targeted:
-            if verdicts[h] == DEAD_END:
-                _ledger.record_host_scanned(h, False)
+        for h in (h for h, v in verdicts.items() if v == REACHED):
+            _ledger.record_host_scanned(h, True)
+        for h in (h for h, v in verdicts.items() if v == DEAD_END):
+            _ledger.record_host_scanned(h, False)
     except Exception:
         pass
 

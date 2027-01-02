@@ -17,7 +17,8 @@ import core.wishlist as wl
 from core.session import surface_ledger as ledger
 from mcp_server import pivot as engine
 from mcp_server.pivot.engine import _ssrf_mapping
-from mcp_server.pivot_tools import pivot, _is_dead_end
+from mcp_server.pivot.reach import probe_verdict
+from mcp_server.pivot_tools import pivot
 
 
 # ── foothold parsing / validation ────────────────────────────────────────────────
@@ -263,12 +264,12 @@ async def test_tunnel_down_is_fail_soft():
 
 # ── dead-end classification helper ──────────────────────────────────────────────────
 
-def test_is_dead_end():
-    assert _is_dead_end({"reached": False, "timeout": [22], "open": []}) is True
-    assert _is_dead_end({"reached": False, "filtered": [22]}) is True
-    assert _is_dead_end({"reached": True, "timeout": [22]}) is False      # reached wins
-    assert _is_dead_end({"reached": False, "error": [22]}) is False       # template error, not dead-end
-    assert _is_dead_end({"reached": False}) is False                      # no evidence either way
+def test_probe_verdict():
+    assert probe_verdict({"reached": False, "timeout": [22], "open": []}) == "dead_end"
+    assert probe_verdict({"reached": False, "filtered": [22]}) == "dead_end"
+    assert probe_verdict({"reached": True, "timeout": [22]}) == "reached"      # reached wins
+    assert probe_verdict({"reached": False, "error": [22]}) == "unknown"       # template error, not dead-end
+    assert probe_verdict({"reached": False}) == "unknown"                      # no evidence either way
 
 
 def test_host_in_collision_net():

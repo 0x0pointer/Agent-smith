@@ -27,6 +27,7 @@ from core import session as scan_session
 from mcp_server._app import mcp, _ensure_dict, _record
 from mcp_server import pivot as _engine
 from mcp_server.http_tools import http_probe
+from mcp_server.pivot.reach import DEAD_END, REACHED, probe_verdict, reach_verdicts
 
 _GATE_MSG = ("pivot() is deep-pivot only (depth=danger or scan_mode=benchmark). A normal scan "
              "raises a non-blocking wishlist 'scope' item for the operator to approve pivoting "
@@ -58,34 +59,19 @@ def _store(result: dict, label: str = "pivot") -> None:
         pass
 
 
-def _is_dead_end(rec: dict) -> bool:
-    """A host probed through a working foothold that answered only with timeouts/filtered
-    (never open/refused/closed, and no template error) is a documented dead-end — credit it
-    so it stops blocking completion WITHOUT a false 'covered' claim."""
-    if rec.get("reached"):
-        return False
-    neg = rec.get("timeout") or rec.get("filtered")
-    err = rec.get("error")
-    return bool(neg) and not err
-
-
-def _credit_reach(results: dict) -> dict:
+def _credit_reach(verdicts: dict[str, str]) -> dict:
     """Credit every probed host to the surface ledger: reached ⇒ network-assess covered
     (flips ``pivot_reachable``, drains the blocker); dead-end ⇒ documented unreachable."""
-    credited = {"reached": [], "dead_end": []}
+    credited = {"reached": [h for h, v in verdicts.items() if v == REACHED],
+                "dead_end": [h for h, v in verdicts.items() if v == DEAD_END]}
     try:
         from core.session import surface_ledger as _ledger
-        recs = [(h, r) for h, r in (results or {}).items() if isinstance(r, dict)]
         # Reached first: a NEW reach re-opens earlier dead-ends (record_host_scanned), so a
         # dead-end from this same probe must be recorded after it or it would be undone.
-        for host, rec in recs:
-            if rec.get("reached"):
-                _ledger.record_host_scanned(host, True)
-                credited["reached"].append(host)
-        for host, rec in recs:
-            if not rec.get("reached") and _is_dead_end(rec):
-                _ledger.record_host_scanned(host, False)
-                credited["dead_end"].append(host)
+        for host in credited["reached"]:
+            _ledger.record_host_scanned(host, True)
+        for host in credited["dead_end"]:
+            _ledger.record_host_scanned(host, False)
     except Exception:
         pass
     return credited
@@ -211,7 +197,8 @@ async def _do_blind_recon(opts: dict) -> dict:
                                     timeout_s=int(opts.get("timeout_s", 60)),
                                     per_timeout=int(opts.get("per_timeout", 2)))
     _promote(res["exec"].get("stdout", "") + " " + " ".join(hosts))
-    res["credited"] = _credit_reach(res.get("results", {}))
+    res["credited"] = _credit_reach(
+        {h: probe_verdict(r) for h, r in res.get("results", {}).items()})
     note = _collision_note(hosts)
     if note:
         res["note"] = note
@@ -228,7 +215,8 @@ async def _do_ssrf_scan(opts: dict) -> dict:
                                   timeout_s=int(opts.get("timeout_s", 15)),
                                   baseline_hostport=baseline_hostport)
     _promote(" ".join(hosts))
-    res["credited"] = _credit_reach(res.get("results", {}))
+    res["credited"] = _credit_reach(
+        {h: probe_verdict(r) for h, r in res.get("results", {}).items()})
     note = _collision_note(hosts)
     if note:
         res["note"] = note
@@ -270,30 +258,13 @@ async def _do_tunnel_scan(opts: dict) -> dict:
     from tools import kali_runner
     out = await kali_runner.exec_command(cmd, timeout=int(opts.get("timeout_s", 300)), proxy=proxy)
     _promote(out or "")
-    results = _parse_nmap_reach(out or "", hosts)
+    # proxied: over SOCKS a "closed" port is the proxy's own refusal, not an answer from the host.
+    results = reach_verdicts(out or "", hosts, proxied=True)
     credited = _credit_reach(results)
     res = {"proxy": proxy, "command": cmd, "results": results, "credited": credited,
            "output": (out or "")[:8000]}
     _store(res, "pivot_tunnel_scan")
     return res
-
-
-def _parse_nmap_reach(out: str, hosts) -> dict:
-    """Per-host reach from nmap -sT -Pn output over the tunnel, attributed per
-    ``Nmap scan report for`` block (``-Pn`` prints 'Host is up' for EVERY host, so it is no
-    evidence). An open port ⇒ reached; only filtered/down ⇒ dead-end; anything else is left
-    unknown (not credited either way). ``proxied=True``: over SOCKS a 'closed' port is the
-    proxy's own refusal, not a target RST."""
-    from mcp_server.pivot.reach import reach_verdicts, REACHED, DEAD_END
-    verdicts = reach_verdicts(out or "", hosts, proxied=True)
-    results = {}
-    for h in hosts:
-        v = verdicts.get(str(h).strip())
-        rec = {"open": [], "reached": v == REACHED}
-        if v == DEAD_END:
-            rec["timeout"] = [1]  # affirmative negative evidence → dead-end via _is_dead_end
-        results[h] = rec
-    return results
 
 
 def _last_pivot_proxy() -> str | None:

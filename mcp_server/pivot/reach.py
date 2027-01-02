@@ -1,7 +1,8 @@
 """Per-host reach verdicts from raw probe output (nmap / nc / bash /dev/tcp / curl).
 
-ONE place that turns tool output into "did we reach host X?", so the envelope hook and
-``pivot(action='tunnel_scan')`` agree. The output is split per host — nmap
+ONE place that turns a tool call into "did we reach host X?": ``observe`` judges any tool call
+(the envelope hook), ``reach_verdicts`` raw scanner output (``pivot(action='tunnel_scan')``) and
+``probe_verdict`` a record of the pivot engine. The output is split per host — nmap
 ``Nmap scan report for`` blocks, and single lines that name exactly one targeted host —
 and each host gets its own verdict:
 
@@ -16,6 +17,8 @@ Hosts are matched on word boundaries, so ``10.0.0.1`` never matches ``10.0.0.12`
 from __future__ import annotations
 
 import re
+
+from mcp_server.pivot.command import describe
 
 REACHED = "reached"
 DEAD_END = "dead_end"
@@ -206,3 +209,93 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
         else:
             out[h] = UNKNOWN
     return out
+
+
+def probe_verdict(rec: dict) -> str:
+    """Verdict on one host record of the pivot engine (``blind_recon`` / ``ssrf_scan``). The probe
+    ran through a working foothold, so silence is a dead-end, unless a template error explains it."""
+    if rec.get("reached"):
+        return REACHED
+    if (rec.get("timeout") or rec.get("filtered")) and not rec.get("error"):
+        return DEAD_END
+    return UNKNOWN
+
+
+# ── a whole tool call ────────────────────────────────────────────────────────────
+
+_CONTACT_MARKERS = (
+    "open port", "http/1", "http/2", "200 ok",
+    "status: 2", "status: 3", "status: 4", "status: 5", "banner",
+)
+_OUTPUT_MAX = 20_000
+_CONTACT_VETO_RE = re.compile(r"\b(?:no|0) open ports?\b", re.IGNORECASE)
+_PORT_SCAN_CMD_RE = re.compile(r"^\s*(?:sudo\s+)?(?:proxychains4?\s+(?:-q\s+)?)?(nmap|naabu)\b")
+_NMAP_NO_PING_RE = re.compile(r"(?<!\S)-P(?:n|0)\b", re.IGNORECASE)
+
+
+def _structured_contact(result) -> bool:
+    """Positive contact evidence that is NOT attributable per host (structured evidence /
+    summary keywords). Only used to credit a scan that targeted exactly ONE host; it never
+    marks a host unreachable."""
+    ev = getattr(result, "evidence", {}) or {}
+    if isinstance(ev, dict) and (ev.get("ports") or ev.get("findings") or ev.get("tech")
+                                 or ev.get("status") or ev.get("server")):
+        return True
+    s = f"{getattr(result, 'summary', '')}".lower()
+    if _CONTACT_VETO_RE.search(s):        # "no open ports found" contains "open port"
+        return False
+    return any(m in s for m in _CONTACT_MARKERS)
+
+
+def _evidence_hosts(result) -> set[str]:
+    """Hosts the summarizer's STRUCTURED evidence names as contacted — naabu
+    ``evidence['hosts']`` (hosts with an open port) and ``ports`` entries carrying host/ip.
+    Attributable per host, so usable however many hosts were targeted."""
+    ev = getattr(result, "evidence", {}) or {}
+    if not isinstance(ev, dict):
+        return set()
+    named: set[str] = set()
+    for h in ev.get("hosts") or []:
+        if isinstance(h, str):
+            named.add(h)
+        elif isinstance(h, dict):
+            named.update(str(h[k]) for k in ("host", "ip") if h.get(k))
+    for p in ev.get("ports") or []:
+        if isinstance(p, dict):
+            named.update(str(p[k]) for k in ("host", "ip") if p.get(k))
+    return {n.strip().lower() for n in named if n and n.strip() not in ("?", "")}
+
+
+def observe(tool: str, ctx: dict, result, raw_output: str, promoted) -> dict[str, str]:
+    """Verdicts for the promoted hosts this tool call was about (named by the call, its structured
+    evidence or its probe output). A host it does not concern is left out."""
+    promoted = [h for h in promoted if h]
+    out = (raw_output or "")[:_OUTPUT_MAX]
+    command = str(ctx.get("command") or "")
+    named, probe_out, proxied = describe(tool, ctx, out)
+    requested = [h for h in promoted if mentions_host(named, h)]
+    ev_hosts = _evidence_hosts(result)
+    targeted = [h for h in promoted
+                if h in requested or h.lower() in ev_hosts or mentions_host(probe_out, h)]
+    if not targeted:
+        return {}
+    scan_cmd = _PORT_SCAN_CMD_RE.match(command)
+    # nmap WITHOUT -Pn prints "Host is up" only for hosts that answered discovery.
+    if tool == "nmap":
+        host_up = not _NMAP_NO_PING_RE.search(str(ctx.get("flags") or ""))
+    else:
+        host_up = bool(scan_cmd and scan_cmd.group(1) == "nmap" and not _NMAP_NO_PING_RE.search(command))
+    kw = {"port_scan": tool in ("nmap", "naabu") or bool(scan_cmd), "proxied": proxied,
+          "host_up_is_evidence": host_up}
+    verdicts = reach_verdicts(probe_out, targeted, **kw)
+    if len(requested) == 1:     # the call named ONE host, so all of its output is about that host
+        verdicts.update(reach_verdicts(out, requested, **kw))
+    for h in targeted:
+        if h.lower() in ev_hosts:
+            verdicts[h] = REACHED
+    # Whole-result contact evidence (a status, an open port) belongs to the ONE host the call was
+    # pointed at, never to a host that only appears in the output.
+    if (targeted == requested and len(requested) == 1
+            and verdicts[requested[0]] != DEAD_END and _structured_contact(result)):
+        verdicts[requested[0]] = REACHED
+    return verdicts

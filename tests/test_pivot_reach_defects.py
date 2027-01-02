@@ -125,7 +125,7 @@ async def test_tunnel_scan_credits_only_hosts_with_open_ports(danger_session, mo
         "proxy": "socks5://127.0.0.1:1080", "hosts": hosts, "ports": [22, 6379]}))
     assert out["credited"]["reached"] == ["10.20.0.1"]
     assert sorted(out["credited"]["dead_end"]) == ["10.20.0.2", "10.20.0.3"]
-    assert out["results"]["10.20.0.2"]["reached"] is False
+    assert out["results"]["10.20.0.2"] == "dead_end"
 
 
 # ── the verdict function itself ───────────────────────────────────────────────
