@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import dataclasses
 
+from core.run_status import FINISHED
 from core import logger as log
 from core.session import completion as C
 
@@ -268,7 +269,7 @@ def finalize_now(quality_gate: str, stop_reason: str, notes: str | None = None,
     ss.complete(notes=text or default_notes or FINALIZE_NOTES, stop_reason=stop_reason,
                 quality_gate=quality_gate)
     status = (ss.get() or {}).get("status")
-    if status not in C._terminal_statuses():
+    if status not in FINISHED:
         return False
     schedule_digest()
     return True

@@ -59,7 +59,6 @@ from .recovery import (
     _INJECTION_TOOL_MAP,
     _determine_resume_step,
     _check_coverage_integrity,
-    _TERMINAL_SCAN_STATUSES,
     _terminal_recovery_brief,
     _do_recovery,
 )

@@ -36,6 +36,7 @@ from pathlib import Path
 from urllib import request as urllib_request
 
 from core import db as _db
+from core.run_status import ACTIVE
 
 from . import orchestrator
 
@@ -101,7 +102,7 @@ def poll_sources() -> int:
         return 0
     queued = 0
     for row in repo.list_runs():
-        if str(row.get("status") or "") not in orchestrator._ACTIVE_STATUSES:
+        if str(row.get("status") or "") not in ACTIVE:
             continue
         run_id = str(row["run_id"])
         source = _run_source(row)
@@ -201,7 +202,7 @@ def dispatch() -> int:
     started = 0
     for row in repo.list_runs():
         status = str(row.get("status") or "")
-        if status not in orchestrator._ACTIVE_STATUSES or status == "intervention_required":
+        if status not in ACTIVE or status == "intervention_required":
             continue                               # ended, or paused for the operator's decision
         run_id = str(row["run_id"])
         if orchestrator._worker_alive(orchestrator._worker_pid(repo, run_id)):

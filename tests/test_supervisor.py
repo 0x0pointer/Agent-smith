@@ -706,8 +706,8 @@ def _bump_heartbeat(workdir: Path, seq: int, ts: float) -> None:
 
 def _make_contained_run(repo, monkeypatch, tmp_path, run_id, *, scan_mode="pentest",
                         status="running"):
-    """A run whose workdir sits UNDER RUNTIME_ROOT/runs (so orchestrator._contained_workdir
-    accepts it) with a real session.json — needed to exercise raise_run_intervention, which
+    """A run whose workdir sits UNDER RUNTIME_ROOT/runs (so run_record.contained_workdir
+    accepts it) with a real session.json — needed to exercise raise_intervention, which
     the stall-breaker now uses instead of a hard stop."""
     monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
     workdir = tmp_path / "runs" / run_id
@@ -774,7 +774,7 @@ def test_stalled_run_with_pending_cells_steers_not_pauses(repo, monkeypatch, tmp
          patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
          patch.object(orchestrator, "_end_run") as end, \
          patch.object(orchestrator, "resume_run") as rr, \
-         patch.object(orchestrator, "raise_run_intervention") as hir, \
+         patch.object(orchestrator.run_record, "raise_intervention") as hir, \
          patch("core.steering.steering_queue.add_directive", return_value="steer-1") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-steer"), t0) is None          # arm
         _bump_heartbeat(wd, seq=99, ts=t0 + supervisor._STALL_SECONDS)   # churning, output frozen
@@ -807,7 +807,7 @@ def test_stall_kept_alive_when_budget_spent_but_cells_pending(repo, monkeypatch,
          patch.object(orchestrator, "_stop_worker", return_value=[]) as stop, \
          patch.object(orchestrator, "_end_run", return_value={"status": "stopped"}) as end, \
          patch.object(orchestrator, "resume_run") as rr, \
-         patch.object(orchestrator, "raise_run_intervention") as hir, \
+         patch.object(orchestrator.run_record, "raise_intervention") as hir, \
          patch.object(supervisor, "_notify") as notify, \
          patch("core.steering.steering_queue.add_directive") as steer:
         assert supervisor.supervise_run(repo, repo.get_run("run-loop"), t0) is None          # arm

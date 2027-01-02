@@ -7,10 +7,9 @@ import logging
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from control_plane import orchestrator
+from control_plane import orchestrator, run_record
 from core import run_context as _run_context
 
-from . import _run_session
 from ._common import router
 
 _LOG = logging.getLogger(__name__)
@@ -133,7 +132,7 @@ async def api_resume_run(run_id: str, request: Request) -> JSONResponse:
         return JSONResponse(_public_resume_result(orchestrator.resume_run(run_id)))
     except KeyError:
         return JSONResponse({"error": "run not found"}, status_code=404)
-    except orchestrator.UnsafeRunPath:
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     except RuntimeError as exc:
         return _service_unavailable("resume", exc)
@@ -154,12 +153,12 @@ def _may_access_run(request: Request, run_id: str) -> bool:
 
 
 def _run_workdir(run_id: str):
-    """The run's contained workdir. Raises orchestrator.UnsafeRunPath on a crafted id."""
+    """The run's contained workdir. Raises run_record.UnsafeRunPath on a crafted id."""
     from core import db as _db
 
     repo = _db.get_repository()
     recorded = (repo.get_run(run_id) or {}).get("workdir") if repo else None
-    return orchestrator._contained_workdir(run_id, recorded)
+    return run_record.contained_workdir(run_id, recorded)
 
 
 # ── Per-run Human-Intervention (HIR) render + respond ─────────────────────────
@@ -168,14 +167,7 @@ def _run_workdir(run_id: str):
 # into runs/<id>/session.json by the worker or the QA companion). These run-scoped
 # routes read/write THAT run's session — the worker's own source of truth, which it
 # reconciles on its next tool call, exactly like phase-advance (_advance_run_phase).
-_RUN_TERMINAL_STATUSES = ("complete", "incomplete_with_unresolved_blockers", "limit_reached", "stopped", "failed")
 _TERMINAL_CHOICES = ("ACCEPT_PARTIAL", "FORCE_COMPLETE", "COMPLETE", "ABORT")
-
-
-# One shared writer for a run's session (workdir session.json + runs row + DB
-# snapshot) — also used by triage and phase-advance. See _run_session.
-_load_run_session = _run_session.load_run_session
-_write_run_session = _run_session.write_run_session
 
 
 @router.get("/api/runs/{run_id}/intervention")
@@ -187,8 +179,8 @@ async def api_run_intervention(run_id: str, request: Request) -> JSONResponse:
     if not _may_access_run(request, run_id):
         return JSONResponse({"error": "forbidden"}, status_code=403)
     try:
-        doc, _ = _load_run_session(run_id)
-    except orchestrator.UnsafeRunPath:
+        doc, _ = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
         return JSONResponse({"active": False})
     # Keyed on the UNRESOLVED prompt (intervention_pending), NOT status=='intervention_required'.
     # The worker/supervisor race can leave status=='running' with the prompt still waiting, so a
@@ -212,8 +204,7 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"error": "forbidden"}, status_code=403)
     # CWE-117 / Sonar S5145: neutralize the path param before it feeds logs / the run store.
     run_id = _run_context.sanitize_run_id(run_id)
-    from datetime import datetime, timezone
-
+    from core.session.intervention import resolve_on
     from core.steering import RESUME_REQUIRED, steering_queue
 
     try:
@@ -226,34 +217,24 @@ async def api_run_intervention_respond(run_id: str, request: Request) -> JSONRes
         return JSONResponse({"ok": False, "error": "choice or message required"}, status_code=400)
 
     try:
-        doc, path = _load_run_session(run_id)
-    except orchestrator.UnsafeRunPath:
+        doc, path = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     if not doc:
         return JSONResponse({"error": "run not found"}, status_code=404)
 
-    # Resolve the intervention in the run's own doc (mirrors core.session.resolve_intervention).
     iv = doc.get("intervention")
     pending_code = str(iv.get("code") or "") if isinstance(iv, dict) else ""
-    history = doc.setdefault("intervention_history", [])
-    history[:] = [h for h in history if h is not None]
-    if isinstance(iv, dict):
-        iv["resolved_at"] = datetime.now(timezone.utc).isoformat()
-        iv["resolution"] = {"choice": choice, "message": message}
-        history.append(iv)
-    doc["intervention"] = None
-
     # C3b: hir_choice also strips a trailing ':' (a colon-format option's choice).
     from core.session.completion import FINALIZE_SIGNOFF, hir_choice, operator_signoff
     choice_u = hir_choice(choice)
     terminal_choice = choice_u in _TERMINAL_CHOICES
-    already_terminal = doc.get("status") in _RUN_TERMINAL_STATUSES
+    already_terminal = run_record.is_ended(doc)
     signoff = terminal_choice and operator_signoff(pending_code, choice)
-    if not terminal_choice and not already_terminal:
-        doc["status"] = "running"
+    resolve_on(doc, choice, message, resume=not terminal_choice)
     if signoff and not already_terminal:
         doc["quality_gate"] = FINALIZE_SIGNOFF[0]      # C3c: a passed, operator-signed-off end
-    _write_run_session(run_id, doc, path)
+    run_record.write(run_id, doc, path)
 
     human_instruction = f"Human resolved HIR — choice='{choice}'" + (f": {message}" if message else "")
 
@@ -375,7 +356,7 @@ async def api_run_report(run_id: str, request: Request):
 
     try:
         workdir = _run_workdir(run_id)
-    except orchestrator.UnsafeRunPath:
+    except run_record.UnsafeRunPath:
         return JSONResponse({"error": "run not found"}, status_code=404)
     try:
         html = await asyncio.to_thread(reporting.build_report_html, run_id, workdir)

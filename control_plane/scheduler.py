@@ -26,6 +26,7 @@ import logging
 import os
 from datetime import datetime, timedelta, timezone
 
+from core.run_status import FINISHED, RESUMABLE
 from core.scheduling import recurrence
 
 _log = logging.getLogger(__name__)
@@ -34,10 +35,8 @@ UTC = timezone.utc
 # A run status that means the scheduled occurrence is finished, mapped to the
 # occurrence's terminal status. 'stopped' (operator) still counts as "it ran".
 _TERMINAL = {
-    "completed": "completed", "complete": "completed", "ended": "completed", "stopped": "completed",
-    "failed": "failed", "error": "failed", "canceled": "failed", "cancelled": "failed",
-    # The run finished, but on a budget limit / with open blockers: the occurrence still ran.
-    "limit_reached": "completed", "incomplete_with_unresolved_blockers": "completed",
+    **dict.fromkeys(FINISHED | RESUMABLE | {"completed", "ended"}, "completed"),
+    **dict.fromkeys(("failed", "error", "canceled", "cancelled"), "failed"),
 }
 
 

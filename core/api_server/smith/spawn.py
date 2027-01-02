@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 
+from core.run_status import FINISHED
 import core.api_server as _api
 import core.api_server.smith as _smith
 
@@ -431,8 +432,7 @@ async def _spawn_smith(client: str, source: str = "api") -> tuple[bool, int | st
         from core import session as scan_session
         scan_session.load_from_disk(force=True)
         current = scan_session.get() or {}
-        _terminal = {"complete", "incomplete_with_unresolved_blockers", "limit_reached"}
-        if current.get("status") in _terminal:
+        if current.get("status") in FINISHED:
             return (
                 False,
                 f"Cannot restart: scan is already in terminal state '{current.get('status')}'. Start a new scan instead.",

@@ -222,14 +222,14 @@ def test_raise_run_intervention_writes_hir_into_run_session(monkeypatch, tmp_pat
     repo.upsert_run(run_id, {"run_id": run_id, "status": "running"}, str(workdir))
     repo.save_snapshot(run_id, "session", {"id": run_id, "status": "running"})
 
-    assert orchestrator.raise_run_intervention(
+    assert orchestrator.run_record.raise_intervention(
         run_id, "HIR_STALLED_DEPTH", "stuck", ["GO_DEEPER — x", "ABORT — y"]) is True
     doc = json.loads((workdir / "session.json").read_text())
     assert doc["status"] == "intervention_required"
     assert doc["intervention"]["code"] == "HIR_STALLED_DEPTH"
     assert repo.get_run(run_id)["status"] == "intervention_required"          # row flipped too
     # A DIFFERENT HIR already waiting is never overwritten.
-    assert orchestrator.raise_run_intervention(run_id, "HIR_OTHER", "x", ["A — a"]) is False
+    assert orchestrator.run_record.raise_intervention(run_id, "HIR_OTHER", "x", ["A — a"]) is False
     assert json.loads((workdir / "session.json").read_text())["intervention"]["code"] == "HIR_STALLED_DEPTH"
 
 
@@ -991,7 +991,7 @@ def test_resume_run_updates_session_worker_pid(monkeypatch, tmp_path):
     assert result == {"run_id": run_id, "resumed": True, "pid": 5555}
     saved = repo.load_snapshot(run_id, "session") or {}
     assert saved["worker_pid"] == 5555
-    assert saved["kept"] == {"from": "snapshot"}
+    assert saved["kept"] == {"from": "file"}      # the worker's file is the truth; the snapshot follows
     written = json.loads(session_path.read_text(encoding="utf-8"))
     assert written["worker_pid"] == 5555
     assert written["kept"] == {"from": "file"}
@@ -1077,13 +1077,13 @@ def test_run_workdir_is_always_inside_the_runs_root(monkeypatch, tmp_path):
     root = Path(orchestrator.os.path.realpath(Path(orchestrator._paths.RUNTIME_ROOT) / "runs"))
 
     for hostile in ("../../etc", "..", "run-1/../../x", "/abs/path", "a\x00b", ""):
-        path = orchestrator._contained_workdir(hostile)
+        path = orchestrator.run_record.contained_workdir(hostile)
         assert path.parent == root, hostile
 
     # A recorded directory outside the root is ignored in favour of the derived one.
-    assert orchestrator._contained_workdir("run-abc", "/etc").parent == root
+    assert orchestrator.run_record.contained_workdir("run-abc", "/etc").parent == root
     inside = root / "run-abc"
-    assert orchestrator._contained_workdir("run-abc", str(inside)) == inside
+    assert orchestrator.run_record.contained_workdir("run-abc", str(inside)) == inside
 
 
 def test_resume_uses_the_stored_run_and_rejects_unknown_ids(monkeypatch, tmp_path):

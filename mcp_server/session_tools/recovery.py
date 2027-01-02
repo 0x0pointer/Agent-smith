@@ -1,6 +1,7 @@
 """session(action='recovery') — compact resume brief after compaction."""
 import json
 
+from core.run_status import FINISHED
 from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
@@ -78,11 +79,6 @@ def _check_coverage_integrity(matrix: list[dict], tools_run: set[str]) -> list[s
     return warnings
 
 
-_TERMINAL_SCAN_STATUSES = (
-    "complete", "incomplete_with_unresolved_blockers", "limit_reached",
-)
-
-
 def _terminal_recovery_brief(scan_status: str, current: dict) -> str | None:
     """Recovery brief for a STOPPED scan, or None when the scan isn't terminal.
 
@@ -91,7 +87,7 @@ def _terminal_recovery_brief(scan_status: str, current: dict) -> str | None:
         stopped scan (adjudicate every pending finding, then stop), and
       - the plain SCAN_COMPLETED brief otherwise (stop, the scan is over).
     """
-    if scan_status not in _TERMINAL_SCAN_STATUSES:
+    if scan_status not in FINISHED:
         return None
     if current.get("triage_requested"):
         try:

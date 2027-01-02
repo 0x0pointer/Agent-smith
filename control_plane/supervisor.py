@@ -54,8 +54,9 @@ from datetime import datetime
 from core import db as _db
 from core import run_heartbeat
 from core.coverage.health import CLOSED, OPEN
+from core.run_status import ACTIVE
 
-from . import orchestrator, work_queue
+from . import orchestrator, run_record, work_queue
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()                # one supervise pass at a time in this process
@@ -385,23 +386,10 @@ def _cap_out_sig(workdir: str) -> tuple | None:
     if base is None:
         return None
     try:
-        phase = str(_read_run_session(workdir).get("scan_phase") or "")
+        phase = str(run_record.read_workdir(workdir).get("scan_phase") or "")
     except Exception:
         phase = ""
     return tuple(base) + (phase,)
-
-
-def _read_run_session(workdir: str) -> dict:
-    """The run's own session.json (its live source of truth), or {} if unreadable.
-
-    Read from the dashboard process to learn a run's scan_mode and its current
-    intervention without touching the per-process core.session cache."""
-    try:
-        with open(os.path.join(workdir, "session.json"), encoding="utf-8") as fh:
-            doc = json.load(fh)
-        return doc if isinstance(doc, dict) else {}
-    except (OSError, ValueError):
-        return {}
 
 
 def _looks_refused(workdir: str) -> bool:
@@ -625,7 +613,7 @@ def _pause_recovery_capped(repo, run_id: str, state: dict, label: str, alive: bo
 def supervise_run(repo, row: dict, now: float) -> dict | None:
     """Classify one run and recover it if needed. Returns an action record or None."""
     status = str(row.get("status") or "")
-    if status not in orchestrator._ACTIVE_STATUSES or status == "starting":
+    if status not in ACTIVE or status == "starting":
         return None                             # ended or mid-spawn
     # The "paused for the operator" decision is read from the run's OWN session.json (the
     # worker's source of truth), NOT the runs-table row the supervisor is iterating — those
@@ -636,7 +624,7 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
     # Deciding from the session doc makes the supervisor robust to either. Fall back to the row
     # status only when session.json is unreadable.
     from core.session import intervention_pending
-    doc = _read_run_session(str(row.get("workdir") or ""))
+    doc = run_record.read_workdir(str(row.get("workdir") or ""))
     if intervention_pending(doc) or (doc.get("status") or status) == "intervention_required":
         # Paused for the operator — not ours to recover, EXCEPT our own stall HIR left
         # unanswered past the grace window (hard-stop so it can't sit paused forever).
@@ -874,7 +862,7 @@ def _maybe_pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
         # the window, and tell the operator ONCE per cooldown (non-blocking). Do NOT raise the
         # blocking HIR: a complete/skip/abort question whose answer is "keep going, there's work
         # left" is exactly the pause the operator kept dismissing.
-        model = str(_read_run_session(workdir).get("model") or row.get("model") or "the worker model")
+        model = str(run_record.read_workdir(workdir).get("model") or row.get("model") or "the worker model")
         _notify_stall_looping(state, run_id, model, pending, findings_n, cells_n, now)
         state["stall_steers"] = 0                 # re-arm: keep nudging on the next window
         state["last_output_ts"] = now
@@ -909,7 +897,7 @@ def _pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
     state["stalled"] = True
     state["last_restart_ts"] = now
 
-    benchmark = _read_run_session(str(row.get("workdir") or "")).get("scan_mode") == "benchmark"
+    benchmark = run_record.read_workdir(str(row.get("workdir") or "")).get("scan_mode") == "benchmark"
     situation = (
         f"The scan has run {mins} min with no new findings and no new coverage cells "
         f"(held at {findings_n} findings / {cells_n} cells) while still making tool calls — "
@@ -918,7 +906,7 @@ def _pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
     raised = False
     if not benchmark:
         try:
-            raised = orchestrator.raise_run_intervention(
+            raised = run_record.raise_intervention(
                 run_id, HIR_STALLED_DEPTH, situation, _STALL_HIR_OPTIONS)
         except Exception:
             _log.exception("supervisor: raising stall HIR for %s failed", run_id)
@@ -972,7 +960,7 @@ def _maybe_hardstop_stall_hir(repo, row: dict, now: float) -> dict | None:
     if not raised_ts or (now - raised_ts) < _STALL_HIR_GRACE:
         return None
     # Confirm the run is STILL paused on our stall HIR (not a different one, not resolved).
-    iv = _read_run_session(str(row.get("workdir") or "")).get("intervention")
+    iv = run_record.read_workdir(str(row.get("workdir") or "")).get("intervention")
     if not isinstance(iv, dict) or iv.get("code") != HIR_STALLED_DEPTH:
         state.pop("stall_hir_ts", None)
         _save_state(repo, run_id, state)

@@ -17,6 +17,34 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import core.session as _sess
+from core.run_status import ENDED
+
+
+def new_intervention(code: str, situation: str, tried: list[str], options: list[str]) -> dict:
+    return {
+        "code":         code,
+        "situation":    situation,
+        "tried":        tried,
+        "options":      options,
+        "triggered_at": datetime.now(timezone.utc).isoformat(),
+        "resolved_at":  None,
+        "resolution":   None,
+    }
+
+
+def resolve_on(doc: dict, choice: str, message: str = "", *, resume: bool = True) -> None:
+    """Record the operator's answer on a session document. The scan goes back to running unless it
+    has ended (a late answer must not undo that) or ``resume`` is False (the answer ends it)."""
+    intervention = doc.get("intervention")
+    history = doc.setdefault("intervention_history", [])
+    history[:] = [h for h in history if h is not None]      # None entries: left by an old bug
+    if isinstance(intervention, dict):
+        intervention["resolved_at"] = datetime.now(timezone.utc).isoformat()
+        intervention["resolution"] = {"choice": choice, "message": message}
+        history.append(intervention)
+    doc["intervention"] = None
+    if resume and doc.get("status") not in ENDED:
+        doc["status"] = "running"
 
 
 def trigger_intervention(
@@ -34,15 +62,7 @@ def trigger_intervention(
     if not _sess._current:
         return {}
     _sess._current["status"] = "intervention_required"
-    _sess._current["intervention"] = {
-        "code":         code,
-        "situation":    situation,
-        "tried":        tried,
-        "options":      options,
-        "triggered_at": datetime.now(timezone.utc).isoformat(),
-        "resolved_at":  None,
-        "resolution":   None,
-    }
+    _sess._current["intervention"] = new_intervention(code, situation, tried, options)
     _sess._flush()
     # Out-of-band notification (Telegram etc.) — optional, fire-and-forget.
     # No-op when nothing is configured in .env. Wrapped so a notifier import
@@ -73,30 +93,13 @@ def resolve_intervention(choice: str, message: str = "") -> dict:
     _sess._reconcile_if_external_write()
     if not _sess._current:
         return {}
-    intervention = _sess._current.get("intervention")
-    history = _sess._current.setdefault("intervention_history", [])
-    # Sanitize legacy entries: drop any None left from earlier bug.
-    if any(h is None for h in history):
-        history[:] = [h for h in history if h is not None]
-    if intervention:
-        intervention["resolved_at"] = datetime.now(timezone.utc).isoformat()
-        intervention["resolution"]  = {"choice": choice, "message": message}
-        history.append(intervention)
-        _sess._current["intervention"] = None
-    # Only return to 'running' if we weren't already in a terminal state.
-    # complete / incomplete_with_unresolved_blockers / limit_reached are
-    # definitive end-states; resolving a stale intervention should not undo
-    # the human's Complete Scan click or a budget/time stop.
-    if _sess._current.get("status") not in (
-        "complete", "incomplete_with_unresolved_blockers", "limit_reached",
-    ):
-        _sess._current["status"] = "running"
+    resolve_on(_sess._current, choice, message)
     _sess._flush()
     # No counter reset here: the resolved HIR_FORCE_COMPLETE entry just appended to the history
     # IS the reset. The worker's next complete() reads the completion counters from the doc
     # (core.session.completion.Counters.from_doc), sees one more resolution than its epoch has
     # honoured and grants a fresh 4-attempt budget — whichever process resolved it (this one,
-    # the dashboard route, or the control-plane route's direct doc edit).
+    # the dashboard route, or the control-plane route).
     return _sess._current
 
 

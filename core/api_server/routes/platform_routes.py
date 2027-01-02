@@ -22,6 +22,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import core.api_server as _api
+from core.run_status import ACTIVE
 
 from ._common import router
 
@@ -30,7 +31,6 @@ _LOG = logging.getLogger(__name__)
 LOCAL_RUN_ID = "local"
 _MAX_RUNS = 300
 _SEVERITIES = ("critical", "high", "medium", "low", "info")
-_ACTIVE = {"starting", "running", "intervention_required"}
 _OPEN_WISH = {"", "open", "pending", "requested"}
 
 
@@ -93,7 +93,7 @@ def _needs_you(status: str, session: dict, wishlist: dict | None) -> list[str]:
     this guard those showed on the home "Needs you" panel forever (#4).
     """
     reasons: list[str] = []
-    if status not in _ACTIVE and status != "idle":
+    if status not in ACTIVE and status != "idle":
         return reasons
     from core.session import intervention_pending
     if status == "intervention_required" or intervention_pending(session):
@@ -117,7 +117,7 @@ def _run_summary(row: dict, session: dict, findings: dict, coverage: dict | None
         "target": target,
         "app": app_key(target),
         "status": status,
-        "active": status in _ACTIVE,
+        "active": status in ACTIVE,
         "depth": row.get("depth") or session.get("depth") or "",
         "created_at": row.get("created_at") or session.get("started") or "",
         "updated_at": row.get("updated_at") or session.get("finished") or "",

@@ -16,10 +16,12 @@ from urllib import request as urllib_request
 
 import psutil
 
+from control_plane import run_record
 from core import dashboard_auth
 from core import db as _db
 from core import paths as _paths
 from core import run_context as _run_context
+from core.run_status import ACTIVE, FINISHED, RESUMABLE
 from tools.docker_cli import docker_executable
 
 _LOG = logging.getLogger(__name__)
@@ -70,11 +72,11 @@ def _max_parallel_scans() -> int:
 
 
 def _count_active_runs() -> int:
-    """How many scans are live right now (status in _ACTIVE_STATUSES) — every run,
+    """How many scans are live right now (status in ACTIVE) — every run,
     manual or scheduled, so the cap is truly global. Best-effort: a DB hiccup → 0."""
     try:
         return sum(1 for r in (_db.list_runs() or [])
-                   if str((r or {}).get("status") or "").lower() in _ACTIVE_STATUSES)
+                   if str((r or {}).get("status") or "").lower() in ACTIVE)
     except Exception:
         return 0
 
@@ -165,36 +167,13 @@ def _validate_agent(payload: object) -> tuple[str, str]:
 
 
 def _workdir_for(run_id: str) -> Path:
-    path = _contained_workdir(run_id)
+    path = run_record.contained_workdir(run_id)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _workdir_path_for(run_id: str) -> Path:
     return Path(_paths.RUNTIME_ROOT) / "runs" / run_id
-
-
-class UnsafeRunPath(ValueError):
-    """A run's working directory would fall outside the runs root."""
-
-
-def _contained_workdir(run_id: str, recorded: str | None = None) -> Path:
-    """The run's working directory, guaranteed to sit inside ``<runtime>/runs``.
-
-    ``run_id`` reaches this module from URLs (resume, stop, steer). A crafted id
-    such as ``../../x`` must never turn into a path that is created, read or
-    handed to a subprocess, so the candidate path is normalised and then checked
-    against the runs root. The directory recorded for the run is preferred when
-    it passes the same check; otherwise the path is derived from the id.
-    """
-    root = os.path.realpath(os.path.join(str(_paths.RUNTIME_ROOT), "runs"))
-    for candidate in (recorded, os.path.join(root, _run_context.sanitize_run_id(run_id))):
-        if not candidate:
-            continue
-        full = os.path.realpath(str(candidate))
-        if full.startswith(root + os.sep):
-            return Path(full)
-    raise UnsafeRunPath("run working directory is outside the runs root")
 
 
 # Messages a client may be shown for a rejected start request. The route answers
@@ -671,9 +650,9 @@ def _stop_run_sse_server(run_id: str) -> None:
     pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
     if not pid:
         try:
-            txt = (_contained_workdir(run_id) / _RUN_SSE_PID_FILE).read_text(encoding="utf-8")
+            txt = (run_record.contained_workdir(run_id) / _RUN_SSE_PID_FILE).read_text(encoding="utf-8")
             pid = int(txt.strip().split(":", 1)[0])
-        except (OSError, ValueError, UnsafeRunPath):
+        except (OSError, ValueError, run_record.UnsafeRunPath):
             pid = 0
     if pid:
         _terminate_pid(pid)
@@ -732,8 +711,8 @@ def _stop_run_qa_companion(run_id: str) -> None:
     pid = int(getattr(proc, "pid", 0) or 0) if proc is not None else 0
     if not pid:
         try:
-            pid = int((_contained_workdir(run_id) / _RUN_QA_PID_FILE).read_text(encoding="utf-8").strip())
-        except (OSError, ValueError, UnsafeRunPath):
+            pid = int((run_record.contained_workdir(run_id) / _RUN_QA_PID_FILE).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError, run_record.UnsafeRunPath):
             pid = 0
     if pid:
         _terminate_pid(pid)
@@ -905,11 +884,6 @@ def _worker_startup_problem(run_id: str, pid: int, workdir: Path, client: str = 
 
 
 _WORKER_SNAPSHOT = "worker"
-_ACTIVE_STATUSES = {"starting", "running", "intervention_required"}
-# An operator-STOPPED run can be picked back up: resume respawns the agent + revives
-# it. A 'complete' run stays ended (operator finalised it, or a limit fired) — it is
-# deliberately not resumable (see test_complete_on_a_platform_scan_ends_that_scan).
-_RESUMABLE_TERMINAL_STATUSES = {"stopped"}
 
 
 def _save_worker(repo, run_id: str, pid: int) -> None:
@@ -967,7 +941,7 @@ def run_agent_state(run_id: str) -> dict:
     if not row:
         raise KeyError(run_id)
     alive = _worker_alive(_worker_pid(repo, run_id))
-    active = str(row.get("status") or "") in _ACTIVE_STATUSES
+    active = str(row.get("status") or "") in ACTIVE
     return {"run_id": run_id, "alive": alive, "idle": active and not alive,
             "status": row.get("status"), "idle_since": row.get("updated_at")}
 
@@ -1022,10 +996,10 @@ def _resume_run(run_id: str, prompt: str | None) -> dict:
     status = str(row.get("status") or "")
     # An idle/active run resumes in place; a run the operator deliberately ended
     # (stopped/complete) can be picked back up — respawn its agent and revive it.
-    resumable_terminal = status in _RESUMABLE_TERMINAL_STATUSES
-    if status not in _ACTIVE_STATUSES and not resumable_terminal:
+    resumable_terminal = status in RESUMABLE
+    if status not in ACTIVE and not resumable_terminal:
         return {"run_id": run_id, "resumed": False, "reason": "run has ended" if status else "run is not active"}
-    workdir = _contained_workdir(run_id, row.get("workdir"))
+    workdir = run_record.contained_workdir(run_id, row.get("workdir"))
     workdir.mkdir(parents=True, exist_ok=True)
     try:
         opts = json.loads((workdir / _RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
@@ -1044,9 +1018,9 @@ def _resume_run(run_id: str, prompt: str | None) -> dict:
         model=str(stored.get("model") or ""),
     )
     _save_worker(repo, run_id, pid)
-    _mirror_session_worker_pid(repo, run_id, workdir, pid)
+    run_record.set_worker_pid(run_id, pid)
     if resumable_terminal:
-        _revive_run_status(repo, run_id, workdir, row)
+        run_record.revive(run_id)
     # An operator resume is a clean slate: clear the supervisor's recovery-cap
     # counters so a run that exhausted its auto-recovery budget (restarts /
     # total_restarts) isn't re-capped on the very next supervisor tick. Without
@@ -1058,12 +1032,6 @@ def _resume_run(run_id: str, prompt: str | None) -> dict:
     except Exception:
         _LOG.debug("resume: could not reset supervisor recovery state for %s", run_id, exc_info=True)
     return {"run_id": run_id, "resumed": True, "pid": pid}
-
-
-# Ended runs whose tool server lets a triage pass through: its terminal-scan gate opens for
-# these while ``triage_requested`` is set, and shuts again afterwards.
-TRIAGEABLE_ENDED_STATUSES = frozenset(
-    {"complete", "incomplete_with_unresolved_blockers", "limit_reached"})
 
 
 # What may still steer an agent on an ended scan.
@@ -1109,9 +1077,9 @@ def _wake_for_triage(run_id: str) -> bool:
     status = str(row.get("status") or "")
     if status == "running":
         return bool(resume_run(run_id).get("resumed"))
-    if status not in TRIAGEABLE_ENDED_STATUSES:
+    if status not in FINISHED:
         return False                      # paused: answering the prompt restarts the agent
-    workdir = _contained_workdir(run_id, row.get("workdir"))
+    workdir = run_record.contained_workdir(run_id, row.get("workdir"))
     try:
         opts = json.loads((workdir / _RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1127,49 +1095,11 @@ def _wake_for_triage(run_id: str) -> bool:
         list(opts.get("scope") or [target]), list(opts.get("out_of_scope") or []),
         prompt=_triage_prompt(run_id), client=client, model=str(stored.get("model") or ""))
     _save_worker(repo, run_id, pid)
-    _mirror_session_worker_pid(repo, run_id, workdir, pid)
+    run_record.set_worker_pid(run_id, pid)
     problem = _worker_startup_problem(run_id, pid, workdir, client)
     if problem:
         raise WorkerStartError(problem)
     return True
-
-
-def _revive_run_status(repo, run_id: str, workdir: Path, row: dict) -> None:
-    """Flip a resumed (previously stopped/complete) run back to running — in the
-    DB snapshot, the run row, and the run's own session.json — so the dashboard,
-    watchdog and exports all see it live again."""
-    session_doc = repo.load_snapshot(run_id, "session") or {"run_id": run_id}
-    session_doc["status"] = "running"
-    for key in ("stop_reason", "finished", "cleanup_errors"):
-        session_doc.pop(key, None)
-    workdir_s = str(row.get("workdir") or session_doc.get("workdir") or str(workdir))
-    repo.upsert_run(run_id, session_doc, workdir_s)
-    repo.save_snapshot(run_id, "session", session_doc)
-    _write_run_session_file(run_id, workdir_s, {"status": "running"})
-
-
-def _mirror_session_worker_pid(repo, run_id: str, workdir: Path, pid: int) -> None:
-    """Expose the current worker pid through the run session snapshot and file."""
-    session_doc = repo.load_snapshot(run_id, "session")
-    if not isinstance(session_doc, dict):
-        session_doc = {"run_id": run_id}
-    session_doc["worker_pid"] = int(pid or 0)
-    repo.save_snapshot(run_id, "session", session_doc)
-
-    path = workdir / _paths.SESSION_FILE.name
-    file_doc: dict = {}
-    try:
-        if path.exists():
-            file_doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        file_doc = {}
-    if not isinstance(file_doc, dict) or not file_doc:
-        file_doc = dict(session_doc)
-    file_doc["worker_pid"] = int(pid or 0)
-    try:
-        path.write_text(json.dumps(file_doc, indent=2), encoding="utf-8")
-    except OSError:
-        pass
 
 
 def _read_json(url: str, timeout: float = 2.0) -> tuple[int | None, object]:
@@ -1494,13 +1424,11 @@ def create_run(payload: object) -> dict:
             scan_mode=scan_mode,
         )
         session_doc["worker_pid"] = worker_pid
-        repo.upsert_run(run_id, session_doc, str(workdir))
-        repo.save_snapshot(run_id, "session", session_doc)
+        run_record.mirror(run_id, session_doc, workdir)
         _save_worker(repo, run_id, worker_pid)
     except Exception:
         session_doc["status"] = "failed"
-        repo.upsert_run(run_id, session_doc, str(workdir))
-        repo.save_snapshot(run_id, "session", session_doc)
+        run_record.mirror(run_id, session_doc, workdir)
         _stop_run_tooling(run_id)
         shutil.rmtree(workdir, ignore_errors=True)
         raise
@@ -1508,8 +1436,7 @@ def create_run(payload: object) -> dict:
     if problem:
         # Keep the workdir: its worker.log is the evidence of what went wrong.
         session_doc["status"] = "failed"
-        repo.upsert_run(run_id, session_doc, str(workdir))
-        repo.save_snapshot(run_id, "session", session_doc)
+        run_record.mirror(run_id, session_doc, workdir)
         _stop_run_tooling(run_id)
         raise WorkerStartError(problem)
     return {
@@ -1529,7 +1456,7 @@ def list_runs() -> list[dict]:
         # operator (an instruction or Resume). Derived on read, never written — the
         # run's own tool server owns the stored status.
         status = str(row.get("status") or "")
-        if repo is not None and status in _ACTIVE_STATUSES and status != "starting":
+        if repo is not None and status in ACTIVE and status != "starting":
             if not _worker_alive(_worker_pid(repo, str(row.get("run_id")))):
                 return "idle"
         return status
@@ -1675,7 +1602,7 @@ def delete_run(run_id: str) -> dict:
     """Permanently remove a run: stop its agent + tooling, delete its working
     directory, and drop every run-scoped DB row. Irreversible.
 
-    The workdir removal is guarded by ``_contained_workdir`` so a crafted run id
+    The workdir removal is guarded by ``run_record.contained_workdir`` so a crafted run id
     can never delete a path outside ``<runtime>/runs``.
     """
     repo = _db.get_repository()
@@ -1686,10 +1613,10 @@ def delete_run(run_id: str) -> dict:
     _stop_worker(run_id, _worker_pid(repo, run_id))
     _stop_run_tooling(run_id)
     try:
-        workdir = _contained_workdir(run_id, row.get("workdir"))
+        workdir = run_record.contained_workdir(run_id, row.get("workdir"))
         if workdir.is_dir():
             shutil.rmtree(workdir, ignore_errors=True)
-    except UnsafeRunPath:
+    except run_record.UnsafeRunPath:
         pass
     repo.delete_run(run_id)
     return {"ok": True, "run_id": run_id}
@@ -1699,23 +1626,10 @@ def _end_run(run_id: str, status: str, stop_reason: str, notes: str = "") -> dic
     repo = _db.get_repository()
     if repo is None:
         raise RuntimeError("database unavailable")
-    row = repo.get_run(run_id) or {}
-    session_doc = repo.load_snapshot(run_id, "session") or {"run_id": run_id}
-    cleanup_errors = []
-    cleanup_errors.extend(_stop_worker(run_id, _worker_pid(repo, run_id)))
-    cleanup_errors.extend(_stop_run_tooling(run_id))
-    ended = {"status": status, "stop_reason": stop_reason,
-             "finished": datetime.now(timezone.utc).isoformat()}
-    if notes:
-        ended["notes"] = notes[:_NOTES_MAX_LENGTH]
-    session_doc.update(ended)
-    session_doc["cleanup_errors"] = cleanup_errors
-    # The run's tool server rewrites the session snapshot without a workdir, so
-    # take it from the run row — writing "" here would orphan the run's files.
-    workdir = str(row.get("workdir") or session_doc.get("workdir") or "")
-    repo.upsert_run(run_id, session_doc, workdir)
-    repo.save_snapshot(run_id, "session", session_doc)
-    _write_run_session_file(run_id, workdir, ended)
+    cleanup_errors = [*_stop_worker(run_id, _worker_pid(repo, run_id)), *_stop_run_tooling(run_id)]
+    extra = {"notes": notes[:_NOTES_MAX_LENGTH]} if notes else {}
+    # Recorded after the agent is gone, so nothing it still wrote is lost.
+    run_record.end(run_id, status, stop_reason, cleanup_errors=cleanup_errors, **extra)
     result = {"run_id": run_id, "status": status}
     if cleanup_errors:
         # Details (process and docker error text) stay in the stored session and
@@ -1723,78 +1637,6 @@ def _end_run(run_id: str, status: str, stop_reason: str, notes: str = "") -> dic
         _LOG.warning("end run %s (%s): cleanup incomplete: %s", run_id, status, cleanup_errors)
         result["cleanup_errors"] = cleanup_errors
     return result
-
-
-def _write_run_session_file(run_id: str, recorded_workdir: str, fields: dict) -> None:
-    """Bring the run's own session.json in line with how the run ended.
-
-    The run's tool server wrote that file and is gone by now. Exports and a later
-    "resume a prior engagement" read it, and would otherwise see a scan still
-    marked as running. Best effort: a run without the file is left alone.
-    """
-    try:
-        path = _contained_workdir(run_id, recorded_workdir or None) / _paths.SESSION_FILE.name
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(doc, dict):
-            return
-        doc.update(fields)
-        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    except (OSError, ValueError):
-        pass
-
-
-def raise_run_intervention(run_id: str, code: str, situation: str,
-                           options: list[str], tried: list[str] | None = None) -> bool:
-    """Pause a control-plane run on a human-intervention prompt from OUTSIDE its worker
-    process (the supervisor raises this; the worker's own HIRs come from core.session).
-
-    Writes the intervention into the run's own ``session.json`` — the worker's source of
-    truth, which the per-run ``/api/runs/{id}/intervention`` route renders and the worker
-    reconciles on its next tool call — plus the DB snapshot/row (so the dashboard run list
-    flips to ``intervention_required``). Mirrors ``core.session.trigger_intervention``'s
-    dict shape. Won't stomp a DIFFERENT intervention already waiting. Returns True on write.
-    """
-    repo = _db.get_repository()
-    if repo is None:
-        return False
-    row = repo.get_run(run_id) or {}
-    workdir = str(row.get("workdir") or "")
-    try:
-        path = _contained_workdir(run_id, workdir or None) / _paths.SESSION_FILE.name
-    except UnsafeRunPath:
-        return False
-    doc: dict = {}
-    try:
-        if path.exists():
-            doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        doc = {}
-    if not isinstance(doc, dict) or not doc:
-        snap = repo.load_snapshot(run_id, "session")
-        doc = snap if isinstance(snap, dict) and snap else {"run_id": run_id}
-    # Don't overwrite a different HIR that is already waiting for the operator.
-    if doc.get("status") == "intervention_required" and isinstance(doc.get("intervention"), dict):
-        return False
-    doc["status"] = "intervention_required"
-    doc["intervention"] = {
-        "code":         code,
-        "situation":    situation,
-        "tried":        list(tried or []),
-        "options":      list(options),
-        "triggered_at": datetime.now(timezone.utc).isoformat(),
-        "resolved_at":  None,
-        "resolution":   None,
-    }
-    try:
-        path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    except OSError:
-        return False
-    try:
-        repo.upsert_run(run_id, doc, workdir)
-        repo.save_snapshot(run_id, "session", doc)
-    except Exception:
-        _LOG.debug("raise_run_intervention: snapshot mirror failed for %s", run_id, exc_info=True)
-    return True
 
 
 def start_control_plane() -> dict:

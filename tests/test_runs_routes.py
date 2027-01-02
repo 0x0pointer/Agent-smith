@@ -1042,8 +1042,8 @@ def test_run_report_404_on_unsafe_run_path(monkeypatch, tmp_path):
     from control_plane import orchestrator
     client = TestClient(app)
     token = dashboard_auth.mint_operator_token()
-    with patch("control_plane.orchestrator._contained_workdir",
-               side_effect=orchestrator.UnsafeRunPath("crafted")):
+    with patch("control_plane.run_record.contained_workdir",
+               side_effect=orchestrator.run_record.UnsafeRunPath("crafted")):
         r = client.get("/api/runs/run-rep4/report", headers=_headers(token))
     assert r.status_code == 404
     assert r.json() == {"error": "run not found"}

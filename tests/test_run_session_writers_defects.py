@@ -125,24 +125,25 @@ def test_run_phase_advance_never_writes_outside_the_runs_root(monkeypatch, tmp_p
 
 
 def test_run_phase_advance_404_on_unsafe_run_path(monkeypatch, tmp_path):
+    from control_plane import run_record
     _setup_run(monkeypatch, tmp_path, "run-ph3",
                {"id": "s", "target": "https://t.example", "status": "running"})
     token = _run_token("run-ph3")
-    with patch("control_plane.orchestrator._contained_workdir",
-               side_effect=orchestrator.UnsafeRunPath("crafted")):
+    with patch("control_plane.run_record.contained_workdir",
+               side_effect=run_record.UnsafeRunPath("crafted")):
         r = TestClient(app).post("/api/phase/advance", json={}, headers=_headers(token))
     assert r.status_code == 404
 
 
 def test_run_session_write_is_atomic(monkeypatch, tmp_path):
-    from core.api_server.routes import _run_session
+    from control_plane import run_record
 
     workdir = _setup_run(monkeypatch, tmp_path, "run-ph4",
                          {"id": "s", "target": "https://t.example", "status": "running"})
-    doc, path = _run_session.load_run_session("run-ph4")
+    doc, path = run_record.load("run-ph4")
     doc["scan_phase"] = "coverage"
     with patch("core.store.os.replace", side_effect=OSError("disk full")):
-        _run_session.write_run_session("run-ph4", doc, path)
+        run_record.write("run-ph4", doc, path)
     # The original file is intact, never a truncated half-write: the new key is absent
     # and the failed write left no temp file behind.
     on_disk = json.loads((workdir / "session.json").read_text(encoding="utf-8"))
@@ -152,25 +153,25 @@ def test_run_session_write_is_atomic(monkeypatch, tmp_path):
 
 
 def test_run_session_write_survives_unserialisable_doc(monkeypatch, tmp_path):
-    from core.api_server.routes import _run_session
+    from control_plane import run_record
 
     workdir = _setup_run(monkeypatch, tmp_path, "run-ph5",
                          {"id": "s", "target": "https://t.example", "status": "running"})
-    doc, path = _run_session.load_run_session("run-ph5")
+    doc, path = run_record.load("run-ph5")
     doc["bad"] = object()  # json.dumps -> TypeError; must not escape the writer
-    _run_session.write_run_session("run-ph5", doc, path)
+    run_record.write("run-ph5", doc, path)
     assert "bad" not in json.loads((workdir / "session.json").read_text(encoding="utf-8"))
 
 
 def test_sparse_run_session_doc_never_blanks_the_run_row(monkeypatch, tmp_path):
-    from core.api_server.routes import _run_session
+    from control_plane import run_record
 
     workdir = _setup_run(monkeypatch, tmp_path, "run-ph6",
                          {"id": "s", "target": "https://t.example", "status": "running",
                           "depth": "standard"})
     path = workdir / "session.json"
-    _run_session.write_run_session("run-ph6", {}, path)
-    _run_session.write_run_session("run-ph6", {"triage_requested": False}, path)
+    run_record.write("run-ph6", {}, path)
+    run_record.write("run-ph6", {"triage_requested": False}, path)
     row = db_store.get_repository().get_run("run-ph6")
     assert row["target"] == "https://t.example" and row["status"] == "running"
     assert row["workdir"] == str(workdir)

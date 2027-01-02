@@ -66,17 +66,16 @@ def _persist_run_triage(run_id: str, mutate) -> None:
     The worker owns ``<workdir>/session.json`` and flushes it back over the DB, so a
     triage-field change made only to the snapshot + runs row would be undone on the
     worker's next write (it would keep ``triage_requested=True`` forever). Route it
-    through the shared run-session writer instead."""
-    from control_plane import orchestrator
-    from ._run_session import load_run_session, write_run_session
+    through the run record instead."""
+    from control_plane import run_record
 
     try:
-        doc, path = load_run_session(run_id)
-    except orchestrator.UnsafeRunPath:
+        doc, path = run_record.load(run_id)
+    except run_record.UnsafeRunPath:
         _log.warning("triage refresh: unsafe run path for %r; not persisted", run_id)
         return
     mutate(doc)
-    write_run_session(run_id, doc, path)
+    run_record.write(run_id, doc, path)
 
 
 def _refresh_run_triage_session(data: dict, run_id: str) -> dict:

@@ -34,6 +34,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping
 
+from core.run_status import FINISHED
+
 from core.session.readiness import Evidence, Readiness
 
 Outcome = Literal["over", "paused", "blocked", "escalate", "terminate_partial", "keep_working",
@@ -617,8 +619,6 @@ def _check_invariants(v: Verdict) -> None:
 # The verdict keeps the blockers in COLLECTION order (the full wall renders in that order);
 # ``Verdict.top()`` picks the condensed one by (priority, collection index).
 
-_TERMINAL_FALLBACK = ("complete", "incomplete_with_unresolved_blockers", "limit_reached")
-
 FORCE_COMPLETE_OPTIONS: tuple[str, ...] = (
     "CONTINUE — Give Smith specific instructions to resolve the remaining blockers and it will "
     "retry (recommended)",
@@ -700,14 +700,6 @@ SIGNOFF_OPTIONS: tuple[str, ...] = (
     "KEEP_GOING — resume and keep hunting / widen coverage",
 )
 FINALIZE_PASSED = ("passed", "autonomous_saturated")
-
-
-def _terminal_statuses() -> tuple[str, ...]:
-    try:   # the ONE terminal set (core.session.persistence); lazy so this module stays leaf-light
-        from core.session.persistence import _TERMINAL_STATUSES
-        return tuple(_TERMINAL_STATUSES)
-    except Exception:
-        return _TERMINAL_FALLBACK
 
 
 def force_complete_hir(n_blockers: int, attempts: int) -> HirRequest:
@@ -847,7 +839,7 @@ def precheck(pre: PreInputs) -> Verdict | None:
     """over / paused / the deep-pivot wall / None (continue). Pure; never raises (an internal
     error means 'no wall', like the legacy fail-soft deep-pivot check)."""
     try:
-        if pre.status is None or pre.status in _terminal_statuses():
+        if pre.status is None or pre.status in FINISHED:
             return Verdict("over", policy=pre.policy)
         paused = pre.paused if pre.paused is not None else \
             pre.status == "intervention_required"

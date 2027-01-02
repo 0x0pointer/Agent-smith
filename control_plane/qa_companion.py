@@ -40,20 +40,13 @@ import logging
 import os
 import time
 
+from core.run_status import ACTIVE, ENDED
+
 _log = logging.getLogger("qa_companion")
 
-# A scan is OVER once any of these lands on disk. Superset of
-# core.session.persistence._TERMINAL_STATUSES plus the control-plane terminal
-# statuses (orchestrator writes "stopped"/"failed"); duplicated rather than
-# imported so this leaf process stays import-light.
-_TERMINAL_STATUSES = frozenset({
-    "complete", "completed", "incomplete_with_unresolved_blockers",
-    "limit_reached", "stopped", "failed", "error", "errored",
-    "cancelled", "canceled",
-})
-# Statuses that keep the companion alive. intervention_required is ACTIVE — the
-# operator may still resume — so the companion must NOT exit while paused.
-_ACTIVE_STATUSES = frozenset({"starting", "running", "intervention_required"})
+# Ended, in any spelling a stored session may carry. intervention_required is NOT here: the operator
+# may still resume, so the companion must outlive a pause.
+_TERMINAL_STATUSES = ENDED | {"completed", "error", "errored", "cancelled", "canceled"}
 
 _DEFAULT_INTERVAL_S = 120
 # If no active session ever appears within this window, a mis-spawned companion
@@ -93,7 +86,7 @@ async def run(interval_s: int = _DEFAULT_INTERVAL_S) -> None:
     consecutive_missing = 0
     while True:
         status = _session_status()
-        if status in _ACTIVE_STATUSES:
+        if status in ACTIVE:
             seen_active = True
             consecutive_missing = 0
         if _is_terminal(status):
