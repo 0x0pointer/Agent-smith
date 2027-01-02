@@ -15,6 +15,8 @@ This module is pure data + pure functions — no I/O, no LLM, deterministic.
 """
 from __future__ import annotations
 
+import re
+
 # Ordered most → least severe. Mirrors the values report() already accepts.
 SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 
@@ -146,6 +148,13 @@ _TERMINAL_HIGH_TERMS = (
 )
 
 
+def _mentions(text: str, terms: tuple[str, ...]) -> bool:
+    """Is a term in the text as a word? "source" is no "rce" and "validator" no "ato". Longer terms
+    match as a prefix, so plurals count."""
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(t)}" + ("(?![a-z0-9])" if len(t) <= 4 else ""), text)
+               for t in terms)
+
+
 def chain_terminal_severity(finding: dict) -> str | None:
     """Severity a finding should carry given any PROVEN escalation chain.
 
@@ -166,9 +175,9 @@ def chain_terminal_severity(finding: dict) -> str | None:
         if str(lead.get("status", "")).strip().lower() != "done" or not result:
             continue
         text = f"{lead.get('lead', '')} {result}".lower()
-        if any(t in text for t in _TERMINAL_CRITICAL_TERMS):
+        if _mentions(text, _TERMINAL_CRITICAL_TERMS):
             return "critical"  # highest band — short-circuit
-        if any(t in text for t in _TERMINAL_HIGH_TERMS):
+        if _mentions(text, _TERMINAL_HIGH_TERMS):
             best = "high"
     return best
 
@@ -188,13 +197,13 @@ def _terminal_band(node) -> str | None:
     if node is None:
         return None
     label = (getattr(node, "label", "") or "").lower()
-    if getattr(node, "kind", "") == "primitive" and any(k in label for k in _CRITICAL_PRIMITIVE_LABELS):
+    if getattr(node, "kind", "") == "primitive" and _mentions(label, _CRITICAL_PRIMITIVE_LABELS):
         return "critical"
     attrs = getattr(node, "attrs", None) or {}
     blob = (label + " " + " ".join(f"{k}={v}" for k, v in attrs.items())).lower()
-    if any(t in blob for t in _TERMINAL_CRITICAL_TERMS):
+    if _mentions(blob, _TERMINAL_CRITICAL_TERMS):
         return "critical"
-    if any(t in blob for t in _TERMINAL_HIGH_TERMS):
+    if _mentions(blob, _TERMINAL_HIGH_TERMS):
         return "high"
     return None
 
@@ -266,8 +275,8 @@ def validate_severity_vs_impact(severity: str, description: str) -> tuple[bool, 
     text = (description or "").lower()
     if sev not in ("critical", "high"):
         return True, None
-    has_high = any(t in text for t in _HIGH_IMPACT_TERMS)
-    has_low = any(t in text for t in _LOW_IMPACT_TERMS)
+    has_high = _mentions(text, _HIGH_IMPACT_TERMS)
+    has_low = _mentions(text, _LOW_IMPACT_TERMS)
     if not has_high and has_low:
         return False, (
             f"asserted {sev.upper()} but the description reads like a low-impact / "

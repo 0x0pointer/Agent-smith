@@ -39,11 +39,17 @@ _UNPROVEN_AFTER = re.compile(
     r"reach|verif|demonstrat|attempt|exploitab|feasib|successful)\w*"
     r"|(?:is|was|were|be|been|remains?)\s+(?:blocked|untested|unproven|unconfirmed|suspected|possible|prevented)"
     r"|failed|untested|unproven|unconfirmed)\b"
-    r"|^\s*[(,:\[]?\s*(?:blocked|suspected|possible|needs?|requires?|attempt\w*)\b(?!\s+no\b)")
+    r"|^\s*[(,:\[]?\s*(?:blocked|suspected|possible|needs?|requires?|attempt\w*)\b"
+    # "SQL injection (possible RCE)": the doubt is about the next goal, not this one
+    r"(?!\s+(?:no|rce|remote|code|command|os|shell|escalation|takeover|file|lateral)\b)")
 # Preconditions an attack does NOT have: these negate the login, not the goal.
 _NO_PRECONDITION = re.compile(
     r"\b(?:no|without(?: any)?|not requir\w+(?: any)?)\s+(?:(?:prior|valid|user|admin|special)\s+)*"
     r"(?:auth\w*|login|log-in|credentials?|interaction|privileges?|password|account|shell)\b")
+# Preconditions an attack DOES have: "RCE (needs admin login)" is still an RCE.
+_PRECONDITION = re.compile(
+    r"\b(?:needs?|requires?|requiring|needing)\s+(?:[\w-]+\s+){0,3}?"
+    r"(?:auth\w*|login|log-in|credentials?|interaction|privileges?|password|account|session|user|admin|access)\b")
 # End goals other than code execution.
 _TAKEOVER_PHRASES = ("full account takeover", "container escape", "cluster-admin", "domain admin")
 
@@ -160,7 +166,7 @@ def _states(text: str, goals: re.Pattern) -> bool:
     text = text.lower()
     for marker in RCE_EQUIVALENT_MARKERS:
         text = text.replace(marker, " ; ")
-    text = _NO_PRECONDITION.sub(" ", text)
+    text = _PRECONDITION.sub(" ", _NO_PRECONDITION.sub(" ", text))
     for hit in goals.finditer(text):
         before = _CLAUSE.split(text[:hit.start()])[-1]
         if not _UNPROVEN_BEFORE.search(before) and not _UNPROVEN_AFTER.search(text[hit.end():]):
@@ -172,8 +178,11 @@ def _any_of(*phrases: str) -> re.Pattern:
     return re.compile("|".join(map(re.escape, phrases)))
 
 
+_ASSERTS = re.compile(r"\b(?:confirmed|allows?|exploited|vulnerable to|leads? to|led to|results? in)\b|\buid=\d", re.I)
+_LISTS_PAYLOADS = re.compile(r"\b(?:payloads?|tested|tried|attempt\w*|clean)\b", re.I)
 _EXEC = _any_of(*_EXEC_PHRASES)
 _EXEC_NAMED = re.compile(rf"{_RCE_WORD.pattern}|{_any_of(*_EXEC_PHRASES, *_EXEC_TITLE_PHRASES).pattern}")
+_EXEC_WRITTEN = re.compile(rf"{_RCE_WORD.pattern}|{_EXEC.pattern}")
 _RCE_NAMED = re.compile(rf"{_RCE_WORD.pattern}|code execution")
 _TAKEOVER = _any_of(*_TAKEOVER_PHRASES)
 _RCE_CLASS = _any_of(*RCE_KEYWORDS)
@@ -187,7 +196,7 @@ def _named_exec(title: str) -> bool:
 
 
 def claims_code_exec(title: str, description: str = "") -> bool:
-    return (_states(title, _EXEC) or _states(description, _EXEC)
+    return (_states(title, _EXEC) or _states(description, _EXEC_WRITTEN)
             or (_named_exec(title) and not is_benign(description)))
 
 
@@ -213,9 +222,12 @@ def is_speculative(text: str) -> bool:
 
 def _own_text(title: str, description: str) -> str:
     """Where a finding's own class may be read. The description counts only when the title doesn't
-    already name another class: an XSS write-up lists the command injection payloads it stored."""
+    already name another class: an XSS write-up lists the command injection payloads it stored.
+    Under such a title only a sentence that asserts a second vulnerability counts."""
     if any(mk in title.lower() for mk in _NONFOOTHOLD_TITLE_MARKERS):
-        return title
+        asserted = [s for s in re.split(r"[.;\n]+", description)
+                    if _ASSERTS.search(s) and not _LISTS_PAYLOADS.search(s)]
+        return " . ".join([title, *asserted])
     return f"{title} . {description}"
 
 

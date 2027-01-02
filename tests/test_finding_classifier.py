@@ -99,3 +99,24 @@ def test_what_opens_the_post_exploit_gate(title, description, opens):
     ("SQL injection in id", "union select works", True), ("SSRF in fetch", "Led to remote code execution as root", True)])
 def test_what_contradicts_a_dismissal(title, description, primitive):
     assert fc.is_code_exec_primitive(title, description) is primitive
+
+
+@pytest.mark.parametrize("title, description", [
+    ("Command injection (requires login) in /ping", "id returned uid=33"), ("RCE (needs admin login) in plugin editor", "uid=33"),
+    ("RCE requires low-privileged login", "uid=33"), ("RCE, needs user interaction", "uid=33"),
+    ("Sensitive data exposure via debug page", "The page also allows command injection in cmd, uid=33 returned")])
+def test_a_precondition_or_a_second_class_does_not_hide_an_rce(title, description):
+    assert fc.confirms_rce(title, description) and fc.is_code_exec_primitive(title, description)
+
+
+@pytest.mark.parametrize("title, description", [
+    ("SQL injection (possible RCE)", ""), ("SQL injection, needs a valid session", ""),
+    ("IDOR leading to data theft", "Also confirmed SQL injection in the id parameter")])
+def test_a_confirmed_injection_stays_a_primitive(title, description):
+    assert fc.is_code_exec_primitive(title, description)
+
+
+def test_what_opens_the_gate_also_discharges_it():
+    f = {"title": "Insecure deserialization in cookie", "description": "RCE confirmed, uid=0"}
+    assert fc.confirms_rce(f["title"], f["description"]) and fc.is_terminal(f)
+    assert not fc.is_terminal({"title": "Path traversal", "description": "RCE was not achieved"})
