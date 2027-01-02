@@ -10,6 +10,7 @@ def _make_artifact(tool: str = "sqlmap") -> str:
     """Create a fake artifact file in _ARTIFACTS_DIR and return its artifact_id."""
     import uuid
     artifact_id = f"{tool}-{uuid.uuid4().hex[:8]}"
+    core.coverage._ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
     (core.coverage._ARTIFACTS_DIR / f"{artifact_id}.txt").write_text("test output")
     return artifact_id
 

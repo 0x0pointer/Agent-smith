@@ -374,3 +374,12 @@ async def test_ensure_image_autobuild_disabled_errors(_skip_image_pull, monkeypa
     with patch("tools.docker_runner.asyncio.create_subprocess_exec", return_value=inspect_proc):
         with pytest.raises(RuntimeError, match="autobuild is disabled"):
             await _ensure_image("pentest-agent/semgrep", build_context="tools/semgrep-image")
+
+
+def test_suite_cannot_signal_a_foreign_process():
+    """Guards conftest._never_signal_foreign_processes (pid 1 is never ours)."""
+    import os
+    import signal
+    import pytest as _pytest
+    with _pytest.raises(PermissionError, match="foreign process"):
+        os.kill(1, signal.SIGTERM)

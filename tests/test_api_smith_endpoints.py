@@ -2237,6 +2237,11 @@ class TestWatchdogTick:
 
 class TestWatchdogNotifies:
 
+    @pytest.fixture(autouse=True)
+    def _no_live_process_scan(self, monkeypatch):
+        # Without this the tick looks for a hung agent among the machine's REAL processes.
+        monkeypatch.setattr(api, "_smith_hung_pid", lambda: None)
+
     def setup_method(self):
         # Module-level state leaks between watchdog tests if we don't reset
         # it. _watchdog_last_restart_ts in particular would otherwise trip
