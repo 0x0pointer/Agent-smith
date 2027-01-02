@@ -7,7 +7,7 @@ import logging
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from control_plane import orchestrator, run_record
+from control_plane import orchestrator, run_record, worker
 from core import run_context as _run_context
 
 from ._common import router
@@ -94,7 +94,7 @@ async def api_create_run(request: Request) -> JSONResponse:
         return JSONResponse({"error": "malformed json"}, status_code=400)
     except orchestrator.RunIdCollisionError:
         return JSONResponse({"error": "could not allocate a unique run id, try again"}, status_code=409)
-    except orchestrator.WorkerStartError as exc:
+    except worker.WorkerStartError as exc:
         # The agent could not be started or died at once; `public` is one of the
         # orchestrator's fixed plain-language reasons (never process output).
         _LOG.warning("runs route create: worker did not start: %s", exc.public)

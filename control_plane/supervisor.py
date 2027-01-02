@@ -56,7 +56,7 @@ from core import run_heartbeat
 from core.coverage.health import CLOSED, OPEN
 from core.run_status import ACTIVE
 
-from . import orchestrator, run_record, work_queue
+from . import orchestrator, run_record, work_queue, worker
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()                # one supervise pass at a time in this process
@@ -205,7 +205,7 @@ def _worker_log_mtime(workdir: str) -> int:
     """mtime (int seconds) of the run's worker.log, or 0. A secondary progress signal
     for runs with no heartbeat yet (started before this change)."""
     try:
-        return int(os.path.getmtime(os.path.join(workdir, "logs", orchestrator._WORKER_LOG)))
+        return int(os.path.getmtime(worker.log_path(workdir)))
     except OSError:
         return 0
 
@@ -404,7 +404,7 @@ def _looks_refused(workdir: str) -> bool:
     tail — a refusal is the terminal assistant turn of an exited worker.
     """
     try:
-        path = os.path.join(workdir, "logs", orchestrator._WORKER_LOG)
+        path = worker.log_path(workdir)
         with open(path, encoding="utf-8", errors="replace") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
@@ -431,7 +431,7 @@ def _looks_cyber_blocked(workdir: str) -> bool:
     a transient block mid-scan and kept working (real work in its tail) won't match.
     """
     try:
-        path = os.path.join(workdir, "logs", orchestrator._WORKER_LOG)
+        path = worker.log_path(workdir)
         with open(path, encoding="utf-8", errors="replace") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
@@ -589,7 +589,7 @@ def _pause_recovery_capped(repo, run_id: str, state: dict, label: str, alive: bo
                            now: float, *, cap_kind: str, count: int, ceiling: int) -> dict:
     """Stop auto-recovery for a run that hit a supervisor restart ceiling."""
     if alive:
-        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+        worker.stop(run_id)
     try:
         ended = orchestrator._end_run(run_id, "stopped", "supervisor_recovery_cap")
     except Exception as exc:
@@ -643,7 +643,7 @@ def supervise_run(repo, row: dict, now: float) -> dict | None:
     # Only the SINGLE-RUN watchdog skips benchmark (the external XBEN loop owns those).
 
     state = _load_state(repo, run_id)
-    alive = orchestrator._worker_alive(orchestrator._worker_pid(repo, run_id))
+    alive = worker.alive(run_id)
     hb = run_heartbeat.read(workdir) or {}
     in_flight_age = (now - float(hb.get("ts") or now)) if hb.get("in_flight") else None
 
@@ -759,7 +759,7 @@ def _recover(repo, run_id: str, state: dict, label: str,
     # A WEDGED run's worker is still alive: kill it (and its tool children) so the
     # resume below is not a no-op ("already running").
     if label == WEDGED and alive:
-        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+        worker.stop(run_id)
 
     if label == REFUSED:
         prompt = _refusal_recovery_prompt()
@@ -798,7 +798,7 @@ def _pause_cyber_blocked(repo, run_id: str, row: dict, state: dict,
     defeats them — so this holds after the first detection instead of looping.
     """
     if alive:
-        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+        worker.stop(run_id)
     try:
         orchestrator._end_run(run_id, "stopped", "cyber_safeguard_block")
     except Exception as exc:
@@ -889,7 +889,7 @@ def _pause_stalled(repo, run_id: str, row: dict, state: dict, alive: bool,
     the restart cap is bypassed — the loop's own log churn keeps resetting those counters.
     """
     if alive:
-        orchestrator._stop_worker(run_id, orchestrator._worker_pid(repo, run_id))
+        worker.stop(run_id)
     mins = int(frozen_for // 60)
     findings_n, cells_n = (tuple(sig) + (0, 0))[:2]
     # Clear the output tracker so a later RESUME re-arms a fresh stall window (the first

@@ -29,7 +29,7 @@ Lifecycle
 Polls every ``SMITH_QA_INTERVAL_S`` seconds (default 120). Self-terminates when
 the run reaches a terminal status, or when its ``session.json`` disappears after
 having been active (run deleted), so an orphan can't linger. The orchestrator
-also stops it explicitly in ``_stop_run_tooling``. Fail-soft: a bad cycle logs
+also stops it explicitly in ``control_plane.tooling.stop``. Fail-soft: a bad cycle logs
 and continues; it never crashes the loop or the worker.
 """
 from __future__ import annotations

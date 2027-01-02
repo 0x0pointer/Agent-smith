@@ -1,3 +1,4 @@
+from control_plane import tooling, worker
 import json
 import pytest
 from pathlib import Path
@@ -614,8 +615,8 @@ def test_error_responses_never_carry_exception_or_process_text(monkeypatch, tmp_
 
     created = _create_run(client, operator_token, "https://a.example")
     secret = "docker: permission denied /var/run/docker.sock token=abc123"
-    with patch("control_plane.orchestrator._stop_worker", return_value=[secret]), \
-         patch("control_plane.orchestrator._stop_run_tooling", return_value=[]):
+    with patch("control_plane.worker.stop", return_value=[secret]), \
+         patch("control_plane.tooling.stop", return_value=[]):
         stopped = client.post(f"/api/runs/{created['run_id']}/stop", headers=h)
     assert stopped.json() == {"run_id": created["run_id"], "status": "stopped", "cleanup_incomplete": True}
     assert "docker" not in stopped.text
@@ -654,8 +655,8 @@ def _platform_with_one_scan(monkeypatch, tmp_path):
     monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
     monkeypatch.setattr(core_paths, "RUNTIME_ROOT", tmp_path)
     stop_worker = MagicMock(return_value=[])
-    monkeypatch.setattr(orchestrator, "_stop_worker", stop_worker)
-    monkeypatch.setattr(orchestrator, "_stop_run_tooling", lambda run_id: [])
+    monkeypatch.setattr(worker, "stop", stop_worker)
+    monkeypatch.setattr(tooling, "stop", lambda run_id: [])
     client = TestClient(app)
     operator_token = dashboard_auth.mint_operator_token()
     created = _create_run(client, operator_token, "https://a.example")

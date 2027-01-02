@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 # The agent CLIs a run can be driven by, in UI order. Kept in sync with
-# orchestrator._KNOWN_AGENT_CLIENTS (a drifting pair is caught by the tests).
+# worker.KNOWN_CLIENTS (a drifting pair is caught by the tests).
 CLIENTS = ("opencode", "claude", "codex")
 _CLIENT_LABELS = {"opencode": "opencode", "claude": "Claude", "codex": "Codex"}
 

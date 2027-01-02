@@ -136,9 +136,9 @@ def _run_summary(row: dict, session: dict, findings: dict, coverage: dict | None
 
 def _is_whitebox(row: dict) -> bool:
     """True when the scan was started with a source-code folder."""
-    from control_plane import orchestrator
+    from control_plane import launch
 
-    return bool(orchestrator.run_codebase(row.get("workdir")))
+    return bool(launch.codebase_of(row.get("workdir")))
 
 
 def _local_run() -> tuple[dict, dict, dict] | None:

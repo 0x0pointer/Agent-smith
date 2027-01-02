@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from control_plane import worker
 from control_plane import orchestrator, work_queue
 from core import db as db_store
 
@@ -129,12 +130,12 @@ def test_idle_run_gets_one_item_at_a_time_and_nothing_is_dropped(env):
         return MagicMock(pid=6000 + len(prompts))
 
     # A busy run is left alone.
-    with patch.object(orchestrator, "_worker_alive", return_value=True), patch("subprocess.Popen", side_effect=_spawn):
+    with patch.object(worker, "alive", return_value=True), patch("subprocess.Popen", side_effect=_spawn):
         assert work_queue.dispatch() == 0
     assert prompts == []
 
     # Idle: exactly one item starts per pass; the finished one is closed before the next.
-    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+    with patch.object(worker, "alive", return_value=False), \
          patch.object(work_queue, "_MIN_WORK_SECONDS", 0), \
          patch("subprocess.Popen", side_effect=_spawn):
         for expected_done in (0, 1, 2):
@@ -157,7 +158,7 @@ def test_item_is_retried_when_the_agent_dies_immediately_then_fails(env):
     work_queue.poll_sources()
     repo = db_store.get_repository()
 
-    with patch.object(orchestrator, "_worker_alive", return_value=False), \
+    with patch.object(worker, "alive", return_value=False), \
          patch.object(work_queue, "_MIN_WORK_SECONDS", 3600), \
          patch("subprocess.Popen", return_value=MagicMock(pid=7000)):
         for _ in range(repo.WORK_MAX_ATTEMPTS):
@@ -177,7 +178,7 @@ def test_paused_and_ended_runs_are_not_started(env):
 
     for status in ("intervention_required", "complete"):
         repo.upsert_run(run_id, {**json.loads(row["payload_json"]), "status": status}, row["workdir"])
-        with patch.object(orchestrator, "_worker_alive", return_value=False), patch("subprocess.Popen") as popen:
+        with patch.object(worker, "alive", return_value=False), patch("subprocess.Popen") as popen:
             assert work_queue.dispatch() == 0
         popen.assert_not_called()
     assert _titles(run_id, "queued") == ["Check the new export endpoint"]

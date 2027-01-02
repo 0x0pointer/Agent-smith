@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from fastapi.testclient import TestClient
 
+from control_plane import worker
 from control_plane import orchestrator
 from core import dashboard_auth
 from core import db as db_store
@@ -22,11 +23,11 @@ def spawned(monkeypatch):
     """Never start a real agent; records the (run_id, prompt) of each start."""
     calls = []
 
-    def _spawn(run_id, *args, prompt=None, **kw):
+    def _spawn(run_id, workdir, spec, prompt):
         calls.append((run_id, prompt))
         return 4242
-    monkeypatch.setattr(orchestrator, "_spawn_worker", _spawn)
-    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: False)
+    monkeypatch.setattr(worker, "start", _spawn)
+    monkeypatch.setattr(worker, "alive", lambda run_id: False)
     return calls
 
 
@@ -300,7 +301,7 @@ def test_triage_on_an_ended_run_starts_an_agent_and_leaves_it_ended(monkeypatch,
 def test_triage_with_a_live_agent_starts_no_second_one(monkeypatch, tmp_path, spawned):
     _setup_run(monkeypatch, tmp_path, "run-live",
                {"id": "s", "target": "https://t.example", "status": "complete"})
-    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: True)
+    monkeypatch.setattr(worker, "alive", lambda pid: True)
     r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-live")))
     assert r.json()["status"] == "triaging" and r.json()["smith_spawned"] is False
     assert spawned == []
@@ -311,8 +312,8 @@ def test_triage_is_undone_when_the_agent_cannot_start(monkeypatch, tmp_path):
                          {"id": "s", "target": "https://t.example", "status": "complete"})
 
     def _boom(*a, **k):
-        raise orchestrator.WorkerStartError("not signed in")
-    monkeypatch.setattr(orchestrator, "_spawn_worker", _boom)
+        raise worker.WorkerStartError("not signed in")
+    monkeypatch.setattr(worker, "start", _boom)
     r = TestClient(app).post("/api/triage", json={}, headers=_headers(_run_token("run-fail")))
     assert r.status_code == 503 and r.json()["error"] == "not signed in"
     assert json.loads((workdir / "session.json").read_text())["triage_requested"] is False
@@ -338,9 +339,9 @@ def test_two_triage_requests_start_one_agent(monkeypatch, tmp_path):
         time.sleep(0.2)
         started.append(1)
         return 4242
-    monkeypatch.setattr(orchestrator, "_spawn_worker", _slow_spawn)
-    monkeypatch.setattr(orchestrator, "_worker_startup_problem", lambda *a: "")
-    monkeypatch.setattr(orchestrator, "_worker_alive", lambda pid: pid == 4242)
+    monkeypatch.setattr(worker, "start", _slow_spawn)
+    monkeypatch.setattr(worker, "startup_problem", lambda *a: "")
+    monkeypatch.setattr(worker, "alive", lambda run_id: bool(started))
     threads = [threading.Thread(target=orchestrator.wake_for_triage, args=("run-two",)) for _ in range(3)]
     [t.start() for t in threads]
     [t.join() for t in threads]

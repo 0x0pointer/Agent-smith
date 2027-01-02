@@ -24,7 +24,7 @@ def platform(monkeypatch, tmp_path):
     for name in ("_SESSION_FILE", "_FINDINGS_FILE", "_COVERAGE_FILE", "_COST_FILE"):
         monkeypatch.setattr(api_server, name, tmp_path / f"{name.strip('_').lower()}.json")
     # Liveness is not under test: every seeded worker counts as running.
-    monkeypatch.setattr("control_plane.orchestrator._worker_alive", lambda pid: True)
+    monkeypatch.setattr("control_plane.worker.alive", lambda pid: True)
     return {"client": TestClient(app), "token": dashboard_auth.mint_operator_token(),
             "repo": db_store.get_repository(), "tmp": tmp_path}
 
@@ -82,7 +82,7 @@ def test_overview_summarises_every_scan_and_groups_them_into_apps(platform):
 
 
 def test_an_open_scan_whose_agent_stopped_needs_the_operator(platform, monkeypatch):
-    monkeypatch.setattr("control_plane.orchestrator._worker_alive", lambda pid: False)
+    monkeypatch.setattr("control_plane.worker.alive", lambda pid: False)
     _seed(platform["repo"], "run-idle", "https://a.example", "running", "2026-01-01T00:00:00+00:00")
 
     body = platform["client"].get("/api/platform/overview", headers=_headers(platform["token"])).json()

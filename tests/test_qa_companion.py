@@ -1,24 +1,18 @@
 """
-Tests for the per-run QA companion (control_plane/qa_companion.py) and its
-orchestrator lifecycle (_start_run_qa_companion / _stop_run_qa_companion).
-
-The companion restores the depth/stall/stuck HIRs (HINT/SKIP/DEEPER/ABORT_TARGET)
-for control-plane runs by running the single-run QA code in a process rooted at
-the run's SMITH_WORKDIR. These tests cover: terminal detection, the poll loop's
-exit conditions, the SMITH_WORKDIR guardrail, and the orchestrator spawn/stop
-(enabled, disabled, pid-file teardown, and the _stop_run_tooling wiring).
+Tests for the per-run QA companion (control_plane/qa_companion.py): terminal detection, the poll
+loop's exit conditions and the SMITH_WORKDIR guardrail. Starting and stopping it with its run is
+covered in test_worker_lifecycle.py.
 """
 from __future__ import annotations
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from control_plane import qa_companion
 import core.qa_agent as _qa
-import control_plane.orchestrator as orchestrator
 
 
 # ── _is_terminal / _session_status ────────────────────────────────────────────
@@ -124,72 +118,3 @@ def test_run_survives_a_cycle_exception(monkeypatch):
     )
     asyncio.run(qa_companion.run(interval_s=0))
     assert cycle.await_count == 1
-
-
-# ── orchestrator: _start_run_qa_companion ─────────────────────────────────────
-
-def test_start_companion_enabled_writes_pidfile_and_tracks(tmp_path, monkeypatch):
-    monkeypatch.delenv("SMITH_QA_COMPANION_DISABLED", raising=False)
-    workdir = tmp_path / "runs" / "run-qa1"
-    workdir.mkdir(parents=True)
-    orchestrator._RUN_QA_PROCS.pop("run-qa1", None)
-    with patch("subprocess.Popen", return_value=MagicMock(pid=777)) as popen:
-        orchestrator._start_run_qa_companion("run-qa1", workdir, {"SMITH_WORKDIR": str(workdir)})
-    # spawned the companion module
-    args = list(popen.call_args.args[0])
-    assert args[1:] == ["-m", "control_plane.qa_companion"]
-    assert (workdir / "qa.pid").read_text(encoding="utf-8").strip() == "777"
-    assert orchestrator._RUN_QA_PROCS["run-qa1"].pid == 777
-    orchestrator._RUN_QA_PROCS.pop("run-qa1", None)
-
-
-def test_start_companion_disabled_is_a_noop(tmp_path, monkeypatch):
-    monkeypatch.setenv("SMITH_QA_COMPANION_DISABLED", "1")
-    workdir = tmp_path / "runs" / "run-qa2"
-    workdir.mkdir(parents=True)
-    with patch("subprocess.Popen") as popen:
-        orchestrator._start_run_qa_companion("run-qa2", workdir, {})
-    popen.assert_not_called()
-    assert not (workdir / "qa.pid").exists()
-    assert "run-qa2" not in orchestrator._RUN_QA_PROCS
-
-
-# ── orchestrator: _stop_run_qa_companion ──────────────────────────────────────
-
-def test_stop_companion_via_pidfile(tmp_path, monkeypatch):
-    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
-    workdir = tmp_path / "runs" / "run-qa3"
-    workdir.mkdir(parents=True)
-    (workdir / "qa.pid").write_text("4242", encoding="utf-8")
-    orchestrator._RUN_QA_PROCS.pop("run-qa3", None)
-    with patch.object(orchestrator, "_terminate_pid", return_value=True) as term:
-        orchestrator._stop_run_qa_companion("run-qa3")
-    term.assert_called_once_with(4242)
-
-
-def test_stop_companion_via_tracked_handle(monkeypatch):
-    orchestrator._RUN_QA_PROCS["run-qa4"] = MagicMock(pid=555)
-    with patch.object(orchestrator, "_terminate_pid", return_value=True) as term:
-        orchestrator._stop_run_qa_companion("run-qa4")
-    term.assert_called_once_with(555)
-    assert "run-qa4" not in orchestrator._RUN_QA_PROCS
-
-
-def test_stop_companion_noop_when_absent(tmp_path, monkeypatch):
-    monkeypatch.setattr(orchestrator._paths, "RUNTIME_ROOT", tmp_path)
-    (tmp_path / "runs").mkdir(parents=True, exist_ok=True)
-    with patch.object(orchestrator, "_terminate_pid", return_value=True) as term:
-        orchestrator._stop_run_qa_companion("run-absent")
-    term.assert_not_called()
-
-
-# ── orchestrator wiring: _stop_run_tooling stops the companion ────────────────
-
-def test_stop_run_tooling_stops_the_companion(monkeypatch):
-    monkeypatch.setattr(orchestrator, "_stop_run_sse_server", lambda *a, **k: None)
-    monkeypatch.setattr(orchestrator, "subprocess",
-                        MagicMock(run=MagicMock(return_value=MagicMock(returncode=0, stderr=""))))
-    monkeypatch.setattr(orchestrator, "docker_executable", lambda: "docker")
-    with patch.object(orchestrator, "_stop_run_qa_companion") as stop_qa:
-        orchestrator._stop_run_tooling("run-wire")
-    stop_qa.assert_called_once_with("run-wire")

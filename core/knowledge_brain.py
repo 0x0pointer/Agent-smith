@@ -91,9 +91,9 @@ def build_prompt(question: str, sources: list[dict], history: list[dict] | None 
 
 
 def brain_client() -> str:
-    from control_plane import orchestrator
+    from control_plane import worker
 
-    return orchestrator._agent_client()
+    return worker.default_client()
 
 
 def client_args(client: str, binary: str) -> list[str] | None:

@@ -32,13 +32,12 @@ import logging
 import os
 import threading
 import time
-from pathlib import Path
 from urllib import request as urllib_request
 
 from core import db as _db
 from core.run_status import ACTIVE
 
-from . import orchestrator
+from . import launch, orchestrator, worker
 
 _log = logging.getLogger(__name__)
 
@@ -57,14 +56,7 @@ def enabled() -> bool:
 
 def _run_source(row: dict) -> dict | None:
     """The Source this run was started with ({name, url}), or None."""
-    workdir = row.get("workdir")
-    if not workdir:
-        return None
-    try:
-        opts = json.loads((Path(workdir) / orchestrator._RUN_START_OPTIONS_FILENAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    name = str(opts.get("source") or "").strip()
+    name = launch.source_of(row.get("workdir"))
     if not name:
         return None
     from core.sources import list_sources
@@ -205,7 +197,7 @@ def dispatch() -> int:
         if status not in ACTIVE or status == "intervention_required":
             continue                               # ended, or paused for the operator's decision
         run_id = str(row["run_id"])
-        if orchestrator._worker_alive(orchestrator._worker_pid(repo, run_id)):
+        if worker.alive(run_id):
             continue                               # busy: its items wait
         _close_finished(repo, run_id)
         item = repo.lease_next_work(run_id)

@@ -102,7 +102,7 @@ def _cancel_triage_directives(run_id: str | None = None) -> int:
 
 def _run_scoped_triage(run_id: str) -> JSONResponse:
     """Blocking (it may start the run's agent): call it off the event loop."""
-    from control_plane import orchestrator, run_record
+    from control_plane import orchestrator, run_record, worker
     from core import db as _db
 
     # The worker's terminal-scan gate reads triage_requested from its WORKDIR
@@ -128,7 +128,7 @@ def _run_scoped_triage(run_id: str) -> JSONResponse:
         # Without an agent the run would show "triaging" forever: undo the request and say why.
         _log.exception("triage: could not start an agent")
         _run_scoped_triage_cancel(run_id)
-        reason = exc.public if isinstance(exc, orchestrator.WorkerStartError) else \
+        reason = exc.public if isinstance(exc, worker.WorkerStartError) else \
             "the agent could not be started"
         return JSONResponse({"ok": False, "error": reason}, status_code=503)
     return JSONResponse({
