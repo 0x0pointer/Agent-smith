@@ -51,7 +51,7 @@ KINDS: tuple[str, ...] = ("recon_not_run", "hunt_not_started", "skill_owed",
 # Evidence labels are fixed by code (never target text).
 EVIDENCE_LABELS = frozenset({
     "finding", "title", "severity", "gate", "skill", "class", "provider", "blocked", "primitive",
-    "host", "cells", "endpoint", "deferred", "tool_calls", "rule",
+    "host", "cells", "endpoint", "deferred", "tool_calls", "rule", "leaker", "target",
 })
 
 # The ONE place that holds the rule wording. ``why`` states the unmet rule; ``discharged_by``
@@ -106,6 +106,15 @@ KIND_TEXT: dict[str, tuple[str, str]] = {
         "the operator completes the scan from the dashboard",
     ),
 }
+
+# cred_reuse bridges discharge differently from the other kinds (phases.bridge_items): pursuing the
+# target by another route does NOT clear them, so they must not show the generic bridge wording.
+CRED_REUSE_TEXT: tuple[str, str] = (
+    "Leaked credential material has not been tried against a confirmed high/critical finding on "
+    "the same host.",
+    "both the leaking finding and the target finding are covered by filed chains, or either one "
+    "carries a done or dismissed escalation lead",
+)
 
 # Rank follows the legacy depth_saturated short-circuit order, so first() names the item the old
 # predicate failed on first.
@@ -290,8 +299,9 @@ def _warn_once(family: str, exc: Exception) -> None:
         pass
 
 
-def _ob(kind: str, key: str, blocking: bool, evidence=(), count: int = 1) -> Obligation:
-    why, discharged = KIND_TEXT[kind]
+def _ob(kind: str, key: str, blocking: bool, evidence=(), count: int = 1,
+        text: tuple[str, str] | None = None) -> Obligation:
+    why, discharged = text or KIND_TEXT[kind]
     return Obligation(kind=kind, phase=_OWNING_PHASE[kind], key=key, blocking=bool(blocking),
                       why=why, discharged_by=discharged, evidence=tuple(evidence),
                       count=count, rank=_RANK[kind])
@@ -418,7 +428,8 @@ def _bridge_obligations(fd: dict, bridges) -> list[Obligation]:
         if key in seen:
             continue
         seen.add(key)
-        out.append(_ob("bridge_open", key, True, ev))
+        out.append(_ob("bridge_open", key, True, ev,
+                       text=CRED_REUSE_TEXT if kind == "cred_reuse" else None))
     return out
 
 

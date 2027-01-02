@@ -582,3 +582,13 @@ class TestCredReuseBridge:
             self._fd(leaker_extra={"status": "false_positive"})) == 0
         self._patch(monkeypatch, [self._b(target="ghost")])
         assert ph.open_bridges(self._fd()) == 0
+
+
+def test_cred_reuse_obligation_states_its_own_discharge_rule():
+    """It showed the generic bridge wording, which says pursuing the target is enough."""
+    from core.session import readiness as rd
+    fd = {"findings": [{"id": "lk", "severity": "low", "status": "confirmed"},
+                       {"id": "tg", "severity": "high", "status": "confirmed"}], "chains": []}
+    (o,) = rd._bridge_obligations(fd, [{"kind": "cred_reuse", "leaker_id": "lk", "target_id": "tg"}])
+    assert (o.why, o.discharged_by) == rd.CRED_REUSE_TEXT
+    assert {e.label for e in o.evidence} <= rd.EVIDENCE_LABELS
