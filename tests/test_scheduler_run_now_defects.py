@@ -52,7 +52,7 @@ def test_concurrent_tick_does_not_double_launch_a_run_now(api, monkeypatch):
     sid = _new_schedule(api)
     calls = []
 
-    def create_run(payload):
+    def create_run(payload, **_kw):
         calls.append(payload)
         if len(calls) == 1:
             t = threading.Thread(target=S.tick)          # a tick lands mid-launch
@@ -72,7 +72,7 @@ def test_concurrent_tick_does_not_double_launch_a_run_now(api, monkeypatch):
 def test_failed_run_now_leaves_no_due_occurrence(api, monkeypatch, exc):
     sid = _new_schedule(api)
 
-    def create_run(payload):
+    def create_run(payload, **_kw):
         raise exc
 
     monkeypatch.setattr("control_plane.orchestrator.create_run", create_run)
@@ -86,14 +86,14 @@ def test_failed_run_now_leaves_no_due_occurrence(api, monkeypatch, exc):
     # A later tick must not launch the operator's failed run-now behind their back.
     later = []
     monkeypatch.setattr("control_plane.orchestrator.create_run",
-                        lambda p: later.append(p) or {"run_id": "run-late"})
+                        lambda p, **_kw: later.append(p) or {"run_id": "run-late"})
     S.tick()
     assert later == []
 
 
 def test_run_now_stamps_last_fired_at(api, monkeypatch):
     sid = _new_schedule(api)
-    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda p: {"run_id": "run-1"})
+    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda p, **_kw: {"run_id": "run-1"})
     assert api["repo"].get_schedule(sid).get("last_fired_at") in (None, "")
     r = _run_now(api, sid)
     assert r.status_code == 201
@@ -107,7 +107,7 @@ def test_capacity_error_message_is_surfaced_on_run_now(api, monkeypatch):
     instead of the generic launch error."""
     sid = _new_schedule(api)
 
-    def create_run(payload):
+    def create_run(payload, **_kw):
         raise orchestrator.AtCapacityError("max parallel scans (2) reached")
 
     monkeypatch.setattr("control_plane.orchestrator.create_run", create_run)
@@ -119,11 +119,11 @@ def test_capacity_error_message_is_surfaced_on_run_now(api, monkeypatch):
 def test_capacity_error_message_is_surfaced_on_reschedule(api, monkeypatch):
     sid = _new_schedule(api)
     monkeypatch.setattr("control_plane.orchestrator.create_run",
-                        lambda p: (_ for _ in ()).throw(RuntimeError("boom")))
+                        lambda p, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
     occ_id = _run_now(api, sid).json().get("occurrence_id")
     occ_id = occ_id or api["repo"].list_occurrences(schedule_id=sid)[0]["id"]
 
-    def create_run(payload):
+    def create_run(payload, **_kw):
         raise orchestrator.AtCapacityError("max parallel scans (2) reached")
 
     monkeypatch.setattr("control_plane.orchestrator.create_run", create_run)
@@ -136,7 +136,7 @@ def test_capacity_error_message_is_surfaced_on_reschedule(api, monkeypatch):
 def test_occurrence_ends_when_its_run_ends_short_of_complete(api, monkeypatch, status):
     """These two end states were unmapped, so the occurrence stayed 'running' forever."""
     sid = _new_schedule(api)
-    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda p: {"run_id": "run-end"})
+    monkeypatch.setattr("control_plane.orchestrator.create_run", lambda p, **_kw: {"run_id": "run-end"})
     occ_id = _run_now(api, sid).json()["occurrence_id"]
     repo = api["repo"]
     repo.upsert_run("run-end", {"run_id": "run-end", "status": status}, "")

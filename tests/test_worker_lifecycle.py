@@ -166,3 +166,52 @@ def test_a_missing_or_broken_options_file_falls_back_to_the_row(tmp_path, conten
     spec = launch.recorded({"target": "t", "depth": None, "payload_json": "nope"}, tmp_path)
     assert (spec.target, spec.depth, spec.scope) == ("t", "standard", ["t"])
     assert launch.source_of(tmp_path) == "" and work_queue.run_source({"workdir": str(tmp_path)}) is None
+
+
+def test_the_real_adapter_reports_a_process_it_may_not_stop(monkeypatch):
+    import psutil
+
+    class Denied:
+        def __init__(self, pid): pass
+        def status(self): return "running"
+        def children(self, recursive=False): return []
+        def terminate(self): raise psutil.AccessDenied(1)
+        kill = terminate
+    monkeypatch.setattr(processes.psutil, "Process", Denied)
+    monkeypatch.setattr(processes, "_STOP_TIMEOUT_S", 0)
+    assert processes.OsProcesses().stop_tree(2 ** 30)
+
+
+def test_a_finished_run_is_not_resumed_when_its_row_lags(os_):
+    run_id = _run()
+    os_.die(worker.pid_of(run_id))
+    (_workdir(run_id) / "session.json").write_text(json.dumps({"target": "https://a.example", "status": "complete"}))
+    assert orchestrator.resume_run(run_id)["resumed"] is False
+    assert _db.get_repository().get_run(run_id)["status"] == "complete"
+
+
+def test_the_stall_steer_judges_a_dismissal_on_the_runs_own_artifacts(tmp_path):
+    from core.weaponization import next_recipe_from_workdir
+    lead = {"lead": "RCE via sqli", "status": "dismissed", "result": "no FILE privilege", "artifact_id": "kali_1_a"}
+    (tmp_path / "findings.json").write_text(json.dumps({"findings": [
+        {"id": "F1", "title": "SQL injection in id", "severity": "high", "escalation_leads": [lead]}]}))
+    assert next_recipe_from_workdir(str(tmp_path))
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "kali_1_a.txt").write_text("x")
+    assert next_recipe_from_workdir(str(tmp_path)) is None
+
+
+def test_force_stop_ends_a_triage_pass_too(os_, monkeypatch):
+    import asyncio
+    from control_plane import run_record
+    from core import api_server
+    from core.api_server.routes import triage_routes
+
+    async def no_tunnels():
+        return None
+    monkeypatch.setattr(api_server, "_cleanup_tunnels", no_tunnels)
+    run_id = _run()
+    run_record.set_triage(run_id, True)
+    assert asyncio.run(triage_routes._end_platform_run(run_id, complete=False)).status_code == 200
+    doc = run_record.load(run_id)[0]
+    assert doc["status"] == "stopped" and not doc.get("triage_requested")

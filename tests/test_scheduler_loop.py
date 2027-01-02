@@ -18,7 +18,7 @@ def fired(repo, monkeypatch):
     """Capture create_run calls and register a 'running' run row for reconcile."""
     calls = []
 
-    def fake_create_run(payload):
+    def fake_create_run(payload, **_kw):
         rid = f"run-{len(calls) + 1}"
         calls.append(payload)
         repo.create_run(rid, {"target": payload.get("target"), "status": "running",
@@ -167,7 +167,7 @@ def test_capacity_defer_clears_the_claim_stamp(repo, monkeypatch):
     — with no stale claim timestamp left on it."""
     from control_plane import orchestrator
 
-    def full(payload):
+    def full(payload, **_kw):
         raise orchestrator.AtCapacityError("full")
 
     monkeypatch.setattr("control_plane.orchestrator.create_run", full)
@@ -175,3 +175,16 @@ def test_capacity_defer_clears_the_claim_stamp(repo, monkeypatch):
     S.tick(now=dt("2026-03-02T02:00:30+00:00"))
     occ = repo.list_occurrences(schedule_id=s["id"])[0]
     assert occ["status"] == "scheduled" and (occ.get("started_at") or "") == ""
+
+
+def test_an_occurrence_whose_run_exists_never_launches_again(repo, fired):
+    sch = _once(repo)
+    now = dt("2026-03-02T02:00:00+00:00")
+    occ = repo.upsert_occurrence(sch["id"], now.isoformat(), status="queued", started_at="2026-03-01T00:00:00+00:00")
+    repo.upsert_run("run-x", {"run_id": "run-x", "status": "starting"}, "/tmp/run-x")
+    repo.set_occurrence(occ, run_id="run-x")            # then the dashboard died
+    S.tick(now)
+    assert repo.get_occurrence(occ)["status"] == "queued"
+    repo.upsert_run("run-x", {"run_id": "run-x", "status": "running"}, "/tmp/run-x")
+    S.tick(now)
+    assert repo.get_occurrence(occ)["status"] == "running"

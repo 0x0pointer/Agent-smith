@@ -106,8 +106,8 @@ class OsProcesses:
         if not pid:
             return errors
         children = self._children(pid)
-        if not self.terminate(pid):
-            return errors
+        if not self.terminate(pid) and not self.alive(pid):
+            return errors                           # already gone; one that refuses is forced below
         for child in children:
             self.terminate(child)
         deadline = time.time() + _STOP_TIMEOUT_S

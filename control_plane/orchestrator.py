@@ -390,7 +390,9 @@ def _resume_run(run_id: str, prompt: str | None, by_operator: bool) -> dict:
         return {"run_id": run_id, "resumed": False, "reason": "already running"}
     status = str(row.get("status") or "")
     # An idle/active run resumes in place; a run the operator deliberately ended
-    # (stopped/complete) can be picked back up — respawn its agent and revive it.
+    # (stopped) can be picked back up — respawn its agent and revive it.
+    if run_record.settle(run_id):
+        return {"run_id": run_id, "resumed": False, "reason": "run has ended"}
     resumable_terminal = status in RESUMABLE
     if status not in ACTIVE and not resumable_terminal:
         return {"run_id": run_id, "resumed": False, "reason": "run has ended" if status else "run is not active"}
@@ -617,7 +619,8 @@ def validate_scan_request(payload: object, allow_codebase: bool = False) -> dict
     return norm
 
 
-def create_run(payload: object) -> dict:
+def create_run(payload: object, *, on_created=None) -> dict:
+    """Start a scan. ``on_created(run_id)`` is called as soon as the run exists, before its agent starts."""
     target, depth, scope, out_of_scope = _validate(payload)
     source = _validate_source(payload)
     source_instance = None
@@ -682,6 +685,8 @@ def create_run(payload: object) -> dict:
             candidate_doc["model_profile"] = forced_profile
             candidate_doc["model_profile_reason"] = "operator-chosen model_profile"
         if repo.create_run(candidate, candidate_doc, str(candidate_workdir)):
+            if on_created is not None:
+                on_created(candidate)
             run_id = candidate
             workdir = _workdir_for(run_id)
             session_doc = candidate_doc

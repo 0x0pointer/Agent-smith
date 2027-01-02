@@ -159,6 +159,11 @@ def _reconcile(repo, now: datetime, grace_default: int = 7200) -> None:
     #    fire phase launch the same occurrence a second time.
     for occ in repo.list_occurrences(status="queued"):
         if occ.get("run_id") or "":
+            # Its run exists, so it must never launch again. Once the run got past "starting", a
+            # launch whose process died before saying so is over: phase a) follows the run from here.
+            run = repo.get_run(occ["run_id"])
+            if run is None or run.get("status") != "starting":
+                repo.set_occurrence(occ["id"], status="running")
             continue
         claimed_at = recurrence.parse_dt(occ.get("started_at") or "")
         if claimed_at is not None:
@@ -218,7 +223,8 @@ def launch_occurrence(repo, sch: dict, occ_id: int, now: datetime, *,
         payload = dict(sch.get("payload") or {})
         payload["producer"] = "scheduler"
         payload["scheduled_occurrence_id"] = occ_id
-        run = orchestrator.create_run(payload)
+        run = orchestrator.create_run(
+            payload, on_created=lambda run_id: repo.set_occurrence(occ_id, run_id=run_id))
     except orchestrator.AtCapacityError as exc:
         if defer_on_capacity:
             # Capacity filled between the pre-check and create_run — defer, don't fail.

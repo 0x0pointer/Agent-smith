@@ -127,6 +127,19 @@ def opened(run_id: str, doc: dict, workdir) -> None:
     mirror(run_id, doc, workdir)
 
 
+def settle(run_id: str) -> str:
+    """How the run finished, or '' while it did not. The run's own document decides; a row that
+    missed the end (its worker could not reach the database) is brought in line."""
+    repo = _db.get_repository()
+    row = (repo.get_run(run_id) if repo is not None else None) or {}
+    was = normalize(load(run_id)[0].get("status") or row.get("status"))
+    if was not in ENDED - RESUMABLE:
+        return ""
+    if normalize(row.get("status")) != was:
+        _update(run_id, {"status": was})
+    return was
+
+
 def end(run_id: str, status: str, stop_reason: str, **extra) -> str:
     """End the run and return the status it has now. A run that finished or failed keeps how it
     ended; a stopped one may still be completed. Raises KeyError for an unknown run."""
@@ -135,10 +148,7 @@ def end(run_id: str, status: str, stop_reason: str, **extra) -> str:
     doc = load(run_id)[0]
     if row is None and not doc:
         raise KeyError(run_id)
-    was = normalize(doc.get("status") or (row or {}).get("status"))
-    if was in ENDED - RESUMABLE:
-        if normalize((row or {}).get("status")) != was:     # its worker ended it; the row lagged
-            _update(run_id, {"status": was})
+    if was := settle(run_id):
         return was
     _update(run_id, {"status": status, "stop_reason": stop_reason, "finished": _now(), **extra})
     return status

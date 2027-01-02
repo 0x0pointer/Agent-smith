@@ -212,6 +212,11 @@ async def _end_platform_run(run_id: str, *, complete: bool, notes: str = "") -> 
         await _api._cleanup_tunnels()
     except Exception:
         _log.exception("auto tunnel cleanup failed")
+    # Its agent is gone, so no triage pass can still be running.
+    try:
+        await asyncio.to_thread(_run_scoped_triage_cancel, run_id)
+    except Exception:
+        _log.exception("triage cleanup failed")
     body = {"ok": True, "status": str(result.get("status") or ""), "run_id": run_id}
     if result.get("cleanup_errors"):
         body["cleanup_incomplete"] = True
