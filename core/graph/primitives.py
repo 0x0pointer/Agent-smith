@@ -20,6 +20,8 @@ Validated against the four exemplar chains (see tests/test_primitives.py):
 """
 from __future__ import annotations
 
+from core.finding_classifier import claims_code_exec
+
 # ── Canonical primitive ids ──────────────────────────────────────────────────
 FILE_READ       = "file_read"
 CODE_EXEC       = "code_exec"        # terminal (provides-only)
@@ -49,9 +51,7 @@ _TAXONOMY: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
       "machine_id", "derive the pin", "pin generation", "pin-gated", "pin-locked",
       "pin is un-derivable", "debugger pin", "werkzeug pin")),
     (CODE_EXEC,
-     ("remote code execution", "command execution", " rce", "os command exec",
-      "copy .. to program", "copy to program", "copy from program", "eval injection",
-      "deserialization rce", "web shell", "webshell", "reverse shell obtained"),
+     (),   # core.finding_classifier decides whether a finding is code execution
      ()),  # terminal — never a bridge REQUIRES
     (NETWORK_REACH,
      ("ssrf", "server-side request forg", "request forgery", "dns rebinding",
@@ -92,7 +92,8 @@ def _match(text: str, markers: tuple[str, ...]) -> bool:
 def classify_provides(title: str, description: str = "", cve: str = "") -> set[str]:
     """Primitives this finding PROVIDES to a downstream chain step."""
     text = f"{title} {description} {cve}".lower()
-    return {pid for pid, prov, _req in _TAXONOMY if prov and _match(text, prov)}
+    terminal = {CODE_EXEC} if claims_code_exec(title, description) else set()
+    return terminal | {pid for pid, prov, _req in _TAXONOMY if prov and _match(text, prov)}
 
 
 def classify_requires(title: str, description: str = "") -> set[str]:

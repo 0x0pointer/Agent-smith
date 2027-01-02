@@ -24,6 +24,16 @@ from core import finding_classifier as fc
     ("RCE blocked on upload", "", False),
     ("Potential RCE in parser", "", False),
     ("RCE in parser", "not exploitable here", False),
+    ("Remote code execution (not achieved)", "", False),
+    ("RCE without authentication in /run", "", True),
+    ("SQL injection in /q", "No remote code execution was possible", False),
+    ("SQL injection in /q", "Attempted remote code execution failed", False),
+    ("SQL injection in /q", "This could lead to remote code execution", False),
+    ("SQL injection in /q", "Did not result in code execution", False),
+    ("SQL injection in /q", "Could be chained. Remote code execution confirmed as postgres", True),
+    ("SQL injection in /q", "Input is not validated which results in remote code execution as root", True),
+    ("SQL injection in /q", "No authentication needed for remote code execution", True),
+    ("SSRF in /fetch", "no container escape was found", False),
 ])
 def test_claims_code_exec(title, description, expected):
     assert fc.claims_code_exec(title, description) is expected
@@ -36,6 +46,9 @@ def test_claims_code_exec(title, description, expected):
     ("Exposed source map resource", False),
     ("Appears to support SSTI", False),
     ("Shell-equivalent command injection", False),
+    ("SQL injection (RCE not achieved)", False),
+    ("File read, may escalate to RCE", False),
+    ("Remote code execution was not possible on /upload", False),
 ])
 def test_confirms_rce(title, expected):
     assert fc.confirms_rce(title) is expected
@@ -59,3 +72,11 @@ def test_empty_fields():
 def test_a_written_up_web_shell_hides_the_weaponize_hint_but_proves_nothing():
     f = ("Unrestricted upload", "uploaded a web shell and ran id")
     assert fc.mentions_code_exec(*f) and not fc.claims_code_exec(*f)
+
+
+def test_the_attack_graph_asks_the_classifier_what_is_code_execution():
+    from core.graph.primitives import CODE_EXEC, classify_provides
+    assert CODE_EXEC in classify_provides("Remote code execution in /render")
+    assert CODE_EXEC in classify_provides("Web shell on upload host")
+    assert CODE_EXEC not in classify_provides("SQL injection (RCE not achieved)")
+    assert CODE_EXEC not in classify_provides("Exposed resource", "could lead to remote code execution")

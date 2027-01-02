@@ -10,9 +10,9 @@ The questions are related but different, so each has its own function:
 * ``is_code_exec_primitive``   could it be escalated to code execution or file read?
 * ``is_ssrf``, ``is_credential_primitive``, ``is_speculative``, ``is_benign``
 
-Shared rules: the abbreviation RCE counts only as a word ("source" is not RCE). To PROVE execution it
-must stand in a title or a chain's stated impact, in a clause that is not negated, unproven or merely
-"RCE-equivalent", because descriptions say "could lead to RCE". What a finding gives to another one
+Shared rules: the abbreviation RCE counts only as a word ("source" is not RCE), and a goal (code
+execution, a takeover) counts only where the text states it as a fact: "no RCE", "RCE not achieved",
+"could lead to remote code execution" and "RCE-equivalent" name it without claiming it. What a finding gives to another one
 in the attack graph is ``core.graph.primitives``. This is a leaf module.
 """
 from __future__ import annotations
@@ -25,15 +25,31 @@ _RCE_WORD = re.compile(r"\brce\b")
 _EXEC_PHRASES = ("remote code exec", "code execution", "reverse shell", "os command exec")
 # The same, but descriptions use these for what COULD happen, so they prove it only in a title.
 _EXEC_TITLE_PHRASES = ("command execution", "web shell", "webshell", "shell on")
-# A title clause with one of these does not claim the thing it names ("RCE not achieved").
+# Wording around a goal that names it without claiming it. Before it, in the same clause:
 _CLAUSE = re.compile(r"[;,.()\[\]\u2013\u2014]|\s-\s")
-_UNPROVEN = re.compile(r"\b(no|not|without|towards?|step to|blocked|needs?|requires?|untested|unproven|attempt\w*|fail\w*|could|may|might|potential\w*|possibl\w*|suspected|unconfirmed|appears?|seems?)\b")
+_UNPROVEN_BEFORE = re.compile(
+    r"\b(?:(?:no|without|never)\s+(?:\S+\s+){0,3}"
+    r"|(?:not|cannot|n't)\s+(?:(?!\S*ed\b)\S+\s+){0,2}?(?:achiev|lead|led|result|yield|giv|gain|get|obtain|provid|allow|reach|escalat|becom|"
+    r"prov|confirm|demonstrat|attempt|actual|true|real|possible)\w*\s+(?:\S+\s+){0,3}"
+    r"|(?:towards?|step to|blocked|needs?|requires?|untested|unproven|attempt\w*|fail\w*|could|may|might|"
+    r"potential\w*|possibl\w*|suspected|unconfirmed|appears?|seems?|if|would)\b.*)$")
+# After it, possibly behind a bracket or comma: "RCE (not achieved)", "RCE via upload was blocked".
+_UNPROVEN_AFTER = re.compile(
+    r"^[^;.]*?\b(?:(?:not|never|n't|cannot be)\s+(?:yet\s+|been\s+|be\s+)*(?:achiev|possible|confirm|prov|test|obtain|"
+    r"reach|verif|demonstrat|attempt|exploitab|feasib|successful)\w*"
+    r"|(?:is|was|were|be|been|remains?)\s+(?:blocked|untested|unproven|unconfirmed|suspected|possible|prevented)"
+    r"|failed|untested|unproven|unconfirmed)\b"
+    r"|^\s*[(,:\[]?\s*(?:blocked|suspected|possible|needs?|requires?|attempt\w*)\b(?!\s+no\b)")
+# Preconditions an attack does NOT have: these negate the login, not the goal.
+_NO_PRECONDITION = re.compile(
+    r"\b(?:no|without(?: any)?|not requir\w+(?: any)?)\s+(?:(?:prior|valid|user|admin|special)\s+)*"
+    r"(?:auth\w*|login|log-in|credentials?|interaction|privileges?|password|account|shell)\b")
 # End goals other than code execution.
 _TAKEOVER_PHRASES = ("full account takeover", "container escape", "cluster-admin", "domain admin")
 
-# RCE-class findings (with the word RCE itself): these impose the post-exploitation skills.
+# RCE-class findings (besides a stated RCE): these impose the post-exploitation skills.
 RCE_KEYWORDS = (
-    "command injection", "remote code execution", "code execution",
+    "command injection",
     "ssti", "server-side template injection", "deserialization",
     "os command", "shell injection", "eval injection",
 )
@@ -138,19 +154,39 @@ _CRED_PRIMITIVE_MARKERS = (
 )
 
 
+def _states(text: str, goals: re.Pattern) -> bool:
+    """Does the text state one of the goals as a fact? Judged per mention: in "RCE as root; potential
+    lateral movement" only the movement is unproven."""
+    text = text.lower()
+    for marker in RCE_EQUIVALENT_MARKERS:
+        text = text.replace(marker, " ; ")
+    text = _NO_PRECONDITION.sub(" ", text)
+    for hit in goals.finditer(text):
+        before = _CLAUSE.split(text[:hit.start()])[-1]
+        if not _UNPROVEN_BEFORE.search(before) and not _UNPROVEN_AFTER.search(text[hit.end():]):
+            return True
+    return False
+
+
+def _any_of(*phrases: str) -> re.Pattern:
+    return re.compile("|".join(map(re.escape, phrases)))
+
+
+_EXEC = _any_of(*_EXEC_PHRASES)
+_EXEC_NAMED = re.compile(rf"{_RCE_WORD.pattern}|{_any_of(*_EXEC_PHRASES, *_EXEC_TITLE_PHRASES).pattern}")
+_RCE_NAMED = re.compile(rf"{_RCE_WORD.pattern}|code execution")
+_TAKEOVER = _any_of(*_TAKEOVER_PHRASES)
+
+
 def _named_exec(title: str) -> bool:
-    """A title (or a chain's stated impact) that names code execution as a fact. Judged per clause:
-    in "RCE as root; potential lateral movement" only the movement is unproven."""
-    return any((_RCE_WORD.search(c) or any(p in c for p in (*_EXEC_TITLE_PHRASES, "reverse shell")))
-               and not _UNPROVEN.search(c) and not any(m in c for m in RCE_EQUIVALENT_MARKERS)
-               for c in _CLAUSE.split(title.lower()))
+    """A title (or a chain's stated impact) that names code execution as a fact. An RCE-equivalent
+    framing anywhere in the title means it is not host execution."""
+    return _states(title, _EXEC_NAMED) and not any(m in title.lower() for m in RCE_EQUIVALENT_MARKERS)
 
 
 def claims_code_exec(title: str, description: str = "") -> bool:
-    text = f"{title} {description}".lower()
-    for marker in RCE_EQUIVALENT_MARKERS:       # "no actual code execution" is not a claim of it
-        text = text.replace(marker, " ")
-    return any(p in text for p in _EXEC_PHRASES) or (_named_exec(title) and not is_benign(description))
+    return (_states(title, _EXEC) or _states(description, _EXEC)
+            or (_named_exec(title) and not is_benign(description)))
 
 
 def mentions_code_exec(title: str, description: str = "") -> bool:
@@ -161,8 +197,7 @@ def mentions_code_exec(title: str, description: str = "") -> bool:
 
 def is_terminal(f: dict) -> bool:
     title, description = str(f.get("title") or ""), str(f.get("description") or "")
-    text = f"{title} {description}".lower()
-    return claims_code_exec(title, description) or any(p in text for p in _TAKEOVER_PHRASES)
+    return claims_code_exec(title, description) or _states(title, _TAKEOVER) or _states(description, _TAKEOVER)
 
 
 def is_benign(text: str) -> bool:
@@ -177,7 +212,8 @@ def is_speculative(text: str) -> bool:
 def confirms_rce(title: str, description: str = "") -> bool:
     """An RCE-class finding that is neither speculative nor merely RCE-equivalent."""
     text = f"{title} {description}".lower()
-    return (_named_exec(title) or bool(_RCE_WORD.search(text)) or any(k in text for k in RCE_KEYWORDS)) \
+    return (_named_exec(title) or _states(f"{title} . {description}", _RCE_NAMED)
+            or any(k in text for k in RCE_KEYWORDS)) \
         and not is_speculative(text) and not any(m in text for m in RCE_EQUIVALENT_MARKERS)
 
 
