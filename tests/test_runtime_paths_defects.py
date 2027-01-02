@@ -99,3 +99,28 @@ def test_session_qa_readers_use_worker_qa_state(tmp_path):
         " 'gate': [b.qualifier for b in G.qa_rows(cg._read_qa_alerts(cg._qa_state_path()))]}))"))
     assert res["status"] == ["WORKER_ONLY"]
     assert any("WORKER_ONLY" in b for b in res["gate"])
+
+
+def test_planner_reads_only_this_scans_directives(tmp_path, monkeypatch):
+    """It read <repo root>/steering_queue.json, so the local scan's directive silenced the
+    planner of every control-plane worker, which never saw its own."""
+    import core.steering as steering
+    from core import db as db_store
+    from mcp_server.scan_engine import planner
+
+    local = tmp_path / "steering_queue.json"
+    monkeypatch.setenv("SMITH_DATABASE_URL", f"sqlite:///{tmp_path / 'runs.db'}")
+    monkeypatch.delenv("SMITH_SINGLE_RUN", raising=False)
+    monkeypatch.setattr(steering, "_STEERING_FILE", local)
+    add = lambda run_id=None: steering.steering_queue.add_directive(
+        code="X", message="m", priority="high", skill=None, trigger="HUMAN_STEER", force=True,
+        run_id=run_id)
+    assert db_store.get_repository() is not None
+
+    monkeypatch.delenv("SMITH_RUN_ID", raising=False)
+    add()
+    assert planner._has_pending_directives() is True
+    monkeypatch.setenv("SMITH_RUN_ID", "run-other")
+    assert planner._has_pending_directives() is False
+    add("run-other")
+    assert planner._has_pending_directives() is True

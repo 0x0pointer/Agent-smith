@@ -80,15 +80,11 @@ def _inject_pending_gates(required: list[str]) -> None:
 
 def _has_pending_directives() -> bool:
     """Return True if Smith already has an unacknowledged steering directive."""
-    import json
-    import pathlib
-    _steering = pathlib.Path(__file__).resolve().parent.parent.parent / "steering_queue.json"
     try:
-        data = json.loads(_steering.read_text()) if _steering.exists() else {}
-        return any(
-            d.get("status") in ("pending", "injected")
-            for d in data.get("directives", [])
-        )
+        # The queue scopes itself to this worker's run (a control-plane run's directives live
+        # in the DB), so another scan's directive never suppresses this one's planner output.
+        from core.steering import steering_queue
+        return bool(steering_queue.get_active())
     except Exception:
         return False
 
