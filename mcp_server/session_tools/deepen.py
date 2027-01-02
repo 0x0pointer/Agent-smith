@@ -136,7 +136,7 @@ def _deepen_brief(iteration: int) -> str:
     """
     if _st._condensed_directives():
         return _deepen_brief_condensed(iteration, whitebox=False)
-    from core.coverage import get_matrix
+    from core.coverage import get_matrix, health
     data      = findings_store._load()
     current   = scan_session.get() or {}
     findings  = data.get("findings", [])
@@ -144,7 +144,7 @@ def _deepen_brief(iteration: int) -> str:
     highs     = [f for f in findings if f.get("severity") == "high"]
     cov       = get_matrix()
 
-    pending_cells  = [c for c in cov.get("matrix", []) if c["status"] == "pending"]
+    pending_cells  = [c for c in cov.get("matrix", []) if health.is_outstanding(c)]
     clean_cells    = [c for c in cov.get("matrix", []) if c["status"] == "tested_clean"]
 
     skills_run = {s["skill"] for s in current.get("skill_history", [])}

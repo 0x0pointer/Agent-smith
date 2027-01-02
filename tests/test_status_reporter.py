@@ -194,3 +194,13 @@ class TestCodeRotation:
         suffix = msg["code"].removeprefix("STATUS_UPDATE_")
         assert len(suffix) == 12
         assert suffix.isdigit()
+
+
+def test_coverage_summary_counts_the_matrix_as_coverage_health_does(tmp_path, monkeypatch):
+    from core import coverage as _coverage
+    path = tmp_path / "matrix.json"
+    path.write_text(json.dumps({"endpoints": [{"id": "e1"}], "matrix": [
+        {"id": "c1", "endpoint_id": "e1", "injection_type": "sqli", "status": "tested_clean"},
+        {"id": "c2", "endpoint_id": "e1", "injection_type": "xss", "status": "pending"}]}))
+    monkeypatch.setattr(_coverage, "COVERAGE_FILE", path)
+    assert status_reporter._safe_coverage_summary() == {"total": 2, "tested": 1, "pending": 1}

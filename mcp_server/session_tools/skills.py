@@ -7,6 +7,7 @@ from core import cost as cost_tracker
 from core import findings as findings_store
 from core import logger as log
 from core import source_client
+from core.coverage import health
 from core.sources import resolve_source
 
 import mcp_server.session_tools as _st
@@ -68,7 +69,7 @@ def _do_pre_chain(opts):
             "diagrams": len(data.get("diagrams", [])),
             "coverage_cells": meta.get("total_cells", 0),
             "coverage_tested": meta.get("tested", 0),
-            "coverage_pending": sum(1 for c in cov.get("matrix", []) if c["status"] == "pending"),
+            "coverage_pending": health.counts(cov.get("matrix", []))["outstanding"],
         },
         "context_recommendation": (
             f"RECOMMEND COMPACTION: The /{prev_skill} skill and its tool results are "

@@ -427,10 +427,11 @@ def _next_pending_probe(target: str) -> str:
     effort) — so recovery hands the model an exact next move, not a vague hint."""
     try:
         from core.coverage import get_matrix
+        from core.coverage.health import is_outstanding
         from mcp_server.scan_engine.planner import _concrete_test_command
         cov = get_matrix()
         eps = {e["id"]: e for e in cov.get("endpoints", [])}
-        pending = [c for c in cov.get("matrix", []) if c.get("status") == "pending"]
+        pending = [c for c in cov.get("matrix", []) if c.get("status") == "pending" and is_outstanding(c)]
         if not pending:
             return "report(action='coverage', data={type:'list', status:'pending', limit:20})"
         prio = ["sqli", "xss", "ssti", "cmdi", "ssrf", "xxe", "nosqli", "idor"]

@@ -22,6 +22,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import core.api_server as _api
+from core.coverage import health
 from core.run_status import ACTIVE
 
 from ._common import router
@@ -78,9 +79,8 @@ def _finding_counts(findings: list) -> dict:
 
 
 def _coverage_progress(coverage: dict | None) -> dict:
-    cells = (coverage or {}).get("matrix") or []
-    total = len(cells)
-    done = sum(1 for c in cells if isinstance(c, dict) and str(c.get("status") or "pending") != "pending")
+    n = health.counts((coverage or {}).get("matrix") or [])
+    total, done = n["total"], n["addressed"]
     return {"total": total, "done": done, "pct": round(100 * done / total) if total else 0}
 
 

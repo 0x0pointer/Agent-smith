@@ -12,7 +12,7 @@ import re
 
 from core import session as scan_session
 from core.coverage import get_matrix, payloads, select_next_batch
-from core.coverage.health import CLOSED
+from core.coverage.health import CLOSED, is_outstanding
 from core.prompt_fence import fence as _fence
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,8}", re.I)
@@ -289,7 +289,7 @@ def _add_testing_actions(required: list[str], recommended: list[str], target: st
         )
         return
 
-    if not any(c["status"] == "pending" for c in matrix):
+    if not any(is_outstanding(c) for c in matrix):
         recommended.append("All cells addressed — proceed to validation/reporting")
         return
 
