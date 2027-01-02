@@ -4,28 +4,30 @@ The questions are related but different, so each has its own function:
 
 * ``foothold_class``           which known springboard is it (sqli, file_read, cmdi, ...)?
 * ``claims_code_exec``         does it say code runs on the host?
+* ``mentions_code_exec``       is execution at least written up (hints only)?
 * ``is_terminal``              is it an end goal itself, with nothing left to escalate to?
 * ``confirms_rce``             does it impose the post-exploitation skills?
 * ``is_code_exec_primitive``   could it be escalated to code execution or file read?
 * ``is_ssrf``, ``is_credential_primitive``, ``is_speculative``, ``is_benign``
 
-Shared rules: the abbreviation RCE counts only as a word ("source" is not RCE), and only in a title
-or a chain's stated impact when it has to PROVE execution, because descriptions say "could lead to
-RCE", and not when the finding is speculative or blocked on something it lacks. "RCE-equivalent" is
-not RCE. What a finding gives to another one in the attack graph is
-``core.graph.primitives``. Imports only the keyword sets.
+Shared rules: the abbreviation RCE counts only as a word ("source" is not RCE). To PROVE execution it
+must stand in a title or a chain's stated impact, in a clause that is not negated, unproven or merely
+"RCE-equivalent", because descriptions say "could lead to RCE". What a finding gives to another one
+in the attack graph is ``core.graph.primitives``. This is a leaf module.
 """
 from __future__ import annotations
 
 import re
 
-from core.gate_keywords import BLOCKED_MARKERS
-
 _RCE_WORD = re.compile(r"\brce\b")
 
-# Code ran on the host. Safe to read in a description too.
-_EXEC_PHRASES = ("remote code exec", "code execution", "command execution", "os command exec",
-                 "reverse shell", "web shell", "webshell")
+# Code ran on the host, wherever it is said.
+_EXEC_PHRASES = ("remote code exec", "code execution", "reverse shell", "os command exec")
+# The same, but descriptions use these for what COULD happen, so they prove it only in a title.
+_EXEC_TITLE_PHRASES = ("command execution", "web shell", "webshell", "shell on")
+# A title clause with one of these does not claim the thing it names ("RCE not achieved").
+_CLAUSE = re.compile(r"[;,.()\[\]\u2013\u2014]|\s-\s")
+_UNPROVEN = re.compile(r"\b(no|not|without|towards?|step to|blocked|needs?|requires?|untested|unproven|attempt\w*|fail\w*|could|may|might|potential\w*|possibl\w*|suspected|unconfirmed|appears?|seems?)\b")
 # End goals other than code execution.
 _TAKEOVER_PHRASES = ("full account takeover", "container escape", "cluster-admin", "domain admin")
 
@@ -136,14 +138,25 @@ _CRED_PRIMITIVE_MARKERS = (
 )
 
 
+def _named_exec(title: str) -> bool:
+    """A title (or a chain's stated impact) that names code execution as a fact. Judged per clause:
+    in "RCE as root; potential lateral movement" only the movement is unproven."""
+    return any((_RCE_WORD.search(c) or any(p in c for p in (*_EXEC_TITLE_PHRASES, "reverse shell")))
+               and not _UNPROVEN.search(c) and not any(m in c for m in RCE_EQUIVALENT_MARKERS)
+               for c in _CLAUSE.split(title.lower()))
+
+
 def claims_code_exec(title: str, description: str = "") -> bool:
-    title, text = title.lower(), f"{title} {description}".lower()
-    if any(m in text for m in RCE_EQUIVALENT_MARKERS):
-        return False
-    if any(p in text for p in _EXEC_PHRASES):
-        return True
-    named = bool(_RCE_WORD.search(title)) or "shell on" in title
-    return named and not (is_speculative(text) or is_benign(text) or any(m in text for m in BLOCKED_MARKERS))
+    text = f"{title} {description}".lower()
+    for marker in RCE_EQUIVALENT_MARKERS:       # "no actual code execution" is not a claim of it
+        text = text.replace(marker, " ")
+    return any(p in text for p in _EXEC_PHRASES) or (_named_exec(title) and not is_benign(description))
+
+
+def mentions_code_exec(title: str, description: str = "") -> bool:
+    """Looser: execution is at least written up. Only decides whether to still show a hint."""
+    return claims_code_exec(title, description) or any(
+        p in f"{title} {description}".lower() for p in _EXEC_TITLE_PHRASES)
 
 
 def is_terminal(f: dict) -> bool:
@@ -164,7 +177,7 @@ def is_speculative(text: str) -> bool:
 def confirms_rce(title: str, description: str = "") -> bool:
     """An RCE-class finding that is neither speculative nor merely RCE-equivalent."""
     text = f"{title} {description}".lower()
-    return (bool(_RCE_WORD.search(text)) or any(k in text for k in RCE_KEYWORDS)) \
+    return (_named_exec(title) or bool(_RCE_WORD.search(text)) or any(k in text for k in RCE_KEYWORDS)) \
         and not is_speculative(text) and not any(m in text for m in RCE_EQUIVALENT_MARKERS)
 
 

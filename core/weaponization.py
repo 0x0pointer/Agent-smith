@@ -15,7 +15,7 @@ read/import problem never wedges a steer or a recovery brief.
 """
 from __future__ import annotations
 
-from core.finding_classifier import claims_code_exec, foothold_class
+from core.finding_classifier import mentions_code_exec, foothold_class
 
 # Foothold CLASS -> the concrete weaponization action a model should take next. Generic
 # vuln-class tradecraft (not a per-target rule); the model adapts the payload to the
@@ -87,7 +87,7 @@ def unweaponized_classes(findings_data: dict | None) -> set[str]:
             return set()
         exec_classes: set[str] = set()
         for f in (findings_data or {}).get("findings", []):
-            if claims_code_exec(str(f.get("title", "")), str(f.get("description", ""))):
+            if mentions_code_exec(str(f.get("title", "")), str(f.get("description", ""))):
                 c = foothold_class(f)
                 if c:
                     exec_classes.add(c)
