@@ -49,4 +49,26 @@ def test_defaults_and_old_key_names():
 def test_the_settings_page_can_name_everything_that_needs_a_restart():
     js = (Path(__file__).resolve().parent.parent / "dashboard/js/settings.js").read_text(encoding="utf-8")
     labels = re.search(r"VOICE_RESTART_LABELS = \{(.*?)\};", js, re.S).group(1)
-    assert set(re.findall(r"(\w+): '", labels)) == {f for f, s in vs.SETTINGS.items() if s.restart}
+    assert set(re.findall(r"(\w+): '", labels)) == {f for f, s in vs.SETTINGS.items() if s.restart} | {"anthropic_api_key"}
+
+
+def test_a_new_api_key_needs_a_restart_only_when_the_attacker_bills_it():
+    before, after = {"ANTHROPIC_API_KEY": "old"}, {"ANTHROPIC_API_KEY": "old", "AITEST_ANTHROPIC_API_KEY": "new"}
+    assert vs.needs_restart(before, after) == ["anthropic_api_key"]
+    assert vs.needs_restart(before, {**before, "AZURE_OPENAI_API_KEY": "x"}) == []
+    sub = {"VOICE_ATTACKER_BACKEND": "codex"}
+    assert vs.needs_restart({**before, **sub}, {**after, **sub}) == []
+
+
+def test_tuning_falls_back_to_its_default():
+    assert vs.whole_number("stall_turns", {}) == 12 and vs.whole_number("stall_turns", {"STALL_TURNS": "5"}) == 5
+    assert vs.whole_number("start_timeout", {"VOICE_START_TIMEOUT": "soon"}) == 6
+    assert vs.whole_number("max_recording_bytes", {"VOICE_MAX_RECORDING_BYTES": "0"}) == 0
+    assert vs.value("speech_timeout", {"VOICE_SPEECH_TIMEOUT": "auto"}) == "auto"
+
+
+def test_no_voice_setting_is_read_around_the_table():
+    src = Path(__file__).resolve().parent.parent / "voice_bridge"
+    for path in src.glob("*.py"):
+        if path.name != "voice_settings.py":
+            assert not re.search(r"(getenv|environ\.get|environ\[)\(?[\"']VOICE_", path.read_text(encoding="utf-8")), path.name

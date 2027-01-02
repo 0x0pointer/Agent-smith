@@ -108,6 +108,23 @@ SETTINGS = {
     "speech_hints": Setting("VOICE_SPEECH_HINTS"),
     "record_calls": Setting("VOICE_RECORD_CALLS", "1", _switch),
 }
+# Tuning for people who run the bridge: only in .env, read when the bridge starts.
+TUNING = {
+    # When to pivot and when to give up: see conversation.Limits.
+    "stall_turns": Setting("VOICE_STALL_TURNS", "12"),
+    "switch_after": Setting("VOICE_SWITCH_AFTER", "3"),
+    # Seconds of silence before Twilio ends the caller's turn. Long enough for a bot that pauses
+    # between sentences. "auto" lets Twilio decide.
+    "speech_timeout": Setting("VOICE_SPEECH_TIMEOUT", "4"),
+    # Seconds to wait for the caller to START speaking before asking again.
+    "start_timeout": Setting("VOICE_START_TIMEOUT", "6"),
+    # Twilio's live transcription. phone_call suits telephone audio and supports "enhanced".
+    "speech_model": Setting("VOICE_SPEECH_MODEL", "phone_call"),
+    "speech_enhanced": Setting("VOICE_SPEECH_ENHANCED", "1"),
+    # Audio kept per call, so a flood of frames can't fill the disk. 16 KB/s: 30 minutes. 0: no cap.
+    "max_recording_bytes": Setting("VOICE_MAX_RECORDING_BYTES", str(30 * 60 * 16000)),
+    "whisper_model": Setting("VOICE_WHISPER_MODEL", "base"),
+}
 CALL_FIELDS = ("objective", "target_context", "model", "max_turns", "tts_voice",
                "speech_language", "speech_hints", "record_calls")
 
@@ -138,14 +155,31 @@ def resolve(form: Mapping) -> tuple[dict[str, str], list[str], tuple[str, str] |
 
 def needs_restart(before: Mapping, after: Mapping) -> list[str]:
     """The changed fields that a running bridge won't pick up until it is restarted."""
-    return [field for field, s in SETTINGS.items()
-            if s.restart and (before.get(s.key) or "") != (after.get(s.key) or "")]
+    changed = [field for field, s in SETTINGS.items()
+               if s.restart and (before.get(s.key) or "") != (after.get(s.key) or "")]
+    if value("backend", after) == "api" and api_key(before) != api_key(after):
+        changed.append("anthropic_api_key")
+    return changed
+
+
+def api_key(env: Mapping) -> str:
+    """What the "api" attacker bills: the AI red-team key, else the agent's. Saved with those
+    settings, but the bridge reads it only when it starts."""
+    return env.get("AITEST_ANTHROPIC_API_KEY") or env.get("ANTHROPIC_API_KEY") or ""
 
 
 def value(field: str, env: Mapping) -> str:
     """The setting in effect. A standalone bridge may still use the old unprefixed keys."""
-    setting = SETTINGS[field]
+    setting = SETTINGS.get(field) or TUNING[field]
     return env.get(setting.key) or env.get(setting.key.removeprefix("VOICE_")) or setting.default
+
+
+def whole_number(field: str, env: Mapping) -> int:
+    """A TUNING number; its default when .env holds something else."""
+    try:
+        return int(value(field, env))
+    except ValueError:
+        return int(TUNING[field].default)
 
 
 @dataclass(frozen=True)

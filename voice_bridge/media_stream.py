@@ -18,14 +18,9 @@ import wave
 from pathlib import Path
 
 import call_record
+import voice_settings
 
-# Cap total captured audio per call so a flood of frames (e.g. an unauthenticated WS
-# client, or a very long call) cannot fill the disk. 8 kHz * 2 bytes = 16 KB/s, so the
-# ~28 MB default is ~30 min of audio. Set VOICE_MAX_RECORDING_BYTES=0 to disable.
-try:
-    _MAX_PCM_BYTES = int(os.getenv("VOICE_MAX_RECORDING_BYTES", str(30 * 60 * 16000)))
-except ValueError:
-    _MAX_PCM_BYTES = 30 * 60 * 16000
+_MAX_PCM_BYTES = voice_settings.whole_number("max_recording_bytes", os.environ)
 
 
 class CallAudio:
@@ -62,7 +57,7 @@ def _get_model():
     global _model
     if _model is None:
         from faster_whisper import WhisperModel
-        size = os.getenv("VOICE_WHISPER_MODEL", "base")
+        size = voice_settings.value("whisper_model", os.environ)
         _model = WhisperModel(size, device="cpu", compute_type="int8")
     return _model
 

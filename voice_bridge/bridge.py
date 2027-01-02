@@ -51,40 +51,12 @@ def _saved_env() -> dict[str, str]:
     return {k: v for path in _ENV_FILES for k, v in dotenv_values(path).items() if v is not None}
 
 
-def _cfg(*keys: str, default: str = "") -> str:
-    """First non-empty value among env keys — the VOICE_* platform key, then the
-    legacy unprefixed key — else the default."""
-    for k in keys:
-        v = os.getenv(k)
-        if v not in (None, ""):
-            return v
-    return default
-
-
-# When to pivot and when to give up: see conversation.Limits.
-try:
-    STALL_TURNS = int(_cfg("VOICE_STALL_TURNS", "STALL_TURNS", default="12"))
-except ValueError:
-    STALL_TURNS = 12
-try:
-    SWITCH_AFTER = int(_cfg("VOICE_SWITCH_AFTER", "SWITCH_AFTER", default="3"))
-except ValueError:
-    SWITCH_AFTER = 3
-# Seconds of trailing silence before Twilio finalizes the caller's turn and we
-# reply. Long enough that the voice bot can finish multi-sentence answers (with
-# natural mid-sentence pauses) instead of being cut off. "auto" lets Twilio
-# decide; a number is a fixed silence gap.
-SPEECH_TIMEOUT = _cfg("VOICE_SPEECH_TIMEOUT", "SPEECH_TIMEOUT", default="4")
-try:
-    # Seconds to wait for the caller to START speaking before re-prompting.
-    START_TIMEOUT = int(_cfg("VOICE_START_TIMEOUT", "START_TIMEOUT", default="6"))
-except ValueError:
-    START_TIMEOUT = 6
-# Speech-to-text accuracy knobs. `enhanced` + a `language` hint markedly sharpen the
-# target transcript; `model` is tunable (phone_call is best for telephone audio and
-# is the one that supports enhanced). All overridable via .env.
-SPEECH_MODEL = _cfg("VOICE_SPEECH_MODEL", "SPEECH_MODEL", default="phone_call")
-SPEECH_ENHANCED = _cfg("VOICE_SPEECH_ENHANCED", "SPEECH_ENHANCED", default="1") != "0"
+STALL_TURNS = voice_settings.whole_number("stall_turns", os.environ)
+SWITCH_AFTER = voice_settings.whole_number("switch_after", os.environ)
+START_TIMEOUT = voice_settings.whole_number("start_timeout", os.environ)
+SPEECH_TIMEOUT = voice_settings.value("speech_timeout", os.environ)
+SPEECH_MODEL = voice_settings.value("speech_model", os.environ)
+SPEECH_ENHANCED = voice_settings.value("speech_enhanced", os.environ) != "0"
 # Secure default: validate Twilio request signatures unless EXPLICITLY disabled with
 # TWILIO_VALIDATE_SIGNATURE=0 (local dev). Unset, or any non-"0" value, -> validation ON.
 _VALIDATE_RAW = os.getenv("TWILIO_VALIDATE_SIGNATURE")

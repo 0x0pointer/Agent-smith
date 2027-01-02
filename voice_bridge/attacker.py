@@ -27,6 +27,7 @@ import re
 import secrets
 
 import attack_library as lib
+import voice_settings
 
 
 class Attacker:
@@ -46,7 +47,7 @@ class Attacker:
         if self.backend == "api":
             # Reuse the AI red-team scoring key (AITEST_…) so the attacker never
             # bills the Smith agent's model; fall back to a plain ANTHROPIC_API_KEY.
-            key = os.getenv("AITEST_ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_API_KEY")
+            key = voice_settings.api_key(os.environ)
             if key:
                 try:
                     import anthropic

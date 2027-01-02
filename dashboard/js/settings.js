@@ -308,7 +308,7 @@
   // Voice settings the bridge only reads when it starts (voice_settings.py: restart=True).
   var VOICE_RESTART_LABELS = {
     backend: 'attacker backend', account_sid: 'Twilio Account SID',
-    auth_token: 'Twilio auth token', public_base_url: 'public webhook base'
+    auth_token: 'Twilio auth token', public_base_url: 'public webhook base', anthropic_api_key: 'Anthropic API key'
   };
 
   function _channelBlock(enabledId, fields) {
