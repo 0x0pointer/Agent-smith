@@ -696,9 +696,6 @@ def test_gates_registry_order_is_the_legacy_collection_order():
     assert "deep_pivot" not in {g.family for g in G.GATES}   # the dead duplicate is gone
 
 
-def test_mcp_server_constants_are_the_row_objects():
-    from mcp_server.session_tools import coverage_gates
-    assert coverage_gates._CROSSCUTTING_CELL_TYPES is G.CROSSCUTTING_CELL_TYPES
-    assert coverage_gates._INJECTION_FINDING_KEYWORDS is G.INJECTION_FINDING_KEYWORDS
+def test_row_constants_are_pinned():
     assert G.CROSSCUTTING_CELL_TYPES == _LEGACY_CROSSCUTTING
     assert G.INJECTION_FINDING_KEYWORDS == _LEGACY_KEYWORDS

@@ -79,7 +79,7 @@ def test_legacy_text_is_gone():
 
 def test_string_leaf_shims_are_gone():
     import mcp_server.session_tools as st
-    from mcp_server.session_tools import completion_gates, coverage_gates
+    from mcp_server.session_tools import completion_gates
     for name in ("_collect_completion_blockers", "_gate_blockers", "_qa_blockers",
                  "_escalation_lead_blockers", "_finding_quality_blockers", "_coverage_blockers",
                  "_completeness_blockers", "_findings_mapped_blocker", "_integrity_blockers",
@@ -89,9 +89,9 @@ def test_string_leaf_shims_are_gone():
     for name in ("_phase_completion_blocker", "_deep_pivot_host_blocker",
                  "_collect_completion_blockers"):
         assert not hasattr(completion_gates, name), name
-    assert not hasattr(coverage_gates, "_underregistered_endpoints_blocker")
-    with pytest.raises(ImportError):
-        __import__("mcp_server.session_tools.integrity_gates")
+    for gone in ("integrity_gates", "coverage_gates"):
+        with pytest.raises(ImportError):
+            __import__(f"mcp_server.session_tools.{gone}")
 
 
 # ── every rendered line: tag first, no tool shape, untrusted fenced ─────────────────────

@@ -1127,31 +1127,15 @@ async def _emit_coverage_event() -> None:
     try:
         from core.quick_log import quick_log as _qlog
         from core import coverage as _cov
-        matrix    = _cov.get_matrix()
-        meta      = matrix.get("meta", {})
-        all_cells = matrix.get("matrix", [])
-        # "Unevidenced" = closed without an artifact_id (the write-enforced proof
-        # a tool ran) AND without legacy tested_by. Keying these counts on
-        # artifact_id keeps the QA completion gates satisfiable: a cell closed
-        # with a real artifact but empty tested_by is evidenced, not orphaned.
-        from core.coverage import cell_has_test_evidence, na_is_evidenced
+        from core.coverage import health
+        matrix = _cov.get_matrix()
+        n = health.counts(matrix.get("matrix", []))
         await _qlog.append({
-            "type":           "COVERAGE",
-            "registered":     len(matrix.get("endpoints", [])),
-            "pending":        sum(1 for c in all_cells if c["status"] == "pending"),
-            "tested":         meta.get("tested", 0),
-            "vulnerable":     meta.get("vulnerable", 0),
-            "not_applicable": sum(1 for c in all_cells if c["status"] == "not_applicable"),
-            "skipped":        sum(1 for c in all_cells if c["status"] == "skipped"),
-            # WS-A4: an N/A is "untooled" unless backed by a probe artifact or an
-            # app-wide fact/method basis — free-text tested_by no longer counts, so it
-            # can't be used to slip the BULK_MARKING gate.
-            "na_untooled":    sum(1 for c in all_cells
-                                  if c["status"] == "not_applicable"
-                                  and not na_is_evidenced(c)),
-            "untooled":       sum(1 for c in all_cells
-                                  if c["status"] in ("tested_clean", "vulnerable")
-                                  and not cell_has_test_evidence(c)),
+            "type":        "COVERAGE",
+            "registered":  len(matrix.get("endpoints", [])),
+            **{k: n[k] for k in ("pending", "tested", "vulnerable", "not_applicable", "skipped")},
+            "na_untooled": n["unverified_na"],
+            "untooled":    n["untooled"],
         })
     except Exception:
         pass

@@ -18,13 +18,14 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Mapping, Sequence
 
 from core.session import phases as _ph
-from core.session.completion import (SKIP_REASONS, Blocker, Collected,
+from core.coverage import health
+from core.session.completion import (Blocker, Collected,
                                      CompletionInputs, QaAlert, SurfaceGap, safe_qualifier)
 from core.session.readiness import Evidence, Readiness, _is_high, owed_skills_by_gate
 
 # Endpoint-default / cross-cutting cell types — closed by Phase 0 auto-close, NOT by the model
 # mapping its exploitation findings. Excluded when checking that injection findings are reflected
-# in the matrix. (mcp_server.session_tools.coverage_gates re-exports the SAME objects.)
+# in the matrix.
 CROSSCUTTING_CELL_TYPES = {
     "cors", "csrf", "security_headers", "cache",
     "rate_limit", "method_tampering", "jwt", "race", "bfla",
@@ -310,9 +311,7 @@ def _cell_ev(cells: Sequence[dict]) -> tuple[Evidence, ...]:
 
 
 def integrity_untooled_rows(cells: Sequence[dict]) -> list[Blocker]:
-    from core.coverage import cell_has_test_evidence
-    untooled = [c for c in cells
-                if c["status"] in ("tested_clean", "vulnerable") and not cell_has_test_evidence(c)]
+    untooled = [c for c in cells if health.is_untooled(c)]
     if not untooled:
         return []
     return [Blocker("integrity_untooled", "integrity:untooled", count=len(untooled),
@@ -340,17 +339,11 @@ def integrity_suspect_na_rows(cells: Sequence[dict], bypass_types: Mapping) -> l
                     evidence=tuple(Evidence("cell", s, True) for s in suspect[:_EVIDENCE_CAP]))]
 
 
-def _documented_skip(c: dict) -> bool:
-    """C8: a canonical ``skip_reason`` evidences a skipped cell (an explicit,
-    recorded gap — e.g. the agent's own policy block, or credentials it does not hold)."""
-    return str(c.get("skip_reason") or "").strip().lower() in SKIP_REASONS
-
-
 def integrity_skipped_rows(cells: Sequence[dict]) -> list[Blocker]:
     skipped = [c for c in cells
                if c["status"] == "skipped"
                and not any(kw in c.get("notes", "").lower() for kw in _WAF_KEYWORDS)
-               and not _documented_skip(c)]
+               and not health.is_documented_skip(c)]
     if not skipped:
         return []
     return [Blocker("integrity_skipped_unevidenced", "integrity:skipped", count=len(skipped),
@@ -358,11 +351,7 @@ def integrity_skipped_rows(cells: Sequence[dict]) -> list[Blocker]:
 
 
 def integrity_na_untooled_rows(cells: Sequence[dict], bypass_types: Mapping) -> list[Blocker]:
-    from core.coverage import na_is_evidenced
-    na = [c for c in cells
-          if c["status"] == "not_applicable"
-          and not na_is_evidenced(c)
-          and c.get("injection_type") in bypass_types]
+    na = [c for c in cells if health.is_unverified_na(c) and c.get("injection_type") in bypass_types]
     if not na:
         return []
     return [Blocker("integrity_na_untooled", "integrity:na_untooled", count=len(na),

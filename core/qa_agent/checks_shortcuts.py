@@ -79,7 +79,7 @@ def _check_na_abuse(coverage_data: dict) -> dict | None:
     WS-A4: only N/A WITHOUT a basis counts as abuse — a fact-basis structural N/A
     (na_basis="fact", from WS-A1) and a method-basis CSRF-on-GET N/A (na_basis="method")
     are legitimate, evidenced closures and are excluded — as is an N/A backed by a probe
-    artifact (the same ``na_is_evidenced`` rule the completion gate and dashboard use; this
+    artifact (the same ``is_unverified_na`` rule the completion gate and dashboard use; this
     alert itself tells the model to "run a tool and cite the result"), so the rate reflects
     model-asserted hand-waving, not the system's honest structural closures.
     """
@@ -89,9 +89,8 @@ def _check_na_abuse(coverage_data: dict) -> dict | None:
     addressed = [c for c in matrix if c.get("status") not in ("pending", None, "")]
     if len(addressed) < 10:
         return None
-    from core.coverage import na_is_evidenced
-    na_count = sum(1 for c in addressed
-                   if c.get("status") == "not_applicable" and not na_is_evidenced(c))
+    from core.coverage.health import is_unverified_na
+    na_count = sum(1 for c in addressed if is_unverified_na(c))
     rate = na_count / len(addressed)
     if rate <= 0.35:
         return None

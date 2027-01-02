@@ -201,22 +201,3 @@ async def test_legacy_cell_without_flag_counts_as_confirmed(coverage_file):
     assert data["meta"]["candidate_cells"] == 0
     assert data["meta"]["confirmed_cells"] == 1
     assert data["meta"]["candidate_endpoints"] == 0
-
-
-# ── completion floor excludes candidate cells ──────────────────────────────────
-
-def test_floor_view_excludes_candidate_cells():
-    from mcp_server.session_tools import coverage_gates as cg
-    # 2 confirmed cells (both addressed) + 8 candidate cells (all pending). The raw
-    # pct is 2/10 = 20%, but over CONFIRMED cells it is 2/2 = 100% — the candidates are
-    # excluded from the advisory closeable-% so they can't deflate the figure.
-    matrix = (
-        [{"injection_type": "sqli", "status": "tested_clean"},
-         {"injection_type": "xss", "status": "tested_clean"}]
-        + [{"injection_type": "sqli", "status": "pending", "candidate": True}
-           for _ in range(8)]
-    )
-    cov_data = {"matrix": matrix}
-    total, addressed = len(matrix), 2
-    f_total, f_addr, f_pct = cg._floor_view(cov_data, total, addressed)
-    assert f_total == 2 and f_addr == 2 and f_pct == 100.0

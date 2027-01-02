@@ -23,7 +23,7 @@ from .classify import (
     classify_endpoint,
     endpoint_value_rank,
 )
-from . import closure
+from . import closure, health
 
 _CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -466,7 +466,7 @@ async def get_pending(endpoint_id: str | None = None) -> list[dict]:
     """Return pending and in_progress cells, optionally filtered by endpoint."""
     async with _cov._lock:
         data = _cov._load()
-    cells = [c for c in data["matrix"] if c["status"] in ("pending", "in_progress")]
+    cells = [c for c in data["matrix"] if health.is_open(c)]
     if endpoint_id:
         cells = [c for c in cells if c["endpoint_id"] == endpoint_id]
     return cells
@@ -482,7 +482,7 @@ _BATCH_INJECTION_PRIORITY = [
 
 def _endpoint_closed_count(matrix: list, endpoint_id: str) -> int:
     return sum(1 for c in matrix
-              if c.get("endpoint_id") == endpoint_id and c.get("status") in _cov.ADDRESSED_STATUSES)
+              if c.get("endpoint_id") == endpoint_id and health.is_addressed(c))
 
 
 def _choose_focus_endpoint(pending: list, matrix: list, ep_order: dict,
@@ -525,8 +525,8 @@ def select_next_batch(data: dict, count: int = 10, endpoint_id: str | None = Non
     ep_order = {ep["id"]: i for i, ep in enumerate(data.get("endpoints", []))}
 
     overall_total = len(matrix)
-    overall_closed = sum(1 for c in matrix if c.get("status") in _cov.ADDRESSED_STATUSES)
-    pending = [c for c in matrix if c.get("status") in ("pending", "in_progress")]
+    overall_closed = sum(1 for c in matrix if health.is_addressed(c))
+    pending = [c for c in matrix if health.is_open(c)]
 
     if not pending:
         return {"batch": [], "endpoint_focus": None, "remaining": 0,

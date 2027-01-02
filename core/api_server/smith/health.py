@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import core.api_server as _api
 import core.api_server.smith as _smith
+from core.coverage.health import is_open
 
 from ._common import _log, _SMITH_STALL_SECONDS
 
@@ -125,7 +126,7 @@ def _scan_has_pending_cells() -> bool:
         cov = _json.loads(_api._COVERAGE_FILE.read_text())
     except (OSError, ValueError):
         return False
-    return any(c.get("status") in ("pending", "in_progress") for c in cov.get("matrix", []))
+    return any(is_open(c) for c in cov.get("matrix", []))
 
 
 def _in_converged_synthesis() -> bool:

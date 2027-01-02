@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from core.coverage.health import DOCUMENTED_SKIP_REASONS
 from core.session import completion as C
 from core.session import completion_gates as CG
 from core.session import phases as ph
@@ -320,7 +321,7 @@ def _skip(reason=None, notes="n/a"):
     return c
 
 
-@pytest.mark.parametrize("reason", sorted(C.SKIP_REASONS))
+@pytest.mark.parametrize("reason", sorted(DOCUMENTED_SKIP_REASONS))
 def test_canonical_skip_reasons_are_evidence(monkeypatch, reason):
     assert CG.integrity_skipped_rows([_skip(reason)]) == []
     assert CG.integrity_skipped_rows([_skip(reason.upper() + " ")]) == []

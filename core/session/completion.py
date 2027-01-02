@@ -690,10 +690,6 @@ def _idle_cycles_phase(policy: "Policy") -> bool:
     return bool(policy.operator_gated)
 
 
-# C8: the canonical documented skip reasons (CLAUDE.md coverage 'skipped' reason=) — a skipped
-# cell carrying one is an explicit, evidenced gap, not an unevidenced skip.
-SKIP_REASONS: frozenset = frozenset({"agent_policy_block", "operator_declined", "out_of_scope",
-                                     "needs_tooling", "needs_credentials", "rate_limited"})
 SIGNOFF_SITUATION = (
     "All three phases are saturated (deep exploitation → systematic coverage → synthesis). The "
     "scan is READY TO COMPLETE and is holding for your sign-off — this operator-attended run "

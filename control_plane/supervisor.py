@@ -53,6 +53,7 @@ from datetime import datetime
 
 from core import db as _db
 from core import run_heartbeat
+from core.coverage.health import CLOSED, OPEN
 
 from . import orchestrator, work_queue
 
@@ -143,11 +144,6 @@ _STALL_MAX_STEERS = _int_env("SMITH_SUPERVISOR_STALL_MAX_STEERS", 3)
 _STALL_PENDING_FLOOR = _int_env("SMITH_SUPERVISOR_STALL_PENDING_FLOOR", 0)
 # Don't re-notify the operator about a looping-but-alive run more often than this.
 _STALL_LOOP_NOTICE_COOLDOWN = _int_env("SMITH_SUPERVISOR_STALL_LOOP_NOTICE_COOLDOWN", 3600)  # 60 min
-# Coverage cell statuses that count as "addressed" (real work done on the cell).
-_ADDRESSED_STATUSES = frozenset({"vulnerable", "tested_clean", "not_applicable", "skipped"})
-# Statuses that mean a cell is still OPEN to autonomous testing — the signal that an
-# output-frozen stall is self-resolvable work, not a dead end for the operator.
-_PENDING_STATUSES = frozenset({"pending", "in_progress"})
 
 # The intervention code the stall-breaker raises (distinguishes OUR HIR from a stuck/scope one).
 HIR_STALLED_DEPTH = "HIR_STALLED_DEPTH"
@@ -229,7 +225,7 @@ def _count_addressed_cells(node: object) -> int:
     if isinstance(node, dict):
         status = node.get("status")
         if isinstance(status, str):
-            return 1 if status in _ADDRESSED_STATUSES else 0
+            return 1 if status in CLOSED else 0
         for v in node.values():
             n += _count_addressed_cells(v)
     elif isinstance(node, list):
@@ -246,7 +242,7 @@ def _count_pending_cells(node: object) -> int:
     if isinstance(node, dict):
         status = node.get("status")
         if isinstance(status, str):
-            return 1 if status in _PENDING_STATUSES else 0
+            return 1 if status in OPEN else 0
         for v in node.values():
             n += _count_pending_cells(v)
     elif isinstance(node, list):

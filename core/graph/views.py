@@ -8,10 +8,11 @@ store; this is the coherent read/reasoning layer over it.
 """
 from __future__ import annotations
 
+from core.coverage.health import CLOSED
+
 from . import model as m
 
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0, "": 0}
-_ADDRESSED = {"tested_clean", "vulnerable", "not_applicable", "skipped"}
 
 
 def coverage_view(g: m.Graph) -> dict:
@@ -208,7 +209,7 @@ def next_targets(g: m.Graph, limit: int = 5) -> list[dict]:
         if ep.attrs.get("candidate"):
             continue
         pending = [e for e in g.out_edges(ep.id, m.TESTED_FOR)
-                   if e.attrs.get("status") not in _ADDRESSED]
+                   if e.attrs.get("status") not in CLOSED]
         if pending:
             out.append({"endpoint": ep.label, "path": ep.attrs.get("path", ""),
                         "pending_cells": len(pending), "value_rank": _ep_value(ep.attrs.get("path", ""))})

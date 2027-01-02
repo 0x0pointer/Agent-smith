@@ -45,12 +45,6 @@ from .start_helpers import (
     _start_first_move,
 )
 from .start import _start_response, _do_start, _do_start_async
-from .coverage_gates import (
-    _floor_view,
-    _rich_exploitation,
-    _CROSSCUTTING_CELL_TYPES,
-    _INJECTION_FINDING_KEYWORDS,
-)
 from .whitebox import _is_whitebox_scan, _deepen_brief_condensed, _deepen_brief_whitebox
 from .deepen import _deepen_steps_pass1, _deepen_steps_pass2, _deepen_brief
 from .blocker_response import _pending_steer_block

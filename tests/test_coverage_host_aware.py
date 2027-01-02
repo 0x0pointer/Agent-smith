@@ -173,7 +173,8 @@ async def test_pivot_stub_after_primary_adds_only_noautocloser_cells(coverage_fi
     excluded from coverage_saturated and the floor, so a promoted host becomes visible with zero
     risk of re-opening or stalling the Phase-B coverage gate."""
     import core.session as _sess
-    from core.session.phases import _NO_AUTOCLOSER_TYPES, coverage_saturated
+    from core.coverage.health import NO_AUTOCLOSER_TYPES
+    from core.session.phases import coverage_saturated
     monkeypatch.setattr(_sess, "_current", {"status": "running", "target": "http://10.0.0.1"})
     # Primary endpoint first → app-wide cross-cutting cells now exist and will be deduped.
     await core.coverage.add_endpoint("/", "GET", [{"name": "q", "type": "query"}])
@@ -191,7 +192,7 @@ async def test_pivot_stub_after_primary_adds_only_noautocloser_cells(coverage_fi
     new = [c for c in after["matrix"] if c["endpoint_id"] == r["endpoint_id"]]
     assert new and r["new_cells"] == len(new)
     # App-wide types dedupe away → the stub adds only no-autocloser per-endpoint cells.
-    assert all(c["injection_type"] in _NO_AUTOCLOSER_TYPES for c in new)
+    assert all(c["injection_type"] in NO_AUTOCLOSER_TYPES for c in new)
     # And the still-pending stub cells do NOT re-open the B→C coverage gate.
     assert coverage_saturated(after) is True
 
@@ -226,17 +227,3 @@ def test_promote_registers_matrix_stub(danger_pivot_env):
     # the promoter collapses :port on an IP (10.x:5000 and 10.x are one host), so the stub
     # is tagged with the bare IP
     assert "10.77.0.9" in hosts
-
-
-def test_no_autocloser_types_single_copy():
-    """The Phase-B saturation predicate, the coverage floor view and recovery's pending count must
-    all read the SAME no-autocloser set — one object in core.session.phases, aliased elsewhere — so
-    they can never drift apart and disagree about what pins Phase B."""
-    from core.session import phases as ph
-    from core.coverage import validation
-    from mcp_server.session_tools import coverage_gates
-    assert coverage_gates._NO_AUTOCLOSER_TYPES is ph.NO_AUTOCLOSER_TYPES
-    assert ph._NO_AUTOCLOSER_TYPES is ph.NO_AUTOCLOSER_TYPES
-    # core.coverage.validation keeps its own copy (importing core.session from core.coverage
-    # would risk an import cycle) — pin it equal instead.
-    assert set(validation._NO_AUTOCLOSER_TYPES) == set(ph.NO_AUTOCLOSER_TYPES)

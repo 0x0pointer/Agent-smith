@@ -437,16 +437,8 @@ def _coverage_obligations(matrix: dict) -> list[Obligation]:
     cells = matrix.get("matrix", []) if isinstance(matrix, dict) else []
     if not cells:
         return [_ob("coverage_empty", "cells:empty", True)]
-    def _no_autocloser(t) -> bool:
-        # A malformed (non-string, possibly unhashable) type is NOT a known no-autocloser type,
-        # so the cell stays open — fail closed, like the legacy predicate (which raised).
-        return isinstance(t, str) and t in _ph.NO_AUTOCLOSER_TYPES
-
-    open_cells = [c for c in cells
-                  if isinstance(c, dict)
-                  and c.get("status") in ("pending", "in_progress")
-                  and not _no_autocloser(c.get("injection_type"))
-                  and not c.get("candidate")]
+    from core.coverage.health import is_outstanding
+    open_cells = [c for c in cells if isinstance(c, dict) and is_outstanding(c)]
     if not open_cells:
         return []
     by_type: dict[str, int] = {}

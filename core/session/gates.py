@@ -339,6 +339,7 @@ def _coverage_types_tested(types, matrix: dict | None = None) -> bool:
         return False
     try:
         from core import taxonomy as _tax
+        from core.coverage.health import is_tested
         if matrix is None:
             import core.coverage as _cov
             matrix = _cov._load()
@@ -353,7 +354,7 @@ def _coverage_types_tested(types, matrix: dict | None = None) -> bool:
         return tool in _tax.LLM_TOOLCHAIN_ARTIFACT_PREFIXES
 
     return any(c.get("injection_type") in tset
-               and c.get("status") in ("tested_clean", "vulnerable")
+               and is_tested(c)
                and _toolchain_closed(c)
                for c in cells)
 

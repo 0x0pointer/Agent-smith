@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from core import taxonomy as _tax
 from core.coverage import evidence as _evidence
+from core.coverage.health import NO_AUTOCLOSER_TYPES, SKIP_REASONS, TESTED
 
 
 # ---------------------------------------------------------------------------
@@ -23,7 +24,7 @@ def _integrity_warning_for_status(
     cell_id: str, prev_status: str, status: str, inj_type: str, notes: str
 ) -> str:
     """Return an integrity warning string, or empty string if no violation."""
-    final_statuses = {"tested_clean", "vulnerable"}
+    final_statuses = TESTED
     if status in final_statuses and prev_status not in ("in_progress", "tested_clean", "vulnerable"):
         return (
             f"INTEGRITY WARNING: cell {cell_id} went {prev_status} -> {status} "
@@ -58,7 +59,7 @@ def _validate_artifact(artifact_id: str, status: str) -> str:
     2. The artifact file must exist on disk (proves the tool actually ran).
     3. The tool prefix encoded in the artifact_id must not be empty.
     """
-    if status not in ("tested_clean", "vulnerable"):
+    if status not in TESTED:
         return ""
     if not artifact_id or not artifact_id.strip():
         return (
@@ -101,7 +102,7 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
       b. Cells on the SAME endpoint + SAME param + SAME injection_type may
          share (e.g. a re-confirmation of an already-closed cell).
     """
-    if status not in ("tested_clean", "vulnerable") or not artifact_id:
+    if status not in TESTED or not artifact_id:
         return ""
 
     target_id = target_cell.get("id")
@@ -114,7 +115,7 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
         c for c in matrix
         if c.get("artifact_id") == artifact_id
         and c.get("id") != target_id
-        and c.get("status") in ("tested_clean", "vulnerable")
+        and c.get("status") in TESTED
     ]
     if not siblings:
         return ""
@@ -135,42 +136,6 @@ def _validate_artifact_reuse(artifact_id: str, status: str, target_cell: dict, m
         "fresh artifact_id from that response. (Response-header-only cells like "
         "security_headers/cors are exempt and don't count toward this cap.)"
     )
-
-
-def cell_has_test_evidence(cell: dict) -> bool:
-    """True if a closed cell carries real test evidence.
-
-    ``artifact_id`` is THE enforcement mechanism — ``_validate_artifact``
-    rejects any tested_clean/vulnerable closure whose artifact doesn't exist
-    on disk, so a closed cell with an ``artifact_id`` provably ran a tool.
-    ``tested_by`` is retained only as human-readable context ("Free-text
-    tested_by is no longer accepted" — see ``_validate_artifact``).
-
-    A cell is evidenced if it has EITHER. The completion gates used to key on
-    ``tested_by`` alone, which made a cell closed with a real artifact but an
-    empty ``tested_by`` permanently un-completable: the proof was on disk, yet
-    the gate demanded the deprecated field. After a context compaction Smith
-    loses the cell IDs and can't backfill that field, so the whole scan
-    deadlocks short of completion. Gate on the artifact, with ``tested_by`` as
-    a back-compat fallback for older matrices.
-
-    ``na_basis`` (plan WS-A1) also counts: a not_applicable cell the system reached
-    from a confirmed app-wide tech-stack fact is evidenced BY that fact, not by a
-    per-cell artifact (not_applicable carries no artifact gate). Without this, the
-    structural-N/A propagation would itself trip the ``na_untooled`` bulk-marking
-    gate — the opposite of the honesty goal.
-    """
-    return bool(cell.get("artifact_id") or cell.get("tested_by") or cell.get("na_basis"))
-
-
-def na_is_evidenced(cell: dict) -> bool:
-    """True if a not_applicable cell is EVIDENCED (plan WS-A4). Unlike
-    ``cell_has_test_evidence``, this ignores free-text ``tested_by`` — so writing
-    ``tested_by="manual"`` on an N/A no longer makes it look evidenced and slip the
-    ``na_untooled`` bulk-marking gate. An N/A is evidenced only by a probe artifact or
-    an app-wide fact/method basis (na_basis, set by WS-A1 / the CSRF-on-GET autoclose).
-    """
-    return bool(cell.get("artifact_id") or cell.get("na_basis"))
 
 
 def reclassify_unverified_na(
@@ -348,11 +313,6 @@ def _validate_na_substance(
 # via session(action='wishlist_add'), which re-opens the cells when fulfilled.
 # ---------------------------------------------------------------------------
 
-_NO_AUTOCLOSER_TYPES = frozenset(
-    {"rate_limit", "method_tampering", "jwt", "race", "bfla"}
-)
-
-
 def _validate_crosscutting_closure(
     status: str,
     cell: dict,
@@ -364,7 +324,7 @@ def _validate_crosscutting_closure(
     """Reject an agent `skipped`, or a prose-only N/A, on a no-autocloser cell.
 
     Returns a rejection string, or "" when the closure may proceed. Only fires for
-    ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
+    ``injection_type`` in ``NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
 
     * ``not_applicable`` passes only when EVIDENCED — an ``artifact_id`` that exists on
       disk, or a substantive SYSTEM ``na_basis`` (an agent's na_basis is dropped by
@@ -378,7 +338,7 @@ def _validate_crosscutting_closure(
     run), test it with a reuse-capped artifact, or record a blocker with wishlist_add.
     """
     inj = cell.get("injection_type", "")
-    if inj not in _NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
+    if inj not in NO_AUTOCLOSER_TYPES or status not in ("not_applicable", "skipped"):
         return ""
     if status == "not_applicable":
         if _evidence.exists(artifact_id) or _na_basis_is_substantive(na_basis):
@@ -418,17 +378,6 @@ def _validate_crosscutting_closure(
 # ---------------------------------------------------------------------------
 
 
-# Canonical `skipped` reasons — a skipped cell is an explicit GAP, not clean/untested.
-# agent_policy_block: the orchestrating agent's own safety classifier stopped the
-# payload client-side, so nothing reached the target (issue #249).
-SKIP_REASONS = {"agent_policy_block", "operator_declined", "out_of_scope",
-                "needs_tooling", "needs_credentials", "rate_limited",
-                # WS-A2: an N/A on a probeable injection class with neither an
-                # app-wide fact basis nor a probe artifact — reclassified from
-                # not_applicable so an unproven claim can't count as addressed.
-                "unverified_na"}
-
-
 def skip_reason_from_notes(notes: str) -> str:
     """Pull a canonical skip reason out of free-text notes (e.g. notes that start
     'agent_policy_block: …'), else ''."""
@@ -449,7 +398,7 @@ def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> s
     if status != "skipped":
         return ""
     inj = cell.get("injection_type", "")
-    if inj in _NO_AUTOCLOSER_TYPES:
+    if inj in NO_AUTOCLOSER_TYPES:
         return ""  # owned by _validate_crosscutting_closure (stricter: never skippable)
     r = (reason or "").strip().lower()
     if r in SKIP_REASONS or skip_reason_from_notes(notes) in SKIP_REASONS:
@@ -636,7 +585,7 @@ def _validate_llm_toolchain(artifact_id: str, status: str, cell: dict | None) ->
     — the attack toolchain the ai-redteam skill exists to run — not a single http()
     request (the first-try fallacy). Issue #248.
     """
-    if status not in ("tested_clean", "vulnerable") or not cell:
+    if status not in TESTED or not cell:
         return ""
     inj = cell.get("injection_type", "")
     if inj not in _tax.LLM_TOOLCHAIN_REQUIRED_TYPES:

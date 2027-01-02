@@ -11,6 +11,7 @@ import re
 
 from core import session as scan_session
 from core.coverage import get_matrix, select_next_batch
+from core.coverage.health import CLOSED
 from core.prompt_fence import fence as _fence
 
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,8}", re.I)
@@ -144,8 +145,6 @@ def compute_next(tool: str, state: dict) -> dict:
 
 _GRAPH_STEER_MAX = 3  # small-window budget: never flood the turn with graph steers
 
-# A tested_for cell in one of these states is no longer pending work.
-_STEER_ADDRESSED = {"tested_clean", "vulnerable", "not_applicable", "skipped"}
 
 
 def _graph_bridge_steer(g) -> list[str]:
@@ -190,7 +189,7 @@ def _graph_dataflow_steers(g) -> list[str]:
         from core.graph import model as m
 
         def _pending(n) -> bool:
-            return any(e.attrs.get("status") not in _STEER_ADDRESSED
+            return any(e.attrs.get("status") not in CLOSED
                        for e in g.out_edges(n.id, m.TESTED_FOR))
 
         def _pending_eps_under(host_id: str) -> list:

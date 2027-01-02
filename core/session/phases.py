@@ -85,11 +85,6 @@ _RECON_TOOLS = frozenset({
     "testssl", "garak", "transform", "semgrep", "trufflehog",
 })
 
-# Cell types with no auto-closer — expected to linger pending; must not pin Phase B. THE single
-# copy: mcp_server.session_tools.coverage_gates._NO_AUTOCLOSER_TYPES and recovery import this same
-# object (core stays free of an mcp_server import). _NO_AUTOCLOSER_TYPES is kept as the alias.
-NO_AUTOCLOSER_TYPES = frozenset({"rate_limit", "method_tampering", "jwt", "race", "bfla"})
-_NO_AUTOCLOSER_TYPES = NO_AUTOCLOSER_TYPES
 
 
 def _recon_done(sess: dict) -> bool:
@@ -545,11 +540,7 @@ def depth_saturated(sess: dict, findings_data: dict) -> bool:
 
 def coverage_saturated(matrix: dict) -> bool:
     """B → C: no CLOSEABLE cell is still open. A cell blocks the transition only if it's
-    testable-and-untested — pending OR in_progress (in_progress = started, not concluded) —
-    AND of a type that can be closed; no-autocloser types (rate_limit/jwt/race/…) are expected
-    to linger and are ignored, else Phase B could never saturate. Candidate (unconfirmed
-    wordlist) cells are excluded too (issue #180) — this MUST stay in sync with
-    coverage_gates._floor_view's candidate exclusion. An empty matrix never saturates.
+    outstanding (``core.coverage.health.is_outstanding``). An empty matrix never saturates.
 
     Thin wrapper over ``core.session.readiness`` (no findings and no bridges are consulted —
     Phase B's exit depends on the matrix alone, so the graph is never built here)."""

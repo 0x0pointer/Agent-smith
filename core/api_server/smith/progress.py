@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import core.api_server as _api
 import core.api_server.smith as _smith
+from core.coverage.health import is_addressed, is_open
 
 from ._common import _log, _WATCHDOG_MAX_NO_PROGRESS
 
@@ -41,7 +42,7 @@ def _scan_progress_snapshot() -> tuple:
     try:
         cov = json.loads(_api._COVERAGE_FILE.read_text())
         addressed = sum(1 for c in cov.get("matrix", [])
-                        if c.get("status") in ("tested_clean", "vulnerable", "not_applicable"))
+                        if is_addressed(c))
     except Exception:
         pass
     return (findings, addressed, chains)
@@ -73,7 +74,7 @@ def _pending_cell_count() -> int:
     except Exception:
         return 0
     return sum(1 for c in cov.get("matrix", [])
-               if c.get("status") in ("pending", "in_progress"))
+               if is_open(c))
 
 
 def _classify_spawn_failure(reason: str) -> tuple[str, str] | None:

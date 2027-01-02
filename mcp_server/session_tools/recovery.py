@@ -53,10 +53,10 @@ def _check_coverage_integrity(matrix: list[dict], tools_run: set[str]) -> list[s
     warnings: list[str] = []
 
     # Cells marked tested/vulnerable that cite no test evidence (artifact_id)
-    from core.coverage import cell_has_test_evidence
+    from core.coverage.health import is_untooled
     by_type: dict[str, list[str]] = {}
     for c in matrix:
-        if c["status"] in ("tested_clean", "vulnerable") and not cell_has_test_evidence(c):
+        if is_untooled(c):
             by_type.setdefault(c["injection_type"], []).append(c["id"])
     for inj, ids in by_type.items():
         warnings.append(
@@ -188,16 +188,9 @@ def _do_recovery():
         if c["status"] == "in_progress"
     ]
 
-    # Count only CLOSEABLE pending cells for the exit-ramp — the no-autocloser
-    # cross-cutting types (rate_limit/method_tampering/jwt/race/bfla) are excluded
-    # from the coverage floor too, so telling the agent to "drain ALL pending" over
-    # cells nothing can close contradicts the gate and sends it chasing uncloseable
-    # work. Aligns recovery with coverage_gates._floor_view.
-    from core.session.phases import NO_AUTOCLOSER_TYPES as _NO_AUTOCLOSER_TYPES
-    pending_count = sum(
-        1 for c in cov.get("matrix", [])
-        if c["status"] == "pending" and c.get("injection_type") not in _NO_AUTOCLOSER_TYPES
-    )
+    # Count what Phase B still owes, so "drain ALL pending" never covers cells nothing can close.
+    from core.coverage import health
+    pending_count = health.counts(cov.get("matrix", []))["outstanding"]
 
     # Findings with pending escalation leads
     data = findings_store._load()

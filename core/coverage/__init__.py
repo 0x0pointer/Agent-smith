@@ -56,6 +56,7 @@ from core import db as _db
 from core import paths as _paths
 from core import run_context as _run_context
 from core import store as _store
+from . import health
 
 COVERAGE_FILE  = _paths.COVERAGE_FILE
 _ARTIFACTS_DIR = _paths.ARTIFACTS_DIR
@@ -68,7 +69,7 @@ _lock = asyncio.Lock()
 # skipped is intentionally excluded — it is a deferral, not evidence of testing.
 # ---------------------------------------------------------------------------
 
-ADDRESSED_STATUSES: frozenset[str] = frozenset({"tested_clean", "vulnerable", "not_applicable"})
+ADDRESSED_STATUSES = health.ADDRESSED
 
 
 # ---------------------------------------------------------------------------
@@ -156,28 +157,16 @@ def _verify_cells_persisted(applied: dict[str, str]) -> list[str]:
 
 def _recount(data: dict) -> None:
     """Recompute meta counters from the matrix."""
-    cells = data["matrix"]
-    data["meta"]["total_cells"]    = len(cells)
-    data["meta"]["tested"]         = sum(1 for c in cells if c["status"] in ("tested_clean", "vulnerable"))
-    data["meta"]["in_progress"]    = sum(1 for c in cells if c["status"] == "in_progress")
-    data["meta"]["vulnerable"]     = sum(1 for c in cells if c["status"] == "vulnerable")
-    data["meta"]["not_applicable"] = sum(1 for c in cells if c["status"] == "not_applicable")
-    data["meta"]["skipped"]        = sum(1 for c in cells if c["status"] == "skipped")
-    data["meta"]["addressed"]      = sum(1 for c in cells if c["status"] in ADDRESSED_STATUSES)
-
-    # Confirmed vs candidate split (issue #180). A candidate cell belongs to an
-    # endpoint whose existence liveness-classification could not prove (a wordlist
-    # hit that 403'd / matched the not-found baseline / went unprobed). A missing
-    # flag means confirmed, so legacy matrices and every non-fuzz cell count as
-    # confirmed. The completion gate and coverage % should measure CONFIRMED cells
-    # so ~3k phantom cells from non-existent paths can't wedge coverage or deflate
-    # the headline figure.
-    candidate_cells = sum(1 for c in cells if c.get("candidate"))
-    data["meta"]["candidate_cells"] = candidate_cells
-    data["meta"]["confirmed_cells"] = len(cells) - candidate_cells
-    data["meta"]["addressed_confirmed"] = sum(
-        1 for c in cells if not c.get("candidate") and c["status"] in ADDRESSED_STATUSES
-    )
+    n = health.counts(data["matrix"])
+    data["meta"].update({
+        "total_cells": n["total"],
+        **{k: n[k] for k in ("tested", "in_progress", "vulnerable", "not_applicable", "skipped", "addressed")},
+        # Candidate cells sit on an endpoint never confirmed to exist (#180), so coverage is
+        # measured over the confirmed ones. A missing flag means confirmed.
+        "candidate_cells": n["candidate"],
+        "confirmed_cells": n["total"] - n["candidate"],
+        "addressed_confirmed": n["addressed_confirmed"],
+    })
     eps = data.get("endpoints", [])
     cand_eps = sum(1 for e in eps if e.get("candidate"))
     data["meta"]["candidate_endpoints"] = cand_eps
@@ -196,6 +185,7 @@ from .classify import (  # noqa: E402
     _normalize_path,
     classify_endpoint,
 )
+from .health import has_test_evidence as cell_has_test_evidence, na_is_evidenced  # noqa: E402
 from .validation import (  # noqa: E402
     _AUTH_GATED_TYPES,
     _BYPASS_REQUIRED_TYPES,
@@ -208,8 +198,6 @@ from .validation import (  # noqa: E402
     _validate_method_response,
     _validate_na_substance,
     _validate_skip_reason,
-    cell_has_test_evidence,
-    na_is_evidenced,
     reclassify_unverified_na,
     unregistered_finding_paths,
     unverified_na_warning,
