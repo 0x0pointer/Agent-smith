@@ -31,6 +31,9 @@ class Proposal:
     origin: Origin = "agent"
 
     def __post_init__(self):
+        for name in ("notes", "tested_by", "artifact_id", "finding_id", "reason", "na_basis"):
+            if getattr(self, name) is None:         # an explicit JSON null from the agent
+                object.__setattr__(self, name, "")
         if self.origin != "system" and self.na_basis:
             object.__setattr__(self, "na_basis", "")
 

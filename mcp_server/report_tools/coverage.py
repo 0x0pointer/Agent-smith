@@ -110,9 +110,10 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
     # smith-event: coverage transition (training-data Plane A) — fire-and-forget, fail-soft
     try:
         from mcp_server.scan_engine.smith_events import emit_coverage_transition
-        emit_coverage_transition({k: data.get(k) for k in
-                                  ("cell_id", "status", "finding_id", "artifact_id",
-                                   "injection_type", "param_name", "endpoint_path", "method")})
+        emit_coverage_transition({**{k: data.get(k) for k in
+                                     ("cell_id", "finding_id", "artifact_id",
+                                      "injection_type", "param_name", "endpoint_path", "method")},
+                                  "status": result.status})     # as stored, not as proposed
     except Exception:
         pass
     return result.message or f"Cell updated: {data.get('cell_id')}"
@@ -127,8 +128,8 @@ async def _do_coverage_bulk(data: dict, cov: Any) -> str:
         try:
             from mcp_server.scan_engine.smith_events import emit_coverage_transition
             for u in (data.get("updates") or []):
-                if isinstance(u, dict):
-                    emit_coverage_transition(u)
+                if isinstance(u, dict) and u.get("cell_id") in result.get("applied", {}):
+                    emit_coverage_transition({**u, "status": result["applied"][u["cell_id"]]})
         except Exception:
             pass
     if result.get("persistence_fault"):

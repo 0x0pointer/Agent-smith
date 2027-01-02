@@ -414,7 +414,7 @@ async def update_cell(
 async def bulk_update(updates: list[dict], origin: closure.Origin = "agent") -> dict:
     """Propose updates of many cells: {cell_id, status, notes?, finding_id?, tested_by?,
     artifact_id?, reason?, na_basis?}. ``na_basis`` counts only with ``origin="system"``.
-    Returns {"updated": N, "rejected": N, "warnings": [str]}; each rejection is a warning."""
+    Returns {"updated": N, "rejected": N, "warnings": [str], "applied": {cell_id: status}}; each rejection is a warning."""
     async with _cov._lock:
         data = _cov._load()
         cell_map = {c["id"]: c for c in data["matrix"]}
@@ -441,7 +441,8 @@ async def bulk_update(updates: list[dict], origin: closure.Origin = "agent") -> 
         # NEVER be reported as success — that makes the agent loop re-testing and
         # lose findings. See the coverage-write-persistence post-mortem.
         unpersisted = _cov._verify_cells_persisted(applied)
-    result = {"updated": count, "rejected": rejected, "warnings": warnings}
+    result = {"updated": count, "rejected": rejected, "warnings": warnings,
+              "applied": {cid: st for cid, st in applied.items() if cid not in unpersisted}}
     if unpersisted:
         result["persistence_fault"] = True
         result["unpersisted"] = unpersisted
