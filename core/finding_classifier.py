@@ -176,6 +176,8 @@ _EXEC = _any_of(*_EXEC_PHRASES)
 _EXEC_NAMED = re.compile(rf"{_RCE_WORD.pattern}|{_any_of(*_EXEC_PHRASES, *_EXEC_TITLE_PHRASES).pattern}")
 _RCE_NAMED = re.compile(rf"{_RCE_WORD.pattern}|code execution")
 _TAKEOVER = _any_of(*_TAKEOVER_PHRASES)
+_RCE_CLASS = _any_of(*RCE_KEYWORDS)
+_CODE_EXEC_PRIMITIVE = re.compile(rf"{_RCE_WORD.pattern}|{_any_of(*_CODE_EXEC_MARKERS).pattern}")
 
 
 def _named_exec(title: str) -> bool:
@@ -209,12 +211,23 @@ def is_speculative(text: str) -> bool:
     return any(m in text.lower() for m in SPECULATION_MARKERS)
 
 
+def _own_text(title: str, description: str) -> str:
+    """Where a finding's own class may be read. The description counts only when the title doesn't
+    already name another class: an XSS write-up lists the command injection payloads it stored."""
+    if any(mk in title.lower() for mk in _NONFOOTHOLD_TITLE_MARKERS):
+        return title
+    return f"{title} . {description}"
+
+
 def confirms_rce(title: str, description: str = "") -> bool:
-    """An RCE-class finding that is neither speculative nor merely RCE-equivalent."""
+    """An RCE-class finding that is neither speculative nor merely RCE-equivalent. Doubt is judged
+    per mention for a stated RCE ("RCE as root; potential lateral movement" is one), and over the
+    whole finding for the weaker class names."""
     text = f"{title} {description}".lower()
+    if any(m in text for m in (*RCE_EQUIVALENT_MARKERS, "unconfirmed", "not confirmed")):
+        return False
     return (_named_exec(title) or _states(f"{title} . {description}", _RCE_NAMED)
-            or any(k in text for k in RCE_KEYWORDS)) \
-        and not is_speculative(text) and not any(m in text for m in RCE_EQUIVALENT_MARKERS)
+            or (_states(_own_text(title, description), _RCE_CLASS) and not is_speculative(text)))
 
 
 def foothold_class(f: dict) -> str | None:
@@ -251,8 +264,7 @@ def foothold_class(f: dict) -> str | None:
 
 def is_code_exec_primitive(title: str, description: str = "") -> bool:
     """True when a finding describes a server-side primitive escalatable to RCE / file-read."""
-    blob = f" {title} {description} ".lower()
-    return any(m in blob for m in _CODE_EXEC_MARKERS) or bool(_RCE_WORD.search(blob))
+    return _states(_own_text(title, description), _CODE_EXEC_PRIMITIVE) or claims_code_exec(title, description)
 
 
 def is_ssrf(title: str, description: str = "") -> bool:

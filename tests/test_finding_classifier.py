@@ -80,3 +80,22 @@ def test_the_attack_graph_asks_the_classifier_what_is_code_execution():
     assert CODE_EXEC in classify_provides("Web shell on upload host")
     assert CODE_EXEC not in classify_provides("SQL injection (RCE not achieved)")
     assert CODE_EXEC not in classify_provides("Exposed resource", "could lead to remote code execution")
+
+
+@pytest.mark.parametrize("title, description, opens", [
+    ("Stored XSS in comments", "Stored payloads also included command injection payloads (;id)", False),
+    ("Command injection in ping not possible", "", False),
+    ("RCE via upload", "uid=0 returned. Potential lateral movement to the database host.", True),
+    ("RCE via upload", "Output is not confirmed yet", False),
+    ("SSTI in username", "The field appears to support SSTI", False),
+    ("Command injection in ping", "uid=33(www-data) returned", True)])
+def test_what_opens_the_post_exploit_gate(title, description, opens):
+    assert fc.confirms_rce(title, description) is opens
+
+
+@pytest.mark.parametrize("title, description, primitive", [
+    ("File read in /x (RCE not achieved)", "", False), ("Possible RCE in x", "", False),
+    ("IDOR on invoices", "Tested sqli, clean", False), ("Stored XSS", "payloads like ;id command injection", False),
+    ("SQL injection in id", "union select works", True), ("SSRF in fetch", "Led to remote code execution as root", True)])
+def test_what_contradicts_a_dismissal(title, description, primitive):
+    assert fc.is_code_exec_primitive(title, description) is primitive
