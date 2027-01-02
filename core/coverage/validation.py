@@ -12,6 +12,7 @@ import json
 
 import core.coverage as _cov
 from core import taxonomy as _tax
+from core.coverage import evidence as _evidence
 
 
 # ---------------------------------------------------------------------------
@@ -728,6 +729,13 @@ def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> 
     return not _artifact_reproduced(artifact_id)
 
 
+def _blocking_codes(inj_type: str) -> tuple[int, ...]:
+    """The statuses that prove this cell type's payload was never evaluated."""
+    return tuple(code for code, gated in (
+        (401, _AUTH_GATED_TYPES), (403, _AUTH_GATED_TYPES),
+        (405, _METHOD_GATED_TYPES), (429, _THROTTLE_GATED_TYPES)) if inj_type in gated)
+
+
 def _validate_auth_response(
     artifact_id: str, status: str, cell: dict | None,
 ) -> str:
@@ -747,23 +755,7 @@ def _validate_auth_response(
     inj_type = cell.get("injection_type", "")
     if inj_type not in _AUTH_GATED_TYPES:
         return ""
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
-        return ""  # _validate_artifact already handled this
-    # Only inspect http_request artifacts (other tools have different schemas)
-    if not artifact_id.startswith("http_request_"):
-        return ""
-    # Bound the JSON read: an http_request artifact JSON should never be
-    # larger than a few hundred KB. Reject anything anomalously large
-    # rather than risk a DoS by trying to json.loads a gigabyte.
-    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MB ceiling
-    try:
-        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
-            return ""  # too big to safely parse; let the cell close
-        data = json.loads(artifact_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    response_status = data.get("status")
+    response_status = _evidence.unevaluated_status(artifact_id, _blocking_codes(inj_type))
     if response_status not in (401, 403):
         return ""
     return (
@@ -802,27 +794,16 @@ def _validate_method_response(
       a "refusal" is the gateway's, not the app's. Injection/LLM classes need a real
       (un-throttled) response. ``rate_limit`` is exempt — a 429 is exactly its signal.
 
-    Mirrors ``_validate_auth_response`` (the 401/403 case); same http_request-artifact
-    guard and fail-open-on-unreadable behaviour.
+    Mirrors ``_validate_auth_response`` (the 401/403 case); the status is read by
+    ``core.coverage.evidence`` whatever tool produced the artifact, failing open when the
+    artifact carries no readable status.
     """
     if status != "tested_clean" or not cell:
         return ""
     inj_type = cell.get("injection_type", "")
     if inj_type not in _METHOD_GATED_TYPES and inj_type not in _THROTTLE_GATED_TYPES:
         return ""
-    if not artifact_id.startswith("http_request_"):
-        return ""  # only http_request artifacts carry a comparable status
-    artifact_file = _cov._ARTIFACTS_DIR / f"{artifact_id}.txt"
-    if not artifact_file.exists():
-        return ""  # _validate_artifact already handled a missing artifact
-    _MAX_ARTIFACT_BYTES = 10 * 1024 * 1024
-    try:
-        if artifact_file.stat().st_size > _MAX_ARTIFACT_BYTES:
-            return ""
-        data = json.loads(artifact_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
-    rs = data.get("status")
+    rs = _evidence.unevaluated_status(artifact_id, _blocking_codes(inj_type))
     if rs == 405 and inj_type in _METHOD_GATED_TYPES:
         return (
             f"REJECTED: cannot mark cell {cell.get('id', '?')} ({inj_type}) tested_clean — "

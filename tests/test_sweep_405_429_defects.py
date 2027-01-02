@@ -145,3 +145,78 @@ async def test_sweep_sqli_never_autocloses_on_sqlmap_405_429(code, coverage_file
     assert "sqli" in statuses, statuses
     assert statuses["sqli"] == "pending", f"sqli auto-closed on sqlmap {code}: {out}"
     assert "not evaluated" in out and "sqli" in out
+
+
+# ── manual / bulk closure: the same rule whatever tool produced the artifact ─────────────
+
+def _json_artifact(*codes):
+    import json
+    return "\n--- differential probe ---\n".join(
+        json.dumps({"status": c, "headers": {}, "body": "x"}) for c in codes)
+
+
+_BLOCKED_ARTIFACTS = [
+    ("sweep", lambda c: _json_artifact(c)),
+    ("sweep", lambda c: _json_artifact(c, c)),
+    ("sweep", lambda c: (_json_artifact(c)[:-1] + "y" * 30_000)[:20_000]),      # cut at the cap
+    ("kali", lambda c: f"HTTP/1.1 {c} Nope\r\nServer: x\r\n\r\nbody"),
+    ("kali", lambda c: f"> GET / HTTP/1.1\n< HTTP/2 {c}\n< server: x\n"),
+    ("kali", lambda c: f"HTTP/1.1 100 Continue\n\nHTTP/1.1 {c} Nope\nContent-Length: 4\n\nnope"),
+    ("kali", lambda c: f"HTTP/1.1 {c} Nope\n\nHTTP/1.1 429 Slow down\n\n"),
+    ("kali", lambda c: f"> User-Agent: sqlmap/1.9\n< HTTP/1.1 {c} Nope\n< server: x\n"),
+]
+
+
+async def _close(tool, text, how):
+    await core.coverage.add_endpoint(
+        "/x", "GET", [{"name": "q", "type": "query", "value_hint": ""}])
+    cell = next(c for c in core.coverage.get_matrix()["matrix"] if c["injection_type"] == "xss")
+    core.coverage._ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
+    aid = f"{tool}_120000_deadbeef"
+    (core.coverage._ARTIFACTS_DIR / f"{aid}.txt").write_text(text)
+    fields = {"status": "tested_clean", "notes": "payload <svg onload=1> was encoded",
+              "tested_by": "kali", "artifact_id": aid}
+    if how == "single":
+        await core.coverage.update_cell(cell["id"], **fields)
+    else:
+        await core.coverage.bulk_update([{"cell_id": cell["id"], **fields}])
+    return next(c for c in core.coverage.get_matrix()["matrix"] if c["id"] == cell["id"])["status"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["single", "bulk"])
+@pytest.mark.parametrize("code", [401, 403, 405, 429])
+@pytest.mark.parametrize("tool, text", _BLOCKED_ARTIFACTS)
+async def test_blocked_response_never_closes_a_cell_by_hand(tool, text, code, how, coverage_file,
+                                                            running_session):
+    assert await _close(tool, text(code), how) != "tested_clean"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["single", "bulk"])
+@pytest.mark.parametrize("tool, text", [
+    ("sweep", _json_artifact(200)),
+    ("sweep", _json_artifact(401, 200)),                       # one probe got through
+    ("kali", "HTTP/1.1 401 Unauthorized\n\nHTTP/1.1 200 OK\n\nbody"),
+    ("kali", "HTTP/1.1 200 Connection established\n\nHTTP/1.1 200 OK\n"),
+    ("kali", "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nnope" + "<p>the real page</p>" * 20),
+    ("kali", '{"status": 401, "user": "x"}\n{"status": 200}'),       # an app's own JSON field
+    ("kali", "raw tool output that merely says 401 (Unauthorized) pages exist"),
+])
+async def test_evaluated_or_statusless_artifacts_still_close(tool, text, how, coverage_file,
+                                                             running_session):
+    assert await _close(tool, text, how) == "tested_clean"
+
+
+@pytest.mark.parametrize("line, code", [
+    ("405 (Method Not Allowed) - 90 times", 405), ("429 (Too Many Requests) - 90 times", 429),
+    ("403 (Forbidden) - 90 times", 403),
+    ("[CRITICAL] not authorized, try to provide right HTTP authentication type", 401),
+    ("429 (Too Many Requests) - 3 times", None), ("403 (Forbidden) - 4 times", None),
+    ("429 (Too Many Requests) - 30 times, 500 (Internal Server Error) - 212 times", None)])
+def test_sqlmap_artifact_statuses(line, code, tmp_path, monkeypatch):
+    from core.coverage import evidence
+    monkeypatch.setattr(core.coverage, "_ARTIFACTS_DIR", tmp_path)
+    (tmp_path / "kali_1.txt").write_text(
+        f"sqlmap/1.9\n{line}\nall tested parameters do not appear to be injectable")
+    assert evidence.unevaluated_status("kali_1", (code,)) == code
