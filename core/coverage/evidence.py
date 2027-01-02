@@ -38,19 +38,23 @@ _LEADING_STATUS_RE = re.compile(r'^\s*\{(?:\s*"probe_method"\s*:\s*"\w+"\s*,)?\s
 _STATUS_LINE_RE = re.compile(r"^(?:<\s)?HTTP/\d(?:\.\d)?\s+(\d{3})\b(?!\s+connection established)(?<!\b1\d\d)",
                              re.IGNORECASE | re.MULTILINE)
 _CONTENT_LENGTH_RE = re.compile(r"^(?:<\s)?content-length:\s*(\d+)", re.IGNORECASE | re.MULTILINE)
-_CURL_CHATTER_RE = re.compile(r"^(?:[*<>]|[{}] \[).*\n?", re.MULTILINE)
+_CURL_CHATTER_RE = re.compile(r"^(?:[*<>](?: |$)|[{}] \[).*\n?", re.MULTILINE)
+# curl's progress table: kali output carries stderr after stdout.
+_CURL_PROGRESS_RE = re.compile(r"(?:\s*% Total|^\s*Dload|^\s*\d+\s+[\d.]+[kMG]?\s+\d+\s.*:--:--|"
+                               r"^\s*\d+\s+[\d.]+[kMG]?\s+\d+\s.*\d:\d\d:\d\d).*\n?", re.MULTILINE)
+_BARE_STATUS_RE = re.compile(r"^([1-5]\d\d)$", re.MULTILINE)        # curl -w '%{http_code}'
 _EXTRA_OUTPUT_SLACK = 64
+_LARGE_BODY = 512                        # a body of unknown length beyond this may hold other output
 # sqlmap's log, as opposed to a request that carries its User-Agent.
 _SQLMAP_RE = re.compile(r"^\s*(?:\[\d\d:\d\d:\d\d\] )?\[(?:INFO|WARNING|ERROR|CRITICAL)\]|"
                         r"all tested parameters do not appear to be injectable", re.IGNORECASE | re.MULTILINE)
-# It lists the error statuses it met, never the successful ones.
-_SQLMAP_COUNT_RE = re.compile(r"\b([45]\d\d) \([^)\n]+\) - (\d+) times", re.IGNORECASE)
+# Its summary lists the error statuses it met, never the successful ones, so a count proves nothing
+# about the whole run. These two do: the plain request, without a payload, was already refused.
+_SQLMAP_BASELINE_RE = re.compile(r"responded with an HTTP error code \((\d{3})\) which could interfere", re.IGNORECASE)
 _SQLMAP_NO_AUTH_RE = re.compile(r"not authorized, try to provide right HTTP authentication", re.IGNORECASE)
 _SQLMAP_MENTION_RE = re.compile(
     r"error code \((401|403|405|429)\)|\b(401) \(Unauthorized\)|\b(403) \(Forbidden\)|"
     r"\b(405) \(Method Not Allowed\)|\b(429) \(Too Many Requests\)", re.IGNORECASE)
-# A run sends dozens of requests, so a handful of errors cannot be all of them.
-_SQLMAP_MIN_ERRORS = 20
 
 
 def _path(artifact_id: str) -> Path | None:
@@ -108,20 +112,21 @@ def sqlmap_blocked_codes(output: str) -> list[int]:
 def _sqlmap_statuses(text: str) -> list[int]:
     if _SQLMAP_NO_AUTH_RE.search(text):
         return [401]
-    counts = [(int(code), int(n)) for code, n in _SQLMAP_COUNT_RE.findall(text)]
-    return [code for code, _ in counts] if sum(n for _, n in counts) >= _SQLMAP_MIN_ERRORS else []
+    return [int(code) for code in _SQLMAP_BASELINE_RE.findall(text)]
 
 
 def _raw_statuses(text: str) -> list[int]:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = list(_STATUS_LINE_RE.finditer(text))
     if not lines:
         return []
     # Output beyond the last response's own body came from a request whose status is not shown.
-    head, _, rest = text[lines[-1].start():].replace("\r\n", "\n").partition("\n\n")
+    head, _, rest = text[lines[-1].start():].partition("\n\n")
     length = _CONTENT_LENGTH_RE.search(head)
-    if length and len(_CURL_CHATTER_RE.sub("", rest).strip()) > int(length.group(1)) + _EXTRA_OUTPUT_SLACK:
+    rest = _CURL_PROGRESS_RE.sub("", _CURL_CHATTER_RE.sub("", rest)).strip()
+    if len(rest) > (int(length.group(1)) + _EXTRA_OUTPUT_SLACK if length else _LARGE_BODY):
         return []
-    return [int(m.group(1)) for m in lines]
+    return [int(m.group(1)) for m in (*lines, *_BARE_STATUS_RE.finditer(rest))]
 
 
 def observed_statuses(artifact_id: str) -> list[int]:

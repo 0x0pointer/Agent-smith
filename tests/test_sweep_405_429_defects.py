@@ -162,6 +162,11 @@ _BLOCKED_ARTIFACTS = [
     ("kali", lambda c: f"HTTP/1.1 {c} Nope\r\nServer: x\r\n\r\nbody"),
     ("kali", lambda c: f"> GET / HTTP/1.1\n< HTTP/2 {c}\n< server: x\n"),
     ("kali", lambda c: f"HTTP/1.1 100 Continue\n\nHTTP/1.1 {c} Nope\nContent-Length: 4\n\nnope"),
+    ("kali", lambda c: f"HTTP/1.1 {c} Nope\nContent-Length: 4\n\nnope"
+                       "  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current\n"
+                       "                                 Dload  Upload   Total   Spent    Left  Speed\n"
+                       "\r  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0"
+                       "\r100    12  100    12    0     0    300      0 --:--:-- --:--:-- --:--:--   300\n"),
     ("kali", lambda c: f"HTTP/1.1 {c} Nope\n\nHTTP/1.1 429 Slow down\n\n"),
     ("kali", lambda c: f"> User-Agent: sqlmap/1.9\n< HTTP/1.1 {c} Nope\n< server: x\n"),
 ]
@@ -200,6 +205,8 @@ async def test_blocked_response_never_closes_a_cell_by_hand(tool, text, code, ho
     ("kali", "HTTP/1.1 401 Unauthorized\n\nHTTP/1.1 200 OK\n\nbody"),
     ("kali", "HTTP/1.1 200 Connection established\n\nHTTP/1.1 200 OK\n"),
     ("kali", "HTTP/1.1 401 Unauthorized\r\nContent-Length: 4\r\n\r\nnope" + "<p>the real page</p>" * 20),
+    ("kali", "HTTP/2 401\nserver: x\n\n{}\n" + "<p>the real page</p>" * 30),
+    ("kali", "HTTP/1.1 401 Nope\nContent-Length: 4\n\nnope\n200\n200\n"),
     ("kali", '{"status": 401, "user": "x"}\n{"status": 200}'),       # an app's own JSON field
     ("kali", "raw tool output that merely says 401 (Unauthorized) pages exist"),
 ])
@@ -209,8 +216,9 @@ async def test_evaluated_or_statusless_artifacts_still_close(tool, text, how, co
 
 
 @pytest.mark.parametrize("line, code", [
-    ("405 (Method Not Allowed) - 90 times", 405), ("429 (Too Many Requests) - 90 times", 429),
-    ("403 (Forbidden) - 90 times", 403),
+    *[(f"[WARNING] the web server responded with an HTTP error code ({c}) which could interfere with "
+       "the results of the tests", c) for c in (403, 405, 429)],
+    ("403 (Forbidden) - 22 times", None),              # a WAF that stopped some of the payloads
     ("[CRITICAL] not authorized, try to provide right HTTP authentication type", 401),
     ("429 (Too Many Requests) - 3 times", None), ("403 (Forbidden) - 4 times", None),
     ("429 (Too Many Requests) - 30 times, 500 (Internal Server Error) - 212 times", None)])
