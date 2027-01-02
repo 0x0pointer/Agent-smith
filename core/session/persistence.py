@@ -225,7 +225,8 @@ def _refresh_smith_pid_if_stale() -> None:
         return
     _sess._last_pid_refresh_attempt = now
 
-    pid_file = _sess._REPO_ROOT / "logs" / "smith.pid"
+    from core import paths as _paths
+    pid_file = _paths.SMITH_PID_FILE
     try:
         raw = pid_file.read_text().strip()
         pid = int(raw)
