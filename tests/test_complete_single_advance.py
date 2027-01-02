@@ -48,7 +48,7 @@ def saturated(tmp_path, monkeypatch):
     scan_session._flush()
     monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
     monkeypatch.setattr(cov_mod, "get_matrix", lambda *a, **k: CLOSED)
-    monkeypatch.setattr(st, "_effective_tools", lambda: set())
+    monkeypatch.setattr("core.session.tools_called", lambda: set())
     yield cur
     scan_session._current = None
 

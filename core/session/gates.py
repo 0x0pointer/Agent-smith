@@ -12,6 +12,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import core.session as _sess
+from core.run_status import ACTIVE
 
 
 def trigger_gate(gate_id: str, trigger: str, required_skills: list[str]) -> dict | None:
@@ -577,6 +578,11 @@ def _mark_active_skill_worked(tool_name: str = "") -> tuple[bool, bool]:
     return False, False
 
 
+def tools_called() -> set[str]:
+    """The tools this scan has called: the only record, so a restarted server sees the same set."""
+    return set((_sess.get() or {}).get("tools_called") or [])
+
+
 def add_tool_called(tool_name: str, target: str = "") -> None:
     """Persist a tool name to the tools_called list in session.json.
 
@@ -588,13 +594,17 @@ def add_tool_called(tool_name: str, target: str = "") -> None:
     the advisory surface-coverage ledger to attribute per-instance coverage to the
     active skill — it never affects the blocking gate flags above."""
     _sess._reconcile_if_external_write()
-    if not (_sess._current and _sess._current["status"] == "running"):
+    if not _sess._current or _sess._current.get("status") not in ACTIVE:
         return
     tools = _sess._current.setdefault("tools_called", [])
-    changed = False
-    if tool_name not in tools:
+    changed = tool_name not in tools
+    if changed:
         tools.append(tool_name)
-        changed = True
+    if _sess._current["status"] != "running":
+        # Waiting for the operator: the call still happened, but it earns no skill or gate credit.
+        if changed:
+            _sess._flush()
+        return
     marked_changed, newly_worked = _mark_active_skill_worked(tool_name)
     if marked_changed:
         changed = True

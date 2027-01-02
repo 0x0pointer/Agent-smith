@@ -17,7 +17,7 @@ def _is_whitebox_scan() -> bool:
     """
     if os.environ.get("PENTEST_TARGET_PATH"):
         return True
-    effective = _st._effective_tools()
+    effective = scan_session.tools_called()
     if effective & {"semgrep", "trufflehog"}:
         return True
     current = scan_session.get() or {}

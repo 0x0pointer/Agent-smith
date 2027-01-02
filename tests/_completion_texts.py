@@ -55,7 +55,7 @@ def coverage_rows_live(cov: dict, data: dict | None = None, ctf_mode: bool = Fal
         return []
     return G.coverage_rows(cov, data, ctf=bool(ctf_mode),
                            enforce_cov=bool(get_profile().get("enforce_coverage", True)),
-                           effective_tools=frozenset(st._effective_tools()))
+                           effective_tools=frozenset(scan_session.tools_called()))
 
 
 def tag_priority(line: str):

@@ -608,8 +608,6 @@ def live(tmp_path, monkeypatch):
     import mcp_server.session_tools.completion_gates as cg
     monkeypatch.setattr(cg, "_QA_STATE_FILE", tmp_path / "qa_state.json")
     monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
-    saved = set(st._session_tools_called)
-    st._session_tools_called.clear()
 
     def setup(*, profile, phase, findings, cells, endpoints=(), tools=(), qa=None, gates=(),
               ctf=False):
@@ -627,8 +625,6 @@ def live(tmp_path, monkeypatch):
         return cur
     yield setup
     scan_session._current = None
-    st._session_tools_called.clear()
-    st._session_tools_called.update(saved)
 
 
 def _inputs_from_live():
@@ -648,7 +644,7 @@ def _inputs_from_live():
                         condensed=bool(prof.get("condensed_directives", False)),
                         ctf=st._has_ctf_flag(data)),
         counters=C.Counters(), readiness=readiness.assess(), findings=data,
-        matrix=cov_mod.get_matrix(), effective_tools=frozenset(st._effective_tools()),
+        matrix=cov_mod.get_matrix(), effective_tools=frozenset(scan_session.tools_called()),
         qa_alerts=cg._read_qa_alerts(cg._qa_state_path()), session=sess)
 
 

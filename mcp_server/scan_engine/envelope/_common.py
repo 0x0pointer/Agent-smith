@@ -4,13 +4,11 @@ Shared state, constants, and the Envelope dataclass for the envelope package.
 from __future__ import annotations
 
 import json
-import pathlib
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
 from core import paths as _paths
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent.parent
 # Runtime state lives under core.paths.RUNTIME_ROOT (follows SMITH_WORKDIR), the
 # same place core.qa_agent / core.steering write it — so a control-plane worker
 # reads its own QA/steering state, never the local scan's repo-root files.

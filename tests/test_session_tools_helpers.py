@@ -1,7 +1,6 @@
 """
 Tests for mcp_server.session_tools helper functions:
   - _has_ctf_flag()
-  - _effective_tools()
   - _do_start() skill name list contains /threat-modeling (not /threat-model)
   - _reset_coverage_matrix()
   - _manage_skill_gates()
@@ -16,7 +15,6 @@ import mcp_server._app as _app
 import mcp_server.session_tools.start as start_mod
 from mcp_server.session_tools import (
     _has_ctf_flag,
-    _effective_tools,
     _do_start,
     _reset_coverage_matrix,
     _manage_skill_gates,
@@ -104,57 +102,34 @@ def test_has_ctf_flag_no_prefix_mismatch():
 
 
 # ---------------------------------------------------------------------------
-# _effective_tools
+# tools_called — the one record of what this scan ran
 # ---------------------------------------------------------------------------
 
-def test_effective_tools_returns_in_memory_tools():
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("nmap")
-    result = _effective_tools()
-    assert "nmap" in result
-
-
-def test_effective_tools_returns_session_json_tools(monkeypatch):
-    """Tools persisted in session.json are included even if not in memory."""
+def test_tools_are_recorded_once_and_a_new_scan_starts_empty():
     import core.session
     core.session.start("example.com")
-    core.session.add_tool_called("httpx")
-    _app._session_tools_called.clear()
-    result = _effective_tools()
-    assert "httpx" in result
+    for _ in range(2):
+        _app._record("nmap")
+    assert core.session.get()["tools_called"] == ["nmap"] and core.session.tools_called() == {"nmap"}
+    core.session.start("other.example")
+    assert core.session.tools_called() == set()
 
 
-def test_effective_tools_merges_both_sources(monkeypatch):
-    """Union of in-memory and session.json sources."""
+def test_a_tool_called_during_a_pause_is_recorded_without_credit():
     import core.session
     core.session.start("example.com")
-    core.session.add_tool_called("nuclei")
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("ffuf")
-    result = _effective_tools()
-    assert "nuclei" in result
-    assert "ffuf" in result
+    core.session.set_skill("web-exploit")
+    core.session.trigger_intervention("X", "stuck", [], ["A"])
+    _app._record("httpx")
+    assert core.session.tools_called() == {"httpx"}
+    assert not any(e.get("worked") for e in core.session.get()["skill_history"])
 
 
-def test_effective_tools_deduplicates(monkeypatch):
-    """Same tool in both sources appears only once."""
-    import core.session
-    core.session.start("example.com")
-    core.session.add_tool_called("nmap")
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("nmap")
-    result = _effective_tools()
-    assert len([t for t in result if t == "nmap"]) == 1
-
-
-def test_effective_tools_no_session_returns_in_memory_only(monkeypatch):
-    """When no session is running, only the in-memory set is returned."""
+def test_no_scan_records_nothing(monkeypatch):
     import core.session
     monkeypatch.setattr(core.session, "_current", None)
-    _app._session_tools_called.clear()
-    _app._session_tools_called.add("subfinder")
-    result = _effective_tools()
-    assert "subfinder" in result
+    _app._record("subfinder")
+    assert core.session.tools_called() == set()
 
 
 # ---------------------------------------------------------------------------
@@ -264,7 +239,7 @@ def _make_cov(total=0, tested=0, vulnerable=0, na=0, skipped=0, endpoints=None, 
 
 
 def test_build_status_base_returns_core_fields():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -282,7 +257,7 @@ def test_build_status_base_returns_core_fields():
 
 
 def test_build_status_base_coverage_warning_when_web_tools_ran_and_matrix_empty():
-    with patch("mcp_server.session_tools._effective_tools", return_value={"httpx"}):
+    with patch("core.session.tools_called", return_value={"httpx"}):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             with patch("mcp_server.session_tools._has_ctf_flag", return_value=False):
                 mock_sess.pending_gates.return_value = []
@@ -297,7 +272,7 @@ def test_build_status_base_coverage_warning_when_web_tools_ran_and_matrix_empty(
 
 
 def test_build_status_base_no_warning_when_matrix_has_cells():
-    with patch("mcp_server.session_tools._effective_tools", return_value={"httpx"}):
+    with patch("core.session.tools_called", return_value={"httpx"}):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -311,7 +286,7 @@ def test_build_status_base_no_warning_when_matrix_has_cells():
 
 
 def test_build_status_base_pending_gates_included():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = [
                 {"id": "g1", "trigger": "api", "required_skills": ["api-security"], "satisfied_skills": []}
@@ -328,7 +303,7 @@ def test_build_status_base_pending_gates_included():
 
 
 def test_build_status_base_recovery_hint_when_skill_running():
-    with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+    with patch("core.session.tools_called", return_value=set()):
         with patch("mcp_server.session_tools.scan_session") as mock_sess:
             mock_sess.pending_gates.return_value = []
             result = _build_status_base(
@@ -1157,7 +1132,6 @@ class TestDoComplete:
         monkeypatch.setattr(findings_store_mod, "FINDINGS_FILE", tmp_path / "findings.json")
         monkeypatch.setattr(cov_mod, "COVERAGE_FILE", tmp_path / "coverage_matrix.json")
         monkeypatch.setattr(cov_mod, "_ARTIFACTS_DIR", tmp_path / "artifacts")
-        monkeypatch.setattr(_app, "_session_tools_called", set())
         (tmp_path / "artifacts").mkdir()
         scan_session.start("https://example.com", depth=depth)
         _seed_doc(model_profile=profile)
@@ -1165,7 +1139,7 @@ class TestDoComplete:
     def test_blocked_with_diagram_blocker(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch)
         _collect_returns(monkeypatch, "NO DIAGRAM: call report(action='diagram')")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         assert "BLOCKED" in result and "NO DIAGRAM" in result
 
@@ -1173,14 +1147,14 @@ class TestDoComplete:
         self._setup_session(tmp_path, monkeypatch)
         initial = _doc_counters().attempts
         _collect_returns(monkeypatch, "BLOCKER")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             _do_complete()
         assert _doc_counters().attempts == initial + 1   # persisted even when blocked (H5)
 
     def test_no_blockers_not_saturated_keeps_working(self, tmp_path, monkeypatch):
         self._setup_session(tmp_path, monkeypatch, depth="standard")
         _collect_returns(monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # Passing the blocker gates is necessary but NOT sufficient: a fresh session is still in
         # Phase A and the A→B→C pipeline is not saturated, so the scan must NOT finish early — it
@@ -1199,7 +1173,7 @@ class TestDoComplete:
                 notes=notes, stop_reason=stop_reason, quality_gate=quality_gate) or _mark_terminal())
         _saturate(monkeypatch)
         _collect_returns(monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # Gates pass AND the whole pipeline is saturated → self-complete, no operator click needed.
         assert "SCAN COMPLETE" in result
@@ -1215,7 +1189,7 @@ class TestDoComplete:
         monkeypatch.setattr("mcp_server.session_tools.complete._schedule_digest_writeback_best_effort",
                             lambda: seen.append("scheduled"))
         _collect_returns(monkeypatch)
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             _do_complete()
         assert seen == ["scheduled"]
 
@@ -1328,7 +1302,7 @@ class TestDoComplete:
         profiles."""
         self._setup_session(tmp_path, monkeypatch, profile="full")
         _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         # all three shown
         for b in ("NO DIAGRAM", "NO SPIDER", "NO POC"):
@@ -1340,7 +1314,7 @@ class TestDoComplete:
         the message in a small context window."""
         self._setup_session(tmp_path, monkeypatch, profile="medium")
         _collect_returns(monkeypatch, "NO DIAGRAM", "NO SPIDER", "NO POC")
-        with patch("mcp_server.session_tools._effective_tools", return_value=set()):
+        with patch("core.session.tools_called", return_value=set()):
             result = _do_complete()
         assert "ONE AT A TIME" in result
         shown = [b for b in ("NO DIAGRAM", "NO SPIDER", "NO POC") if b in result]

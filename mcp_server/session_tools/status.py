@@ -49,7 +49,7 @@ def _build_status_base(
     data: dict,
 ) -> dict:
     """Build the core status dict (base fields, coverage, gates, recovery hint)."""
-    all_tools = sorted(_st._effective_tools())
+    all_tools = sorted(scan_session.tools_called())
     meta = cov.get("meta", {})
     result: dict = {
         "target": current.get("target", ""),
@@ -79,8 +79,8 @@ def _build_status_base(
             "candidate_endpoints": meta.get("candidate_endpoints", 0),
         },
     }
-    web_work_done = any(t in _st._effective_tools() for t in ("httpx", "spider", "ffuf", "nuclei"))
-    ai_work_done = any(t in _st._effective_tools() for t in ("garak", "transform"))
+    web_work_done = any(t in all_tools for t in ("httpx", "spider", "ffuf", "nuclei"))
+    ai_work_done = any(t in all_tools for t in ("garak", "transform"))
     if meta.get("total_cells", 0) == 0 and web_work_done and not _st._has_ctf_flag(data):
         result["coverage_warning"] = (
             "MATRIX EMPTY: web tools have run but no endpoints are registered. "

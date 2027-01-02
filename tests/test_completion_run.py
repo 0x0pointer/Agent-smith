@@ -26,8 +26,6 @@ def live(tmp_path, monkeypatch):
     from core import steering as steering_mod
     monkeypatch.setattr(steering_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
     monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
-    saved = set(st._session_tools_called)
-    st._session_tools_called.clear()
     scan_session.start("https://example.com")
     cur = scan_session.get()
     cur.update({"tools_called": ["nmap"], "gates": [], "deferred_gates": [],
@@ -35,8 +33,6 @@ def live(tmp_path, monkeypatch):
     scan_session._flush()
     yield cur
     scan_session._current = None
-    st._session_tools_called.clear()
-    st._session_tools_called.update(saved)
 
 
 def _spy(monkeypatch, obj, name, calls, tag=None):

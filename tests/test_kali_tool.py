@@ -23,9 +23,8 @@ def _make_session_running():
 @pytest.mark.asyncio
 async def test_kali_records_tool_name():
     """kali() must call _record('kali') so the tool is tracked in session state."""
-    _app._session_tools_called.clear()
-
-    with patch("mcp_server.kali_tools.scan_session") as mock_session, \
+    with patch("mcp_server._app.scan_session") as ledger, \
+         patch("mcp_server.kali_tools.scan_session") as mock_session, \
          patch("mcp_server.kali_tools.cost_tracker") as mock_cost, \
          patch("mcp_server.kali_tools.log"), \
          patch("tools.kali_runner.exec_command", new_callable=AsyncMock, return_value="output"):
@@ -36,15 +35,15 @@ async def test_kali_records_tool_name():
 
         await kali("id")
 
-    assert "kali" in _app._session_tools_called
+    ledger.add_tool_called.assert_called_once()
+    assert ledger.add_tool_called.call_args.args[0] == "kali"
 
 
 @pytest.mark.asyncio
 async def test_kali_does_not_record_when_limit_hit():
     """_record is NOT called when check_limits returns a stop message."""
-    _app._session_tools_called.clear()
-
-    with patch("mcp_server.kali_tools.scan_session") as mock_session, \
+    with patch("mcp_server._app.scan_session") as ledger, \
+         patch("mcp_server.kali_tools.scan_session") as mock_session, \
          patch("mcp_server.kali_tools.cost_tracker") as mock_cost, \
          patch("mcp_server.kali_tools.log"):
 
@@ -54,7 +53,7 @@ async def test_kali_does_not_record_when_limit_hit():
         result = await kali("id")
 
     assert result == "LIMIT HIT: cost exceeded"
-    assert "kali" not in _app._session_tools_called
+    ledger.add_tool_called.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

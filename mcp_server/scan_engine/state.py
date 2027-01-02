@@ -31,7 +31,7 @@ def get_state() -> dict:
     if not current or current.get("status") != "running":
         return {"phase": "idle", "status": "no_active_scan"}
 
-    tools_run = set(current.get("tools_called", []))
+    tools_run = scan_session.tools_called()
     cov = get_matrix()
     meta = cov.get("meta", {})
     # Measure over CONFIRMED cells (issue #180) so the phase logic and the coverage

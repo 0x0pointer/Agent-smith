@@ -163,7 +163,7 @@ def _deepen_brief(iteration: int) -> str:
         "membership_inference", "rag_poisoning", "embedding_manipulation", "mcp_",
     )
     has_ai_ep = (
-        bool(_AI_TOOLS & _st._effective_tools())
+        bool(_AI_TOOLS & scan_session.tools_called())
         or "ai-redteam" in skills_run
         # Precise path classifier (chat/completions/mcp/...) — not the old naive
         # `"ai" in ep` substring that false-matched /detail, /email, /maintenance.

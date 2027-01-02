@@ -21,29 +21,13 @@ def _run_in_worker(workdir: Path, code: str) -> dict:
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
-def test_rehydrate_reads_session_from_smith_workdir(tmp_path):
+def test_a_restarted_server_sees_its_own_tools(tmp_path):
     (tmp_path / "session.json").write_text(json.dumps(
-        {"status": "running", "tools_called": ["worker_only_tool_xyz"]}))
+        {"target": "https://t.example", "status": "running", "tools_called": ["worker_only_tool_xyz"]}))
     res = _run_in_worker(tmp_path, (
-        "import json, mcp_server._app as a;"
-        "print(json.dumps(sorted(a._session_tools_called)))"))
-    assert "worker_only_tool_xyz" in res
-
-
-def test_rehydrate_follows_core_paths_session_file(tmp_path, monkeypatch):
-    import core.paths as _paths
-    import mcp_server._app as _app
-    sf = tmp_path / "session.json"
-    sf.write_text(json.dumps({"status": "running", "tools_called": ["from_core_paths"]}))
-    monkeypatch.setattr(_paths, "SESSION_FILE", sf)
-    saved = set(_app._session_tools_called)
-    _app._session_tools_called.clear()
-    try:
-        _app._rehydrate_tools()
-        assert "from_core_paths" in _app._session_tools_called
-    finally:
-        _app._session_tools_called.clear()
-        _app._session_tools_called.update(saved)
+        "import json, mcp_server._app, core.session as s; s.resume_if_running();"
+        "print(json.dumps(sorted(s.tools_called())))"))
+    assert res == ["worker_only_tool_xyz"]
 
 
 def test_envelope_state_files_resolve_to_smith_workdir(tmp_path):
@@ -81,7 +65,7 @@ def test_qa_reader_and_writer_agree(tmp_path):
 
 def test_dead_qa_helpers_removed_from_app():
     import mcp_server._app as _app
-    for name in ("_QA_STATE_FILE", "_inject_qa_alerts", "_append_quick_log", "_last_qa_shown_ts"):
+    for name in ("_session_tools_called", "_rehydrate_tools", "_QA_STATE_FILE", "_inject_qa_alerts", "_append_quick_log", "_last_qa_shown_ts"):
         assert not hasattr(_app, name), name
 
 

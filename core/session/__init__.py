@@ -420,6 +420,7 @@ from .gates import (  # noqa: E402
     set_step,
     skill_deep_requirement_hint,
     skill_worked,
+    tools_called,
     trigger_gate,
 )
 from . import phases  # noqa: E402  (three-phase scan model)

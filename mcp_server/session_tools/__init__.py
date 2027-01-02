@@ -20,7 +20,7 @@ from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
 from core.taxonomy import BYPASS_REQUIRED_TYPES as _BYPASS_REQUIRED_TYPES
-from mcp_server._app import mcp, _ensure_dict, _session_tools_called
+from mcp_server._app import mcp, _ensure_dict
 from mcp.server.fastmcp import Context
 
 _background_tasks: set[asyncio.Task] = set()  # keeps fire-and-forget tasks alive
@@ -34,7 +34,6 @@ from ._common import (
     _min_iterations,
     _condensed_directives,
     _has_ctf_flag,
-    _effective_tools,
 )
 from .handshake import _client_from_ctx, _record_handshake_client
 from .start_helpers import (

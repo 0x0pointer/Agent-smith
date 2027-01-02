@@ -198,7 +198,7 @@ def gather(pre: C.PreInputs) -> C.CompletionInputs:
         from core.coverage import get_matrix
         return get_matrix() or {}
     matrix = _read("matrix", _matrix, {})
-    effective = _read("effective_tools", lambda: frozenset(st._effective_tools()), frozenset())
+    effective = _read("effective_tools", lambda: frozenset(_sess().tools_called()), frozenset())
     ctf = _read("ctf", lambda: bool(st._has_ctf_flag(data)), False)
     snap = _readiness.Snapshot(sess=cur, findings_data=data, matrix=matrix,
                                enforce_deep=_phases.enforce_deep_safe())

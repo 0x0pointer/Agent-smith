@@ -16,7 +16,6 @@ from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
 
-import mcp_server.session_tools as _st
 
 # Minimum analysis passes a thorough scan must be credited before it may finish. Every thorough
 # complete() call credits one pass (core.session.completion, D0) — it does NOT verify that the
@@ -67,14 +66,3 @@ def _has_ctf_flag(data: dict) -> bool:
         if _FLAG_RE.search(text):
             return True
     return False
-
-
-def _effective_tools() -> set[str]:
-    """Return the union of in-memory tracked tools and tools persisted in session.json.
-
-    Using only _session_tools_called loses tool history after an MCP process
-    restart; using only session.json misses tools added in the current process
-    before the next flush.  Merging both gives the correct picture in all cases.
-    """
-    current = scan_session.get() or {}
-    return _st._session_tools_called | set(current.get("tools_called", []))

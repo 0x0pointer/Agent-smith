@@ -4,7 +4,7 @@ Shared MCP application state
 Single source of truth for the FastMCP instance and the helpers that
 every tool module needs.  Import from here; never create a second instance.
 
-  from mcp_server._app import mcp, _run, _clip, _record, _session_tools_called
+  from mcp_server._app import mcp, _run, _clip, _record
 """
 from __future__ import annotations
 
@@ -55,15 +55,12 @@ except BaseException:
     traceback.print_exc(file=sys.stderr)
     raise
 
-# ── Session tool-call tracking (reset on start_scan) ─────────────────────────
-
-_session_tools_called: set[str] = set()
+# ── Tool-call tracking ────────────────────────────────────────────────────────
 
 
 def _record(tool_name: str, target: str = "") -> None:
-    _session_tools_called.add(tool_name)
-    # ``target`` (PR-C, optional) is forwarded only to the advisory surface-coverage
-    # ledger (per-instance covered-attribution); it has no effect on the gate flags.
+    # core.session holds the one record of which tools this scan has called. ``target`` (optional)
+    # only feeds the advisory surface-coverage ledger; it has no effect on the gate flags.
     scan_session.add_tool_called(tool_name, target)
     # Control-plane progress heartbeat (multi-run only): mark a tool as in-flight so
     # the supervisor does not mistake a long-running single tool (e.g. the 40-min
@@ -73,33 +70,6 @@ def _record(tool_name: str, target: str = "") -> None:
         run_heartbeat.beat("tool_start", tool_name)
     except Exception:
         pass
-
-
-def _rehydrate_tools() -> None:
-    """Repopulate _session_tools_called from session.json after an MCP process restart.
-
-    Without this, all in-memory tool tracking is lost on restart and completion
-    gates (httpx→spider, coverage matrix checks) would incorrectly report that
-    no web tools were run, even for an active scan.
-    """
-    import json as _json
-    import os as _os
-    from core import paths as _paths
-    # Resolve via core.paths so a control-plane worker (SMITH_WORKDIR set) reads
-    # ITS OWN session.json, not the repo-root one of the local scan.
-    _session_file = str(_paths.SESSION_FILE)
-    try:
-        if not _os.path.isfile(_session_file):
-            return
-        data = _json.loads(open(_session_file).read())
-        if data.get("status") == "running":
-            for tool in data.get("tools_called", []):
-                _session_tools_called.add(tool)
-    except Exception:
-        pass  # silently ignore — fresh set is safe
-
-
-_rehydrate_tools()
 
 
 # ── Parameter coercion ────────────────────────────────────────────────────

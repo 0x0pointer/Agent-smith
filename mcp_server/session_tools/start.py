@@ -4,7 +4,6 @@ import os
 from core import logger as log
 from core import session as scan_session
 from core.sources import resolve_source
-from mcp_server._app import _session_tools_called
 
 import mcp_server.session_tools as _st
 from .start_helpers import (
@@ -459,7 +458,6 @@ def _do_start(opts):
         if err:
             return err
     _prev_complete_attempts, _prev_analysis_passes, _prev_scan_phase = _prior_progress(existing)
-    _session_tools_called.clear()
 
     # Coverage matrix lifecycle: only reset when the target changes.
     # Same target = keep matrix (resume interrupted scan or view completed results).

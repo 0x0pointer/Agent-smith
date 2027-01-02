@@ -228,9 +228,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(steering_mod, "_STEERING_FILE", tmp_path / "steering_queue.json")
     monkeypatch.setattr(cg, "_QA_STATE_FILE", tmp_path / "qa_state.json")
     monkeypatch.setattr(ph, "bridge_items", lambda fd, bridges=None: [])
-    # The in-process tools set leaks across tests (it is unioned into _effective_tools).
-    saved_tools = set(st._session_tools_called)
-    st._session_tools_called.clear()
     e = Env(tmp_path, monkeypatch)
 
     real_adv = readiness.advance
@@ -262,8 +259,6 @@ def env(tmp_path, monkeypatch):
     e.matrix([CLOSED_CELL])
     yield e
     scan_session._current = None
-    st._session_tools_called.clear()
-    st._session_tools_called.update(saved_tools)
 
 
 def high(fid="F-1", title="Information disclosure", **kw):

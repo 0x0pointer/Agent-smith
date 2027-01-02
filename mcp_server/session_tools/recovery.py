@@ -6,7 +6,6 @@ from core import findings as findings_store
 from core import logger as log
 from core import session as scan_session
 
-import mcp_server.session_tools as _st
 from .recovery_build import (
     _build_recovery_result,
     _concrete_next_call,
@@ -207,7 +206,7 @@ def _do_recovery():
     from core.session import phases as _phases
     phase = _phases.current_phase(scan_session.get() or current)
 
-    tools_run = _st._effective_tools()
+    tools_run = scan_session.tools_called()
     resume_step = _determine_resume_step(current, tools_run)
     integrity_warnings = _check_coverage_integrity(cov.get("matrix", []), tools_run)
 
