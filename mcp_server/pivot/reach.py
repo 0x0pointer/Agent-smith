@@ -119,8 +119,8 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
                    host_up_is_evidence: bool = False) -> dict[str, str]:
     """Return ``{host: reached|dead_end|unknown}`` for every host in ``hosts``.
 
-    ``proxied=True`` (nmap over a SOCKS tunnel) stops a proxy-generated "closed" port from
-    being counted as reach; only an open port proves it there.
+    ``proxied=True`` (a SOCKS tunnel / proxychains) stops a proxy-generated "closed" port or
+    "connection refused" from being counted as reach; only an open port proves it there.
     ``port_scan=True`` (naabu / nmap): a scan of exactly ONE host with no open port, no error,
     no time-out and no "Status: Up" is that host's dead-end; ``host:port`` / naabu JSON lines
     count as open ports. Never applied over a proxy (a silent SOCKS scan proves nothing).
@@ -179,7 +179,8 @@ def reach_verdicts(output: str, hosts, *, proxied: bool = False, port_scan: bool
             if "ports:" not in line.lower():
                 continue
         if _LINE_REFUSED_RE.search(line):
-            pos.add(h)
+            if not proxied:      # over a proxy the refusal may be the proxy's own: no evidence
+                pos.add(h)
         elif _LINE_NEG_RE.search(line):
             neg.add(h)
         elif _LINE_OPEN_RE.search(line) and not _LINE_FAIL_RE.search(line):

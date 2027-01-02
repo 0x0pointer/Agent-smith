@@ -200,22 +200,25 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
         text = f"{getattr(result, 'summary', '')} {getattr(result, 'evidence', '')} {(raw_output or '')[:4000]}"
         _pivot.handle_internal_host_discovery(text, source=tool)
         from core.session import surface_ledger as _ledger
+        from mcp_server.pivot.command import describe
         from mcp_server.pivot.reach import reach_verdicts, mentions_host, REACHED, DEAD_END
         na = (_sess.get().get("surface_coverage") or {}).get("network-assess") or {}
         promoted = [h for h in na.get("discovered", []) if h]
         if not promoted:
             return
         out = (raw_output or "")[:_REACH_MAX]
-        blob = (f"{ctx.get('url', '')} {ctx.get('target', '')} {ctx.get('host', '')} "
-                f"{ctx.get('command', '')} {out}")
-        targeted = [h for h in promoted if mentions_host(blob, h)]
+        command = str(ctx.get("command") or "")
+        named, probe_out, proxied = describe(tool, ctx, out)
+        requested = [h for h in promoted if mentions_host(named, h)]
+        ev_hosts = _evidence_hosts(result)
+        targeted = [h for h in promoted
+                    if h in requested or h.lower() in ev_hosts or mentions_host(probe_out, h)]
         if not targeted:
             return
-        cmd_m = _PORT_SCAN_CMD_RE.match(str(ctx.get("command") or ""))
+        cmd_m = _PORT_SCAN_CMD_RE.match(command)
         scanner = tool if tool in ("nmap", "naabu") else (cmd_m.group(1) if cmd_m else "")
         # nmap WITHOUT -Pn prints "Host is up" only for hosts that answered discovery. Only
         # known when we see the command line (kali); scan(tool='nmap') hides its flags.
-        command = str(ctx.get("command") or "")
         if tool == "nmap":
             # scan(tool='nmap'): discovery runs unless the caller's flags disable it.
             host_up = not _NMAP_NO_PING_RE.search(str(ctx.get("flags") or ""))
@@ -223,15 +226,20 @@ def _deep_pivot_host_tracking(tool: str, result, ctx: dict, raw_output: str) -> 
             host_up = bool(cmd_m and cmd_m.group(1) == "nmap" and not _NMAP_NO_PING_RE.search(command))
         # Through a SOCKS tunnel the proxy answers connects / pings itself, so closed ports,
         # "Host is up" and silence prove nothing — only open ports count.
-        proxied = bool(ctx.get("proxy")) or bool(re.match(r"^\s*(?:sudo\s+)?proxychains", command))
-        verdicts = reach_verdicts(out, targeted, port_scan=bool(scanner), proxied=proxied,
-                                  host_up_is_evidence=host_up)
-        ev_hosts = _evidence_hosts(result)
+        # (``proxied``, from describe().) Hosts are judged on probe output. Only when the call named exactly ONE host is all of
+        # its output about that host.
+        kw = {"port_scan": bool(scanner), "proxied": proxied, "host_up_is_evidence": host_up}
+        verdicts = reach_verdicts(probe_out, targeted, **kw)
+        if len(requested) == 1:
+            verdicts.update(reach_verdicts(out, requested, **kw))
         for h in targeted:
             if h.lower() in ev_hosts:
                 verdicts[h] = REACHED
-        if len(targeted) == 1 and verdicts[targeted[0]] != DEAD_END and _structured_contact(result):
-            verdicts[targeted[0]] = REACHED
+        # Whole-result contact evidence (a status, an open port) belongs to the ONE host the call
+        # was pointed at — never to a host that only appears in the output.
+        if (targeted == requested and len(requested) == 1
+                and verdicts[requested[0]] != DEAD_END and _structured_contact(result)):
+            verdicts[requested[0]] = REACHED
         # Reached first: a NEW reach re-opens earlier dead-ends, so recording a dead-end from
         # this same output before a reach would undo it.
         for h in targeted:
