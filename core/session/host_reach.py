@@ -47,12 +47,7 @@ def promoted(sess: dict | None = None) -> list[str]:
 def pending() -> list[str]:
     """Promoted hosts neither reached nor documented as a dead-end, in discovery order. This is
     what blocks completion under deep-pivot."""
-    try:
-        e = _recon(_sess._current)
-        done = {*e.get("covered", []), *e.get("unreachable", [])}
-        return [h for h in e.get("discovered", []) if h not in done]
-    except Exception:
-        return []
+    return _ledger.pending(RECON_SKILL)
 
 
 def route_exists(sess: dict | None) -> bool:

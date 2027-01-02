@@ -24,7 +24,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 import core.api_server as _api
-from core.session.surface_ledger import SKILL_UNITS
+from core.session.surface_ledger import SKILL_UNITS, still_owed
 
 from ._common import router
 
@@ -55,13 +55,12 @@ async def api_skill_usage() -> JSONResponse:
         entry = coverage.get(skill) if isinstance(coverage.get(skill), dict) else {}
         discovered = list(entry.get("discovered", []) or [])
         covered = list(entry.get("covered", []) or [])
-        covered_set = set(covered)
         out[skill] = {
             "invocations": invocations.get(skill, 0),
             "unit": entry.get("unit") or SKILL_UNITS.get(skill, "instance"),
             "discovered": discovered,
             "covered": covered,
-            "pending": [k for k in discovered if k not in covered_set],
+            "pending": still_owed(entry),
         }
     return JSONResponse(out)
 

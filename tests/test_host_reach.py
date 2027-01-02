@@ -38,3 +38,18 @@ def test_unknown_and_unpromoted_hosts_change_nothing(hosts):
 ])
 def test_imported_context_keeps_hosts_owed(skill, unit, resuming, kept):
     assert host_reach.carried_over(skill, unit, resuming) == kept
+
+
+def test_a_documented_dead_end_is_pending_nowhere(hosts):
+    from core.session import surface_ledger as ledger
+    host_reach.credit({"10.0.0.1": "dead_end", "10.0.0.2": "dead_end"})
+    assert ledger.pending_overview() == [] and ledger.advisory_line() == "" and ledger.pending_fingerprint() == ""
+    assert ledger.record_skipped_surfaces() == {}
+    entry = session._current["surface_coverage"]["post-exploit"]
+    assert ledger.still_owed(entry) == []
+
+
+def test_still_owed_survives_malformed_entries():
+    from core.session.surface_ledger import still_owed
+    assert still_owed(None) == [] and still_owed({"discovered": None}) == []
+    assert still_owed({"discovered": ["a", "", "b"], "covered": ["a"], "unreachable": None}) == ["b"]

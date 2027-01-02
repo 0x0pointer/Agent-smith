@@ -188,17 +188,22 @@ def record_covered(skill: str, key: str) -> None:
         pass
 
 
+def still_owed(entry) -> list:
+    """The instances of one ledger entry that are neither covered nor (hosts only, see
+    ``host_reach``) a documented dead-end, in DISCOVERY order: severity/novelty isn't tracked
+    per-instance, so discovery order is the priority. The one definition of "pending"."""
+    if not isinstance(entry, dict):
+        return []
+    done = {*(entry.get("covered") or []), *(entry.get("unreachable") or [])}
+    return [k for k in entry.get("discovered") or [] if k and k not in done]
+
+
 def pending(skill: str) -> list:
-    """Uncovered instances for ``skill`` = discovered − covered, in DISCOVERY order
-    (severity/novelty isn't tracked per-instance, so discovery order is the priority)."""
+    """What ``skill`` still has to cover."""
     try:
         if not _sess._current:
             return []
-        e = (_sess._current.get("surface_coverage") or {}).get(skill)
-        if not isinstance(e, dict):
-            return []
-        covered = set(e.get("covered", []))
-        return [k for k in e.get("discovered", []) if k not in covered]
+        return still_owed((_sess._current.get("surface_coverage") or {}).get(skill))
     except Exception:
         return []
 
