@@ -278,6 +278,8 @@ async def turn(request: Request):
 async def status(request: Request):
     """Twilio call status callback — finalize the transcript on hangup."""
     form = dict(await request.form())
+    if not await _validate(request, form):       # or anyone could end a call's record early
+        return Response(status_code=403)
     callsid = form.get("CallSid", "unknown")
     if form.get("CallStatus") in ("completed", "busy", "failed", "no-answer", "canceled"):
         if callsid in calls:     # already ended via /turn or /hangup -> nothing to do

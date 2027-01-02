@@ -293,3 +293,15 @@ def test_adjudicate_judges_the_call_as_it_was_set_up(bridge, client, monkeypatch
     r = client.post("/adjudicate", data={"CallSid": "CJ1"}, headers={"X-Bridge-Token": bridge.CONTROL_TOKEN})
     assert r.status_code == 200
     assert seen == [("objective A", "context A")]
+
+
+def test_a_status_callback_without_a_valid_signature_is_refused(bridge, client, monkeypatch):
+    """The webhook is public: a stranger with a live call's id could end that call's record."""
+    _incoming(client, "CAF")
+    monkeypatch.setattr(bridge, "VALIDATE", True)
+    monkeypatch.setattr(bridge, "_validator", types.SimpleNamespace(validate=lambda url, form, sig: sig == "good"))
+    ended = {"CallSid": "CAF", "CallStatus": "completed"}
+    assert client.post("/status", data=ended).status_code == 403
+    assert "CAF" in bridge.calls
+    assert client.post("/status", data=ended, headers={"X-Twilio-Signature": "good"}).status_code == 204
+    assert "CAF" not in bridge.calls
