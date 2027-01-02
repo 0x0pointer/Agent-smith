@@ -305,6 +305,12 @@
       .catch(function () { if (el) { el.textContent = 'Could not stop the bridge.'; el.className = 'settings-save-status is-err'; } });
   }
 
+  // Voice settings the bridge only reads when it starts (voice_settings.py: restart=True).
+  var VOICE_RESTART_LABELS = {
+    backend: 'attacker backend', account_sid: 'Twilio Account SID',
+    auth_token: 'Twilio auth token', public_base_url: 'public webhook base'
+  };
+
   function _channelBlock(enabledId, fields) {
     var block = { enabled: !!$(enabledId).checked };
     Object.keys(fields).forEach(function (k) { block[k] = _val(fields[k]); });
@@ -378,7 +384,8 @@
       .then(function (res) {
         if (res.ok) {
           _applyView(res.body);
-          _saveStatus('Saved. Alert and tool settings apply to new scans immediately (the dashboard’s own alerts update now); the status-ping interval applies after the next dashboard restart.', 'ok');
+          var stale = (res.body.restart_bridge_for || []).map(function (f) { return VOICE_RESTART_LABELS[f] || f; });
+          _saveStatus((stale.length ? 'Saved. If the voice bridge is running, stop and start it to apply the new ' + stale.join(', ') + '. ' : 'Saved. ') + 'Alert and tool settings apply to new scans immediately (the dashboard’s own alerts update now); the status-ping interval applies after the next dashboard restart.', 'ok');
           return;
         }
         var msg = (res.body && res.body.error) || 'Could not save settings.';

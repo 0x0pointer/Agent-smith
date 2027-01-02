@@ -660,8 +660,16 @@ def test_voice_strings_set_and_clear(env):
     saved = env_file.read_env(env)
     assert saved["VOICE_OBJECTIVE"] == "map the IVR"
     assert saved["VOICE_TTS_VOICE"] == "Polly.Joanna"
-    assert _save_voice(client, op, {"objective": ""}).status_code == 200
-    assert "VOICE_OBJECTIVE" not in env_file.read_env(env)
+    assert _save_voice(client, op, {"tts_voice": ""}).status_code == 200
+    assert "VOICE_TTS_VOICE" not in env_file.read_env(env)
+    assert _save_voice(client, op, {"objective": ""}).status_code == 400
+
+
+def test_saving_says_what_needs_a_bridge_restart(env):
+    client, op = _client_and_operator(env)
+    r = _save_voice(client, op, {"backend": "codex", "auth_token": "t", "model": "m", "number": "+31201234567"})
+    assert r.json()["restart_bridge_for"] == ["backend", "auth_token"]
+    assert _save_voice(client, op, {"backend": "codex", "auth_token": ""}).json()["restart_bridge_for"] == []
 
 
 def test_voice_account_sid_clear_removes(env):

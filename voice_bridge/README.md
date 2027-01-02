@@ -82,6 +82,7 @@ Any backend with no key / no login → the attacker degrades to the library's sc
 | `conversation.py` | One attack conversation: what the target said → the next line, when to pivot and when to stop |
 | `attacker.py` | LLM-attacker-in-the-loop and post-call judge |
 | `attack_library.py` | Self-contained, target-agnostic attack toolbox (archetypes, personas, tiers, levers, multilingual scorer + fallbacks) |
+| `voice_settings.py` | Every setting: its `.env` key, default, validation, and whether it needs a bridge restart |
 | `call_record.py` | The record of a call: files, CallSid safety, verdict, and the views the dashboard shows |
 | `transcripts/` | One JSON per call: turns, per-turn verdicts, `landed`/`any_leak` flags |
 

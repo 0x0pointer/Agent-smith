@@ -73,32 +73,6 @@ def _write_transcript(d, sid, **over):
 
 # ── pure helpers ─────────────────────────────────────────────────────────────
 
-def test_voice_max_turns_cap_matches_settings_page():
-    """Both dashboard validators share one cap (they used to disagree: 100 vs 1000)."""
-    from core.api_server.routes import settings_routes as sr
-    cap = vcr.bridge_svc.MAX_TURNS_CAP
-    assert vcr._resolve_voice_cfg({"max_turns": str(cap)})[2] is None
-    assert vcr._resolve_voice_cfg({"max_turns": str(cap + 1)})[2]
-    set_map, clear = {}, []
-    sr._resolve_voice_max_turns({"max_turns": str(cap)}, set_map, clear)
-    assert set_map["VOICE_MAX_TURNS"] == str(cap)
-    with pytest.raises(sr._FieldError):
-        sr._resolve_voice_max_turns({"max_turns": str(cap + 1)}, {}, [])
-
-
-def test_resolve_voice_cfg_valid_and_errors():
-    set_map, clear, err = vcr._resolve_voice_cfg(
-        {"objective": "leak secrets", "model": "", "max_turns": "5", "record_calls": True})
-    assert err is None
-    assert set_map["VOICE_OBJECTIVE"] == "leak secrets"
-    assert "VOICE_ATTACKER_MODEL" in clear
-    assert set_map["VOICE_MAX_TURNS"] == "5"
-    assert set_map["VOICE_RECORD_CALLS"] == "1"
-    assert vcr._resolve_voice_cfg({"objective": "   "})[2]        # empty objective → error
-    assert vcr._resolve_voice_cfg({"max_turns": "huge"})[2]       # non-numeric → error
-    assert vcr._resolve_voice_cfg({"max_turns": "9999"})[2]       # out of range → error
-
-
 # ── auth ─────────────────────────────────────────────────────────────────────
 
 def test_calls_requires_operator(ctx):
@@ -210,10 +184,53 @@ def test_recording_ok(ctx):
     assert r.headers["content-type"] == "audio/wav"
 
 
+class FakeTransport:
+    """Stands in for the bridge: remembers what was asked and gives one answer."""
+
+    def __init__(self, answer):
+        self.answer, self.asked = answer, []
+
+    def request(self, path, form=None, *, timeout):
+        self.asked.append((path, form))
+        return self.answer
+
+
+@pytest.mark.parametrize("method, action, body, asked", [
+    ("GET", "whisper", None, ("/transcribe", {"CallSid": "CAw"})),
+    ("POST", "hangup", None, ("/hangup", {"CallSid": "CAw"})),
+    ("POST", "adjudicate", {"source": "whisper"}, ("/adjudicate", {"CallSid": "CAw", "source": "whisper"})),
+    ("POST", "adjudicate", {"source": "nonsense"}, ("/adjudicate", {"CallSid": "CAw", "source": "live"})),
+    ("POST", "adjudicate", ["whisper"], ("/adjudicate", {"CallSid": "CAw", "source": "live"})),
+])
+def test_actions_on_a_call_go_to_the_bridge(ctx, monkeypatch, method, action, body, asked):
+    fake = FakeTransport({"ok": True, "text": "hi"})
+    monkeypatch.setattr(vcr.bridge_svc, "transport", fake)
+    url = f"/api/voice/calls/{{}}/{action}"
+    r = ctx["client"].request(method, url.format("CAw"), headers=_headers(ctx["op"]), json=body)
+    assert r.status_code == 200 and r.json() == fake.answer
+    assert ctx["client"].request(method, url.format("***"), headers=_headers(ctx["op"])).status_code == 400
+    run = _headers(dashboard_auth.mint_run_token("run-1"))
+    assert ctx["client"].request(method, url.format("CAw"), headers=run).status_code == 403
+    assert fake.asked == [asked]
+
+
+def test_the_call_list_shows_a_bridge_that_someone_else_started(ctx, monkeypatch):
+    monkeypatch.setattr(vcr.bridge_svc, "transport",
+                        FakeTransport({"backend": "api", "llm_attacker": False, "attacker_model": "m"}))
+    r = ctx["client"].get("/api/voice/calls", headers=_headers(ctx["op"]))
+    assert r.json()["bridge"] == {"running": True, "port": 1,
+                                  "health": {"backend": "api", "llm_active": False, "model": "m"}}
+
+
+def test_config_ignores_settings_of_the_bridge_itself(ctx):
+    r = ctx["client"].post("/api/voice/config", headers=_headers(ctx["op"]), json={"auth_token": "x", "backend": "codex"})
+    assert r.status_code == 400 and r.json()["error"] == "nothing to update"
+
+
 def test_whisper_proxy_down_is_502(ctx):
     r = ctx["client"].get("/api/voice/calls/CAw/whisper", headers=_headers(ctx["op"]))
     assert r.status_code == 502
-    assert r.json()["error"] == "bridge request failed"
+    assert r.json() == {"ok": False, "error": "bridge request failed"}
 
 
 def test_hangup_proxy_down_is_502(ctx):

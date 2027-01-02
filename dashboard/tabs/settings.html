@@ -279,7 +279,7 @@
             <button type="button" class="btn btn-secondary btn-sm" id="voice-bridge-stop" onclick="voiceBridgeStop()">Stop</button>
             <span class="settings-save-status" id="voice-bridge-status" role="status">checking…</span>
           </div>
-          <p class="scan-field-hint">Runs <code>uvicorn bridge:app</code> on <code>127.0.0.1:8080</code> with the <strong>saved</strong> settings — <em>Save</em> first. Then expose it with <code>ngrok http 8080</code> and put the https URL in <em>Public webhook base</em> above.</p>
+          <p class="scan-field-hint">Runs <code>uvicorn bridge:app</code> on <code>127.0.0.1:8080</code> with the <strong>saved</strong> settings — <em>Save</em> first. A change to the backend, the Twilio credentials or the webhook base needs a stop and start. Then expose it with <code>ngrok http 8080</code> and put the https URL in <em>Public webhook base</em> above.</p>
         </div>
       </div>
     </section>

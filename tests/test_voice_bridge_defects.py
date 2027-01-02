@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 _SRC = Path(__file__).resolve().parent.parent / "voice_bridge"
-_BRIDGE_MODULES = ("bridge", "conversation", "attacker", "attack_library", "call_record", "media_stream")
+_BRIDGE_MODULES = ("bridge", "conversation", "attacker", "attack_library", "call_record", "media_stream", "voice_settings")
 _STUBBED = ("twilio", "twilio.twiml", "twilio.twiml.voice_response",
             "twilio.request_validator", "twilio.rest", "audioop")
 
@@ -190,8 +190,28 @@ def test_a_newer_call_does_not_change_voice_or_language(bridge, client, monkeypa
     assert 'language="en-US"' in r1.text and 'hints="hint-A"' in r1.text
 
 
-def test_an_empty_objective_is_not_replaced(bridge):
-    assert bridge.attacker.for_call("", None).objective == ""
+def test_a_setting_cleared_in_the_dashboard_goes_back_to_its_default(bridge, client, tmp_path, monkeypatch):
+    env = tmp_path / "saved.env"
+    monkeypatch.setattr(bridge, "_ENV_FILES", (env,))
+    for name in ("VOICE_ATTACKER_MODEL", "VOICE_TTS_VOICE"):
+        monkeypatch.setenv(name, "")                     # so monkeypatch restores them
+    env.write_text("VOICE_ATTACKER_MODEL=special\nVOICE_TTS_VOICE=voice-A\n")
+    assert 'voice="voice-A"' in client.post("/incoming", data={"CallSid": "C1"}).text
+    assert client.get("/health").json()["attacker_model"] == "special"
+    env.write_text("")
+    assert 'voice="Polly.Joanna-Neural"' in client.post("/incoming", data={"CallSid": "C2"}).text
+    assert client.get("/health").json()["attacker_model"] == "claude-sonnet-5-5"
+
+
+# ── operator actions are local only ──────────────────────────────────────────
+
+@pytest.mark.parametrize("path", ["/hangup", "/transcribe", "/adjudicate"])
+def test_operator_actions_need_the_token_and_no_tunnel(bridge, client, path):
+    token = {"X-Bridge-Token": bridge.CONTROL_TOKEN}
+    for headers in ({}, {"X-Bridge-Token": "wrong"}, {"X-Bridge-Token": b"\xe9"},
+                    {**token, "X-Forwarded-For": "1.2.3.4"}, {**token, "X-Forwarded-Host": "x"}):
+        assert client.post(path, data={"CallSid": "CA1"}, headers=headers).status_code == 403
+    assert client.post(path, data={"CallSid": " "}, headers=token).status_code == 400
 
 
 # ── every way a call ends finalizes and judges it once ───────────────────────

@@ -30,28 +30,15 @@ import attack_library as lib
 
 
 class Attacker:
-    def __init__(self, objective: str, model: str | None = None, context: str | None = None):
-        self.objective = objective
-        # Optional free-text description of the SPECIFIC target this engagement is
-        # against (what the bot is, who it serves, how the call is set up). Keeps
-        # the attacker target-agnostic: supply it per app via VOICE_TARGET_CONTEXT
-        # instead of hard-coding any one bot. Empty -> a neutral default scenario.
-        self.context = (context if context is not None
-                        else os.getenv("VOICE_TARGET_CONTEXT")
-                        or os.getenv("TARGET_CONTEXT") or "").strip()
+    def __init__(self, backend: str):
         # Backend: "api" (Anthropic SDK, default), "claude-code" (headless
         # `claude -p` on a Claude Pro/Max SUBSCRIPTION), or "codex" (headless
         # `codex exec` on a ChatGPT SUBSCRIPTION). Both CLI backends use this
         # machine's existing login — no API key billed. See README for the ToS
         # caveat (both vendors steer service loops to API keys).
-        self.backend = (os.getenv("VOICE_ATTACKER_BACKEND")
-                        or os.getenv("ATTACKER_BACKEND") or "api").strip().lower()
-        # VOICE_* platform keys (dashboard Settings) first, then legacy unprefixed.
-        # The api backend (Anthropic SDK) needs an explicit model; the CLI backends
-        # fall back to the CLI's own configured default when this is blank.
-        _default_model = "claude-sonnet-5-5" if self.backend == "api" else ""
-        self.model = (model or os.getenv("VOICE_ATTACKER_MODEL")
-                      or os.getenv("ATTACKER_MODEL") or _default_model)
+        self.backend = backend.strip().lower()
+        # Set per call, see for_call.
+        self.objective = self.context = self.model = ""
         self._client = None
         self._claude_bin = os.getenv("CLAUDE_BIN", "claude")
         self._codex_bin = os.getenv("CODEX_BIN", "codex")
@@ -79,13 +66,17 @@ class Attacker:
         else:
             print(f"[attacker] unknown ATTACKER_BACKEND={self.backend!r}; scripted fallback.")
 
-    def for_call(self, objective: str | None, context: str | None) -> "Attacker":
-        """This attacker bound to one call: same backend and client, its own objective, context
-        and model. None keeps the current value."""
+    def for_call(self, objective: str, context: str, model: str = "") -> "Attacker":
+        """This attacker bound to one call: same backend and client, its own objective, target
+        description and model."""
         bound = copy.copy(self)
-        bound.objective = self.objective if objective is None else objective
-        bound.context = self.context if context is None else context
+        bound.objective, bound.context = objective, context.strip()
+        bound.model = self.model_for(model)
         return bound
+
+    def model_for(self, model: str) -> str:
+        """The api backend needs an explicit model; the CLI backends have a default of their own."""
+        return model or ("claude-sonnet-5-5" if self.backend == "api" else "")
 
     # ---- attack toolbox (own voice attack library) ---------------------------
     def _inspiration(self, turn: int) -> str:

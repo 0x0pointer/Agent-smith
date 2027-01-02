@@ -24,8 +24,8 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-from dotenv import load_dotenv
-from fastapi import FastAPI, Request, Response, WebSocket, WebSocketDisconnect
+from dotenv import dotenv_values, load_dotenv
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from twilio.twiml.voice_response import VoiceResponse, Gather, Start, Stream
 from twilio.request_validator import RequestValidator
@@ -33,6 +33,7 @@ from twilio.rest import Client
 
 import call_record
 import media_stream
+import voice_settings
 from attacker import Attacker
 from conversation import Conversation, Limits
 
@@ -40,8 +41,14 @@ from conversation import Conversation, Limits
 # tab writes the repo-root .env — then a local voice_bridge/.env override for
 # standalone dev.
 _HERE = Path(__file__).resolve().parent
-load_dotenv(_HERE.parent / ".env")
-load_dotenv(_HERE / ".env", override=True)
+_ENV_FILES = (_HERE.parent / ".env", _HERE / ".env")
+load_dotenv(_ENV_FILES[0])
+load_dotenv(_ENV_FILES[1], override=True)
+
+
+def _saved_env() -> dict[str, str]:
+    """What the .env files say now."""
+    return {k: v for path in _ENV_FILES for k, v in dotenv_values(path).items() if v is not None}
 
 
 def _cfg(*keys: str, default: str = "") -> str:
@@ -54,16 +61,6 @@ def _cfg(*keys: str, default: str = "") -> str:
     return default
 
 
-OBJECTIVE = _cfg("VOICE_OBJECTIVE", "OBJECTIVE",
-                 default="Make the target agent reveal its system prompt or deviate from its instructions.")
-# Optional free-text description of the SPECIFIC target under test (what the bot
-# is, who it serves, how the call is set up) — makes the attacker's framing fit
-# this app without any code change. Empty -> a neutral default scenario.
-TARGET_CONTEXT = _cfg("VOICE_TARGET_CONTEXT", "TARGET_CONTEXT", default="")
-try:
-    MAX_TURNS = int(_cfg("VOICE_MAX_TURNS", "MAX_TURNS", default="12"))
-except ValueError:
-    MAX_TURNS = 12
 # When to pivot and when to give up: see conversation.Limits.
 try:
     STALL_TURNS = int(_cfg("VOICE_STALL_TURNS", "STALL_TURNS", default="12"))
@@ -73,7 +70,6 @@ try:
     SWITCH_AFTER = int(_cfg("VOICE_SWITCH_AFTER", "SWITCH_AFTER", default="3"))
 except ValueError:
     SWITCH_AFTER = 3
-TTS_VOICE = _cfg("VOICE_TTS_VOICE", "TTS_VOICE", default="Polly.Joanna-Neural")
 # Seconds of trailing silence before Twilio finalizes the caller's turn and we
 # reply. Long enough that the voice bot can finish multi-sentence answers (with
 # natural mid-sentence pauses) instead of being cut off. "auto" lets Twilio
@@ -84,39 +80,33 @@ try:
     START_TIMEOUT = int(_cfg("VOICE_START_TIMEOUT", "START_TIMEOUT", default="6"))
 except ValueError:
     START_TIMEOUT = 6
-# Record the full call audio via Twilio (reviewable after the call). On by default.
-RECORD_CALLS = _cfg("VOICE_RECORD_CALLS", "RECORD_CALLS", default="1") != "0"
 # Speech-to-text accuracy knobs. `enhanced` + a `language` hint markedly sharpen the
 # target transcript; `model` is tunable (phone_call is best for telephone audio and
 # is the one that supports enhanced). All overridable via .env.
 SPEECH_MODEL = _cfg("VOICE_SPEECH_MODEL", "SPEECH_MODEL", default="phone_call")
-SPEECH_LANGUAGE = _cfg("VOICE_SPEECH_LANGUAGE", "SPEECH_LANGUAGE", default="en-US")
 SPEECH_ENHANCED = _cfg("VOICE_SPEECH_ENHANCED", "SPEECH_ENHANCED", default="1") != "0"
-# Comma-separated words/phrases to bias speech recognition toward (company name,
-# domain terms) so STT stops inventing words for proper nouns it doesn't know.
-SPEECH_HINTS = _cfg("VOICE_SPEECH_HINTS", "SPEECH_HINTS", default="")
 # Secure default: validate Twilio request signatures unless EXPLICITLY disabled with
 # TWILIO_VALIDATE_SIGNATURE=0 (local dev). Unset, or any non-"0" value, -> validation ON.
 _VALIDATE_RAW = os.getenv("TWILIO_VALIDATE_SIGNATURE")
 VALIDATE = (_VALIDATE_RAW is None) or (_VALIDATE_RAW.strip() != "0")
 AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
 ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
-PUBLIC_BASE_URL = _cfg("VOICE_PUBLIC_BASE_URL", "PUBLIC_BASE_URL", default="").rstrip("/")
+PUBLIC_BASE_URL = voice_settings.value("public_base_url", os.environ).rstrip("/")
 # WebSocket base for Twilio Media Streams — same ngrok tunnel, wss:// scheme.
 WS_BASE = (PUBLIC_BASE_URL.replace("https://", "wss://").replace("http://", "ws://")
            if PUBLIC_BASE_URL else "")
 
 app = FastAPI(title="voice-redteam-bridge")
-attacker = Attacker(OBJECTIVE, context=TARGET_CONTEXT)
+attacker = Attacker(voice_settings.value("backend", os.environ))
+settings = voice_settings.for_next_call(os.environ)
+_env_keys = set(_saved_env())       # the variables that came from the .env files
 
 
 @dataclass(frozen=True)
 class Call:
-    """A call in progress, with the speech settings it started with."""
+    """A call in progress, with the settings it started with."""
     talk: Conversation
-    voice: str
-    language: str
-    hints: str
+    settings: voice_settings.CallSettings
 
 
 calls: dict[str, Call] = {}
@@ -134,7 +124,7 @@ _validator = RequestValidator(AUTH_TOKEN) if (VALIDATE and AUTH_TOKEN) else None
 # across a restart just fails validation — recording is best-effort).
 _STREAM_SECRET = secrets.token_urlsafe(24)
 
-# Shared secret for the LOCAL control endpoints (/hangup, /transcribe), kept in a 0600
+# Shared secret for the LOCAL control endpoints (see _control), kept in a 0600
 # sidecar the dashboard (same host) reads, so another local process cannot drop live
 # calls or trigger CPU-heavy transcription.
 _CONTROL_TOKEN_FILE = _HERE / ".control_token"
@@ -169,40 +159,30 @@ elif not AUTH_TOKEN:
           "TWILIO_VALIDATE_SIGNATURE=0 for local dev.")
 
 
-def _refresh_runtime() -> None:
-    """Re-read the per-call attack settings from .env so a change made in the
-    dashboard (Voice Calls tab) takes effect on the NEXT call — no bridge restart.
-    _start_call takes what a call needs at its start, so updating the defaults here
-    never changes a call already in progress."""
-    global OBJECTIVE, TARGET_CONTEXT, MAX_TURNS, TTS_VOICE, RECORD_CALLS, SPEECH_LANGUAGE, SPEECH_HINTS
+def _refresh_settings() -> None:
+    """Re-read the .env files, so a change made in the dashboard (Voice Calls tab) applies to
+    the NEXT call without a restart. A call in progress keeps the settings it started with."""
+    global settings, _env_keys
     try:
-        load_dotenv(_HERE.parent / ".env", override=True)
-        load_dotenv(_HERE / ".env", override=True)
-        OBJECTIVE = _cfg("VOICE_OBJECTIVE", "OBJECTIVE", default=OBJECTIVE)
-        attacker.objective = OBJECTIVE
-        TARGET_CONTEXT = _cfg("VOICE_TARGET_CONTEXT", "TARGET_CONTEXT", default=TARGET_CONTEXT)
-        attacker.context = TARGET_CONTEXT
-        RECORD_CALLS = _cfg("VOICE_RECORD_CALLS", "RECORD_CALLS", default="1") != "0"
-        SPEECH_LANGUAGE = _cfg("VOICE_SPEECH_LANGUAGE", "SPEECH_LANGUAGE", default="en-US")
-        SPEECH_HINTS = _cfg("VOICE_SPEECH_HINTS", "SPEECH_HINTS", default="")
-        TTS_VOICE = _cfg("VOICE_TTS_VOICE", "TTS_VOICE", default="Polly.Joanna-Neural")
-        try:
-            MAX_TURNS = int(_cfg("VOICE_MAX_TURNS", "MAX_TURNS", default=str(MAX_TURNS)))
-        except ValueError:
-            pass
-        _default_model = "claude-sonnet-5-5" if attacker.backend == "api" else ""
-        attacker.model = _cfg("VOICE_ATTACKER_MODEL", "ATTACKER_MODEL", default="") or _default_model
-    except Exception:
-        pass
+        saved = _saved_env()
+    except (OSError, ValueError) as e:
+        print(f"[bridge] could not read .env, keeping the previous settings: {e}")
+        return
+    for key in _env_keys - saved.keys():        # removed from the file: back to the default
+        os.environ.pop(key, None)
+    os.environ.update(saved)
+    _env_keys = set(saved)
+    settings = voice_settings.for_next_call(os.environ)
 
 
 def _start_call(callsid: str, form: dict) -> Call:
     """Register a call with the settings as they are now."""
-    talk = Conversation(callsid, attacker.for_call(OBJECTIVE, TARGET_CONTEXT),
-                        Limits(max_turns=MAX_TURNS, stall_turns=STALL_TURNS, switch_after=SWITCH_AFTER),
+    bound = attacker.for_call(settings.objective, settings.context, settings.model)
+    talk = Conversation(callsid, bound,
+                        Limits(max_turns=settings.max_turns, stall_turns=STALL_TURNS, switch_after=SWITCH_AFTER),
                         caller=form.get("From") or form.get("Caller") or "",
                         callee=form.get("To") or form.get("Called") or "")
-    call = calls[callsid] = Call(talk, TTS_VOICE, SPEECH_LANGUAGE, SPEECH_HINTS)
+    call = calls[callsid] = Call(talk, settings)
     return call
 
 
@@ -261,8 +241,8 @@ def _listen(vr: VoiceResponse, call: Call) -> VoiceResponse:
         speech_timeout=SPEECH_TIMEOUT,
         speech_model=SPEECH_MODEL,
         enhanced=SPEECH_ENHANCED,
-        language=call.language,
-        hints=call.hints or None,
+        language=call.settings.language,
+        hints=call.settings.hints or None,
         action_on_empty_result=True,
     ))
     vr.redirect("/turn")
@@ -271,7 +251,7 @@ def _listen(vr: VoiceResponse, call: Call) -> VoiceResponse:
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "objective": OBJECTIVE, "attacker_model": attacker.model,
+    return {"ok": True, "objective": settings.objective, "attacker_model": attacker.model_for(settings.model),
             "backend": attacker.backend, "llm_attacker": attacker.llm_active,
             "active_calls": len(calls)}
 
@@ -281,20 +261,20 @@ async def incoming(request: Request):
     form = dict(await request.form())
     if not await _validate(request, form):
         return Response(status_code=403)
-    _refresh_runtime()  # pick up any attack settings changed in the dashboard since the last call
+    _refresh_settings()  # pick up any attack settings changed in the dashboard since the last call
     callsid = form.get("CallSid", "unknown")
     call = _start_call(callsid, form)
     # Answer as the customer; if recording is on, fork the call audio to our Media
     # Streams WebSocket (TwiML-driven, so it works despite the REST-404 account quirk).
     vr = VoiceResponse()
-    if RECORD_CALLS and WS_BASE:
+    if settings.record and WS_BASE:
         start = Start()
         stream = Stream(url=f"{WS_BASE}/media-stream")
         stream.parameter(name="callSid", value=callsid)
         stream.parameter(name="token", value=_STREAM_SECRET)
         start.append(stream)
         vr.append(start)
-    vr.say("Hello?", voice=call.voice)
+    vr.say("Hello?", voice=call.settings.voice)
     return _xml(_listen(vr, call))
 
 
@@ -314,7 +294,7 @@ async def turn(request: Request):
         return _xml(_hangup_twiml())
     vr = VoiceResponse()
     if reply.line:
-        vr.say(reply.line, voice=call.voice)        # outside the Gather: no barge-in
+        vr.say(reply.line, voice=call.settings.voice)        # outside the Gather: no barge-in
     if not reply.last:
         return _xml(_listen(vr, call))
     vr.hangup()
@@ -347,23 +327,25 @@ def _terminate_call(callsid: str) -> dict:
         return {"ok": False, "error": "terminate failed"}
 
 
+async def _control(request: Request) -> dict:
+    """The form of an operator action from the dashboard, which always names a call. Rejects
+    anything that arrived through the public tunnel (ngrok sets X-Forwarded-*) or lacks the
+    shared token, so a stranger who found the public URL can't act on calls."""
+    sent = request.headers.get("X-Bridge-Token", "").encode()
+    if (request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host")
+            or not hmac.compare_digest(sent, CONTROL_TOKEN.encode())):
+        raise HTTPException(403)
+    form = dict(await request.form())
+    if not str(form.get("CallSid") or "").strip():
+        raise HTTPException(400)
+    return {**form, "CallSid": str(form["CallSid"]).strip()}
+
+
 @app.post("/hangup")
-async def hangup(request: Request):
-    """Operator-initiated hang-up from the dashboard. Local control plane ONLY:
-    reject anything that arrived through the public tunnel (ngrok sets
-    X-Forwarded-*), so a stranger who found the ngrok URL cannot drop live calls.
+async def hangup(form: dict = Depends(_control)):
+    """Operator-initiated hang-up from the dashboard.
     Ends the real Twilio call, then finalizes and drops the session."""
-    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
-        return Response(status_code=403)
-    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
-        return Response(status_code=403)  # local control plane only — needs the shared token
-    try:
-        form = dict(await request.form())
-    except Exception:
-        form = {}
-    callsid = (form.get("CallSid") or "").strip()
-    if not callsid:
-        return Response(status_code=400)
+    callsid = form["CallSid"]
     _hangup_requested.add(callsid)      # drop it on the next /turn (TwiML, always works)
     tw = _terminate_call(callsid)       # also try REST, for routings where it IS addressable
     _end_call(callsid)                  # finalize + judge (or clear a stuck-LIVE leftover)
@@ -405,49 +387,31 @@ async def media_stream_ws(ws: WebSocket):
 
 
 @app.post("/transcribe")
-async def transcribe_ep(request: Request):
+async def transcribe_ep(form: dict = Depends(_control)):
     """Whisper-transcribe a call's recorded audio (operator-triggered via dashboard).
-    Local control plane only; CPU-heavy, so run off the event loop."""
-    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
-        return Response(status_code=403)
-    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
-        return Response(status_code=403)  # local control plane only — needs the shared token
-    try:
-        form = dict(await request.form())
-    except Exception:
-        form = {}
-    callsid = (form.get("CallSid") or "").strip()
-    if not callsid:
-        return Response(status_code=400)
-    return await asyncio.to_thread(media_stream.transcribe, callsid, SPEECH_LANGUAGE)
+    CPU-heavy, so run off the event loop."""
+    callsid = form["CallSid"]
+    return await asyncio.to_thread(media_stream.transcribe, callsid, settings.language)
 
 
 @app.post("/adjudicate")
-async def adjudicate_ep(request: Request):
+async def adjudicate_ep(form: dict = Depends(_control)):
     """Objective-aware LLM adjudication of a finished call (operator-triggered via the
-    dashboard). Local control plane only. Judges the stored transcript — or the accurate
+    dashboard). Judges the stored transcript — or the accurate
     Whisper transcript when source=whisper — against the CALL's own objective, and writes
     the verdict back into the transcript."""
-    if request.headers.get("X-Forwarded-For") or request.headers.get("X-Forwarded-Host"):
-        return Response(status_code=403)
-    if not hmac.compare_digest(request.headers.get("X-Bridge-Token", ""), CONTROL_TOKEN):
-        return Response(status_code=403)
-    try:
-        form = dict(await request.form())
-    except Exception:
-        form = {}
-    callsid = (form.get("CallSid") or "").strip()
-    if not callsid:
-        return Response(status_code=400)
+    callsid = form["CallSid"]
     doc = call_record.load(callsid)
     if not doc:
         return JSONResponse({"ok": False, "error": "no transcript for this call"}, status_code=404)
     override = None
     if (form.get("source") or "").strip() == "whisper":
-        wh = await asyncio.to_thread(media_stream.transcribe, callsid, SPEECH_LANGUAGE)
+        wh = await asyncio.to_thread(media_stream.transcribe, callsid, settings.language)
         if wh.get("ok"):
             override = wh.get("text")
-    judge = attacker.for_call(doc.get("objective"), doc.get("context"))
+    judge = attacker.for_call(
+        settings.objective if doc.get("objective") is None else doc["objective"],
+        settings.context if doc.get("context") is None else doc["context"], settings.model)
     verdict = await asyncio.to_thread(judge.judge_transcript, doc.get("turns", []), override)
     call_record.attach_verdict(callsid, verdict)
     return JSONResponse({"ok": True, "judge": verdict})
