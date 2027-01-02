@@ -29,6 +29,7 @@ The leaf gate rows (one ``Gate`` per blocker family) live in ``core.session.comp
 from __future__ import annotations
 
 import dataclasses
+import logging
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Literal, Mapping
@@ -37,6 +38,7 @@ from core.session.readiness import Evidence, Readiness
 
 Outcome = Literal["over", "paused", "blocked", "escalate", "terminate_partial", "keep_working",
                   "hold", "finalize"]
+_log = logging.getLogger(__name__)
 
 OUTCOMES: tuple[str, ...] = ("over", "paused", "blocked", "escalate", "terminate_partial",
                              "keep_working", "hold", "finalize")
@@ -856,6 +858,7 @@ def precheck(pre: PreInputs) -> Verdict | None:
         if paused:
             return Verdict("paused", policy=pre.policy, paused_on=str(pre.intervention_code or ""))
     except Exception:
+        _log.exception("completion: the over/paused precheck raised; continuing without it")
         return None
     try:
         if pre.policy.deep_pivot and pre.deep_pivot_pending:
@@ -875,6 +878,7 @@ def precheck(pre: PreInputs) -> Verdict | None:
                 return _ladder(rows, counters=counters, policy=pre.policy,
                                effects=frozenset({"steer"}), attempts=n)
     except Exception:
+        _log.exception("completion: the deep-pivot wall raised; continuing without it")
         return None
     return None
 
@@ -894,6 +898,7 @@ def nudge(pre: PreInputs) -> Verdict | None:
         return Verdict("blocked", blockers=rows, counters=counters,
                        effects=frozenset({"steer"}), policy=pre.policy)
     except Exception:
+        _log.exception("completion: the uncovered-surface nudge raised; skipping it")
         return None
 
 
@@ -1064,6 +1069,7 @@ def decide(inp: CompletionInputs) -> Verdict:
         return _decide(inp)
     except Exception:
         # Without this a persistent bug here is an unexplained keep_working loop.
+        _log.exception("completion: decide() raised; replying keep_working without counting")
         return _fallback(inp)
 
 

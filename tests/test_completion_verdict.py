@@ -379,3 +379,11 @@ def test_property_sweep_never_raises_and_holds_invariants(seed, monkeypatch):
             assert v.outcome == "keep_working" and v.directive.thorough_pass is not None
     if v.outcome == "finalize":
         assert v.readiness.finalize_eligible
+
+
+def test_an_internal_error_is_logged(monkeypatch, caplog):
+    """It used to be swallowed silently: a persistent bug looked like an endless keep_working."""
+    monkeypatch.setattr(C, "collect", lambda inp: 1 / 0)
+    C.decide(inputs())
+    (rec,) = [r for r in caplog.records if r.name == "core.session.completion"]
+    assert rec.levelname == "ERROR" and rec.exc_info[0] is ZeroDivisionError

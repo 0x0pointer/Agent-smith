@@ -289,7 +289,8 @@ pure. The phase moves only at these points:
   `mcp_server` shell (`gather_pre` reads before any write, `gather` reads after the phase
   settle).
 - `precheck` → `nudge` → `decide`: pure and total. An internal error in `precheck` or `nudge`
-  means "no wall". In `decide` it becomes a `degraded` keep-working verdict. Neither raises.
+  means "no wall". In `decide` it becomes a `degraded` keep-working verdict. Neither raises, and
+  both log the traceback.
 - `Verdict`, whose `__post_init__` enforces the deadlock-safety invariants:
   - A blocking outcome always carries at least one blocker, and every blocker has a discharge
     state and an operator path.
