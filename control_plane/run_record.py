@@ -72,6 +72,17 @@ def mirror(run_id: str, doc: dict, workdir) -> None:
         repo.save_snapshot(run_id, "session", doc)
 
 
+def _save_file(run_id: str, doc: dict, path: Path) -> bool:
+    if not path.parent.is_dir():
+        return False
+    try:
+        _store.save(path, doc)
+        return True
+    except (OSError, TypeError, ValueError):
+        _LOG.exception("run record: could not write session.json for %s", run_id)
+        return False
+
+
 def write(run_id: str, doc: dict, path: Path) -> bool:
     """Persist the document to all three stores, each best-effort. True when the file was written.
 
@@ -80,17 +91,11 @@ def write(run_id: str, doc: dict, path: Path) -> bool:
     if not isinstance(doc, dict) or ("target" not in doc and "status" not in doc):
         _LOG.warning("run record: refusing to persist a sparse session doc for %s", run_id)
         return False
-    written = False
-    if path.parent.is_dir():
-        try:
-            _store.save(path, doc)
-            written = True
-        except (OSError, TypeError, ValueError):
-            _LOG.exception("run record: could not write session.json for %s", run_id)
+    written = _save_file(run_id, doc, path)
     try:
         mirror(run_id, doc, path.parent)
     except Exception:
-        _LOG.debug("run record: database mirror failed for %s", run_id, exc_info=True)
+        _LOG.warning("run record: database mirror failed for %s", run_id, exc_info=True)
     return written
 
 
@@ -105,7 +110,10 @@ def _update(run_id: str, fields: dict, drop: tuple[str, ...] = ()) -> None:
     doc = {"run_id": run_id, **doc, **fields}
     for key in drop:
         doc.pop(key, None)
-    write(run_id, doc, path)
+    # The database first, and its errors raise: the supervisor acts on the row, so a caller must
+    # not be told that a run ended while the row still says it runs.
+    mirror(run_id, doc, path.parent)
+    _save_file(run_id, doc, path)
 
 
 def end(run_id: str, status: str, stop_reason: str, **extra) -> None:

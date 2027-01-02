@@ -62,3 +62,16 @@ def test_a_late_answer_does_not_reopen_an_ended_scan():
 
 def test_statuses_do_not_overlap():
     assert not run_status.ACTIVE & run_status.ENDED and not run_status.FINISHED & run_status.RESUMABLE
+
+
+def test_a_failed_database_write_is_not_reported_as_ended(run, monkeypatch):
+    repo = db.get_repository()
+
+    def down(*a, **k):
+        raise RuntimeError("database is locked")
+    monkeypatch.setattr(type(repo), "upsert_run", down)
+    for change in (lambda: run_record.end("run-a", "stopped", "operator_stop"),
+                   lambda: run_record.revive("run-a")):
+        with pytest.raises(RuntimeError, match="locked"):
+            change()
+    assert run()[0]["status"] == "running"            # the stores still agree
