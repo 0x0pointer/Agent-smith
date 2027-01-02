@@ -361,3 +361,12 @@ def test_blind_recon_tells_a_refusal_from_no_route():
 @pytest.mark.parametrize("body", ["12 filtered results", "Session timeout: 30 minutes", "How name resolution works"])
 def test_a_live_page_is_open_whatever_words_it_uses(body):
     assert engine.classify_ssrf({"status": 200, "body": body}, timeout_s=15) == "open"
+
+
+@pytest.mark.parametrize("body, verdict", [
+    ("dial tcp 10.0.0.5:80: i/o timeout", "filtered"), ('{"error":"timeout of 5000ms exceeded"}', "filtered"),
+    ("Timeout was reached", "filtered"), ("context deadline exceeded (Client.Timeout exceeded)", "filtered"),
+    ("timeout", "filtered"), ("10.0.0.5 refused to connect.", "closed")])
+@pytest.mark.parametrize("status", [200, 400])
+def test_a_fetchers_own_error_is_not_an_answer(body, verdict, status):
+    assert engine.classify_ssrf({"status": status, "body": body}, timeout_s=15) == verdict

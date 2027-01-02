@@ -33,7 +33,7 @@ _NMAP_ALL_PORTS_RE = re.compile(r"\ball \d+ scanned ports on .* are (?:in ignore
 _LINE_REFUSED_RE = re.compile(r"connection refused|\brefused\b|pivotrefused|econnrefused|connection reset",
                               re.IGNORECASE)
 _LINE_NEG_RE = re.compile(r"timed out|\btimeout\b|pivottimeout|no route to host|host is unreachable|"
-                          r"network is unreachable|etimedout|host seems down", re.IGNORECASE)
+                          r"network is unreachable|etimedout|host seems down|deadline exceeded", re.IGNORECASE)
 _LINE_OPEN_RE = re.compile(r"(?<!to )(?<!-)\bopen\b|succeeded|pivotopen|\bconnected to\b", re.IGNORECASE)
 # A line reporting a local failure ("failed to open socket to X", "error: could not open X")
 # is never proof of reach, even though it contains "open".
@@ -45,7 +45,9 @@ _FETCH_ERROR_RE = re.compile(
     r"connection (?:was )?refused|econnrefused|connection reset|etimedout|"
     r"(?:connection|operation|request|read|connect) timed out|timed out after|connect(?:ion)? timeout|"
     r"no route to host|(?:host|network) is unreachable|could(?:n't| not) (?:connect|resolve)|failed to connect|"
-    r"name or service not known|failure in name resolution", re.IGNORECASE)
+    r"name or service not known|failure in name resolution|refused to connect|i/o timeout|"
+    r"timeout of \d+ ?\w* exceeded|timeout was reached|timeout exceeded|deadline exceeded|"
+    r"^\W*(?:error\W+)?time(?:d )?out\W*$", re.IGNORECASE)
 # Port-scanner output lines that list an open port for one host: naabu text "10.0.0.5:80",
 # naabu JSON lines '{"host":"…","port":80}'.
 _LINE_HOSTPORT_RE = re.compile(r'^\s*[\w.\-\[\]:]+:\d{1,5}\s*$|^\s*\{.*"port"\s*:\s*"?\d')
