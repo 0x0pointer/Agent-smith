@@ -185,7 +185,7 @@ async def test_update_cell_marks_tested(coverage_file):
         cell["id"], "tested_clean", notes="No injection found",
         tested_by="sqlmap", artifact_id=artifact_id,
     )
-    assert ok is True
+    assert ok.applied and not ok.message
     data = json.loads(coverage_file.read_text())
     updated = next(c for c in data["matrix"] if c["id"] == cell["id"])
     assert updated["status"] == "tested_clean"
@@ -208,8 +208,8 @@ async def test_update_cell_warns_on_skip_in_progress(coverage_file):
         cell["id"], "tested_clean", notes="No injection found",
         tested_by="http_request", artifact_id=artifact_id,
     )
-    assert isinstance(result, str)
-    assert "INTEGRITY WARNING" in result
+    assert result.applied
+    assert "INTEGRITY WARNING" in result.message
     # Cell is still updated (warning, not a blocker)
     data = json.loads(coverage_file.read_text())
     updated = next(c for c in data["matrix"] if c["id"] == cell["id"])
@@ -233,7 +233,7 @@ async def test_update_cell_vulnerable_with_finding(coverage_file, tmp_path, monk
         notes="Blind SQLi confirmed", finding_id="finding-123",
         tested_by="sqlmap", artifact_id=artifact_id,
     )
-    assert ok is True
+    assert ok.applied and not ok.message
     data = json.loads(coverage_file.read_text())
     assert data["meta"]["vulnerable"] == 1
 
@@ -255,13 +255,13 @@ async def test_vulnerable_rejected_when_finding_id_does_not_resolve(coverage_fil
     res = await core.coverage.update_cell(
         cell["id"], "vulnerable", finding_id="auto", artifact_id=_make_artifact("sqlmap"),
     )
-    assert isinstance(res, str) and "does not resolve" in res
+    assert res.kind == "rejected" and "does not resolve" in res.message
     # a UUID-suffix transcription mismatch → rejected, and the message hints the real id
     res2 = await core.coverage.update_cell(
         cell["id"], "vulnerable", finding_id="05f2130f-WRONG-suffix",
         artifact_id=_make_artifact("sqlmap"),
     )
-    assert "does not resolve" in res2 and "05f2130f-real-finding" in res2
+    assert "does not resolve" in res2.message and "05f2130f-real-finding" in res2.message
     # cell never closed
     data = json.loads(coverage_file.read_text())
     assert data["meta"]["vulnerable"] == 0
@@ -275,13 +275,13 @@ async def test_update_cell_invalid_status_returns_false(coverage_file):
     )
     data = json.loads(coverage_file.read_text())
     ok = await core.coverage.update_cell(data["matrix"][0]["id"], "bogus")
-    assert ok is False
+    assert ok.kind == "invalid_status"
 
 
 @pytest.mark.asyncio
 async def test_update_cell_missing_id_returns_false(coverage_file):
     ok = await core.coverage.update_cell("nonexistent", "in_progress")
-    assert ok is False
+    assert ok.kind == "not_found"
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +378,7 @@ async def test_bare_na_on_probeable_type_reclassified_skipped(coverage_file):
         xxe_cell["id"], "not_applicable",
         notes="Tested Content-Type switching to application/xml — server returns 415"
     )
-    assert isinstance(result, str) and "RECLASSIFIED" in result
+    assert result.applied and "RECLASSIFIED" in result.message
     got = next(c for c in json.loads(coverage_file.read_text())["matrix"] if c["id"] == xxe_cell["id"])
     assert got["status"] == "skipped"
     assert got.get("skip_reason") == "unverified_na"
@@ -398,7 +398,7 @@ async def test_na_on_probeable_type_stands_when_probe_backed(coverage_file):
         xxe_cell["id"], "not_applicable", artifact_id=_make_artifact("http_request"),
         notes="Sent an XXE payload with Content-Type application/xml — 415, parser rejects XML"
     )
-    assert result is True or isinstance(result, str)
+    assert result.applied
     got = next(c for c in json.loads(coverage_file.read_text())["matrix"] if c["id"] == xxe_cell["id"])
     assert got["status"] == "not_applicable"
 
@@ -786,7 +786,7 @@ async def test_update_cell_in_progress(coverage_file):
     ok = await core.coverage.update_cell(
         cell_id, "in_progress", notes="Union blocked, trying blind time-based"
     )
-    assert ok
+    assert ok.applied
     data = json.loads(coverage_file.read_text())
     cell = next(c for c in data["matrix"] if c["id"] == cell_id)
     assert cell["status"] == "in_progress"
@@ -1211,7 +1211,7 @@ async def test_structural_na_closure_is_evidenced_not_untooled(coverage_file):
     cell = get_matrix()["matrix"][0]
     inj = cell["injection_type"]
     closures = plan_structural_na_closures(get_matrix()["matrix"], {inj: "stack rules it out"}, "")
-    result = await bulk_update(closures)
+    result = await bulk_update(closures, origin="system")
     assert result["updated"] >= 1
     closed = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
     assert closed["status"] == "not_applicable"
@@ -1252,7 +1252,7 @@ async def test_update_cell_downgrades_bare_na_on_probeable(coverage_file):
         discovered_by="spider", auth_context="none")
     cell = _first_probeable_cell(get_matrix()["matrix"])
     res = await update_cell(cell["id"], "not_applicable", notes="not relevant here")
-    assert isinstance(res, str) and "RECLASSIFIED" in res
+    assert res.applied and res.status == "skipped" and "RECLASSIFIED" in res.message
     got = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
     assert got["status"] == "skipped"
     assert got.get("skip_reason") == "unverified_na"
@@ -1267,7 +1267,7 @@ async def test_structural_fact_na_not_downgraded(coverage_file):
         discovered_by="spider", auth_context="none")
     cell = _first_probeable_cell(get_matrix()["matrix"])
     closures = plan_structural_na_closures(get_matrix()["matrix"], {cell["injection_type"]: "stack rules it out"}, "")
-    await bulk_update(closures)
+    await bulk_update(closures, origin="system")
     got = next(c for c in get_matrix()["matrix"] if c["id"] == cell["id"])
     assert got["status"] == "not_applicable"      # fact basis → NOT downgraded
     assert got.get("na_basis") == "fact"
@@ -1484,11 +1484,11 @@ async def test_update_cell_rejects_ungated_injection_skip(coverage_file):
         discovered_by="test", auth_context="none")
     sqli = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "sqli")
     res = await update_cell(sqli["id"], "skipped", notes="moving on")
-    assert isinstance(res, str) and res.startswith("REJECTED")
+    assert res.kind == "rejected"
     assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "pending"
     # with a canonical reason it closes
     res2 = await update_cell(sqli["id"], "skipped", reason="out_of_scope")
-    assert res2 is True or (isinstance(res2, str) and not res2.startswith("REJECTED"))
+    assert res2.applied
     assert next(c for c in get_matrix()["matrix"] if c["id"] == sqli["id"])["status"] == "skipped"
 
 
@@ -1503,7 +1503,7 @@ async def test_update_cell_rejects_crosscutting_na_drain(coverage_file):
         discovered_by="test", auth_context="none")
     jwt_cell = next(c for c in get_matrix()["matrix"] if c["injection_type"] == "jwt")
     res = await update_cell(jwt_cell["id"], "not_applicable", notes="already tested")
-    assert isinstance(res, str) and res.startswith("REJECTED")
+    assert res.kind == "rejected"
     got = next(c for c in get_matrix()["matrix"] if c["id"] == jwt_cell["id"])
     assert got["status"] == "pending"      # not closed
 
@@ -1554,10 +1554,8 @@ async def test_bulk_update_crosscutting_closure_requires_evidence(coverage_file)
 
 @pytest.mark.asyncio
 async def test_bulk_update_strips_agent_na_basis(coverage_file):
-    """WS-A6: na_basis is a SYSTEM field — an agent-supplied na_basis is stripped at the
-    tool boundary, so an agent can't evidence a cross-cutting N/A with a free-text claim.
-    (The agent path is report_tools.coverage._do_coverage_bulk, which strips na_basis before
-    calling bulk_update; here we assert the drain is closed end-to-end via that handler.)"""
+    """WS-A6: na_basis is a SYSTEM field — closure.Proposal drops an agent's, so an agent can't
+    evidence a cross-cutting N/A with a free-text claim. Asserted end-to-end via the tool handler."""
     from core.coverage import get_matrix
     from mcp_server.report_tools import coverage as _cov_tool
     for i in range(3):
@@ -1571,8 +1569,41 @@ async def test_bulk_update_strips_agent_na_basis(coverage_file):
                 "notes": "no tokens", "na_basis": "application enforces no session tokens"}
                for c in jwt]
     await _cov_tool._do_coverage_bulk({"updates": updates}, core.coverage)
-    # na_basis was stripped → WS-A6 rejects the prose N/A → cells stay pending.
+    # na_basis was dropped → WS-A6 rejects the prose N/A → cells stay pending.
     assert all(c["status"] == "pending" for c in get_matrix()["matrix"]
                if c["injection_type"] == "jwt")
     assert all(not c.get("na_basis") for c in get_matrix()["matrix"]
                if c["injection_type"] == "jwt")
+
+
+# ── closure policy (core.coverage.closure) ──────────────────────────────────────────────
+
+def test_only_the_system_may_give_an_app_wide_basis():
+    from core.coverage.closure import Proposal
+    upd = {"status": "not_applicable", "na_basis": "fact"}
+    assert Proposal.from_update(upd, "agent").na_basis == "" and Proposal("x", na_basis="fact").na_basis == ""
+    assert Proposal.from_update(upd, "system").na_basis == "fact"
+
+
+def test_decide_changes_nothing(coverage_file):
+    from core.coverage.closure import Proposal, decide
+    cell = {"id": "c", "injection_type": "sqli", "status": "pending"}
+    before = dict(cell)
+    proposal, outcome = decide(Proposal("not_applicable", "the parameter is a fixed server-side enum"), cell, [cell])
+    assert outcome.applied and (proposal.status, proposal.reason) == ("skipped", "unverified_na")
+    assert decide(Proposal("tested_clean"), cell, [cell])[1].kind == "rejected"
+    assert cell == before
+
+
+@pytest.mark.asyncio
+async def test_finding_autolink_does_not_claim_a_lost_write(coverage_file, tmp_path, monkeypatch):
+    from mcp_server.report_tools import findings
+    _seed_findings(monkeypatch, tmp_path, "f-1")
+    await core.coverage.add_endpoint(path="/s", method="GET",
+                                     params=[{"name": "q", "type": "query", "value_hint": ""}])
+    args = ("f-1", "SQL injection in q", "sqli", "http://t/s", _make_artifact("sqlmap"))
+    save = core.coverage._save
+    monkeypatch.setattr(core.coverage, "_save", lambda data: None)
+    assert await findings._autolink_finding_to_cell(*args) is None
+    monkeypatch.setattr(core.coverage, "_save", save)
+    assert await findings._autolink_finding_to_cell(*args)

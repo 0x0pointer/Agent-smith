@@ -64,7 +64,7 @@ async def propagate_structural_na(cov, artifact_id: str = "") -> dict:
         closures = cov.plan_structural_na_closures(matrix, ruled, artifact_id)
         if not closures:
             return {"applied": 0, "planned": 0, "ruled_out": ruled}
-        result = await cov.bulk_update(closures)
+        result = await cov.bulk_update(closures, origin="system")
         return {"applied": result.get("updated", 0), "planned": len(closures), "ruled_out": ruled}
     except Exception:
         return {"applied": 0, "planned": 0, "ruled_out": {}}
@@ -158,7 +158,7 @@ async def _do_coverage_auto_crosscutting(data, cov):
 
     # Strip the diagnostic 'basis' key before applying through the honesty gates.
     updates = [{k: v for k, v in c.items() if k != "basis"} for c in closures]
-    result = await cov.bulk_update(updates)
+    result = await cov.bulk_update(updates, origin="system")
     by_status = collections.Counter(c["status"] for c in closures)
     return json.dumps({
         "auto_crosscutting": True,

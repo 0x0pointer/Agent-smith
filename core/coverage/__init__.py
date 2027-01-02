@@ -215,7 +215,6 @@ from .validation import (  # noqa: E402
     unverified_na_warning,
 )
 from .operations import (  # noqa: E402
-    _apply_bulk_cell,
     add_endpoint,
     bulk_update,
     get_matrix,

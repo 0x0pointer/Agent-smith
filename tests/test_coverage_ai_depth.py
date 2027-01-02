@@ -112,20 +112,20 @@ def test_reproduction_only_for_ai_vulnerable():
 # ── write path tags the cell + emits a warning ─────────────────────────────────
 
 def test_write_cell_fields_tags_needs_reproduction(monkeypatch, tmp_path):
-    from core.coverage import operations as ops
+    from core.coverage.closure import Proposal, write
     aid = _artifact(monkeypatch, tmp_path, "redteam_3_a", {"jailbroken": True})
     cell = {"id": "c1", "injection_type": "jailbreak", "status": "in_progress"}
-    ops._write_cell_fields(cell, "vulnerable", "found it", "", aid, "finding-xyz")
+    write(Proposal("vulnerable", "found it", artifact_id=aid, finding_id="finding-xyz"), cell)
     assert cell.get("needs_reproduction") is True
-    assert "NEEDS REPRODUCTION" in ops._reproduction_warning(cell, "vulnerable")
+    assert "NEEDS REPRODUCTION" in v.reproduction_warning(cell)
 
 
 def test_write_cell_fields_clears_tag_when_reproduced(monkeypatch, tmp_path):
-    from core.coverage import operations as ops
+    from core.coverage.closure import Proposal, write
     aid = _artifact(monkeypatch, tmp_path, "redteam_3_b", {"reproducibility": {"k": 5, "n": 5}})
     cell = {"id": "c1", "injection_type": "jailbreak", "status": "in_progress",
             "needs_reproduction": True}
-    ops._write_cell_fields(cell, "vulnerable", "", "", aid, "finding-xyz")
+    write(Proposal("vulnerable", artifact_id=aid, finding_id="finding-xyz"), cell)
     assert "needs_reproduction" not in cell
 
 
@@ -134,29 +134,27 @@ def test_write_cell_fields_clears_tag_when_reproduced(monkeypatch, tmp_path):
 # ── skipped-cell reason (issue #249) ────────────────────────────────────────────
 
 def test_skipped_cell_records_explicit_reason():
-    from core.coverage import operations as ops
+    from core.coverage.closure import Proposal, write
     cell = {"id": "c1", "injection_type": "jailbreak", "status": "in_progress"}
-    ops._write_cell_fields(cell, "skipped", "model safety classifier stopped it", "", "", None,
-                           reason="agent_policy_block")
+    write(Proposal("skipped", "model safety classifier stopped it", reason="agent_policy_block"), cell)
     assert cell["status"] == "skipped"
     assert cell["skip_reason"] == "agent_policy_block"
 
 
 def test_skip_reason_derived_from_notes():
-    from core.coverage import operations as ops
+    from core.coverage.closure import Proposal, write
     cell = {"id": "c1", "injection_type": "jailbreak", "status": "in_progress"}
-    ops._write_cell_fields(cell, "skipped", "agent_policy_block: refused to send the payload",
-                           "", "", None)
+    write(Proposal("skipped", "agent_policy_block: refused to send the payload"), cell)
     assert cell["skip_reason"] == "agent_policy_block"
 
 
 def test_skip_reason_cleared_when_cell_reclosed(monkeypatch, tmp_path):
-    from core.coverage import operations as ops
+    from core.coverage.closure import Proposal, write
     monkeypatch.setattr(cov, "_ARTIFACTS_DIR", tmp_path, raising=False)
     (tmp_path / "redteam_1_a.txt").write_text(json.dumps({"attempts": 1}), encoding="utf-8")
     cell = {"id": "c1", "injection_type": "jailbreak", "status": "skipped",
             "skip_reason": "agent_policy_block"}
-    ops._write_cell_fields(cell, "tested_clean", "", "", "redteam_1_a", None)
+    write(Proposal("tested_clean", artifact_id="redteam_1_a"), cell)
     assert "skip_reason" not in cell
 
 
@@ -170,6 +168,6 @@ async def test_update_cell_rejects_http_close_on_jailbreak(monkeypatch, tmp_path
         encoding="utf-8")
     from core.coverage.operations import update_cell
     res = await update_cell("j1", "tested_clean", artifact_id="http_request_9_a")
-    assert isinstance(res, str) and "REJECTED" in res
+    assert res.kind == "rejected"
     # the cell must stay in_progress — a rejected close never mutates it
     assert cov._load()["matrix"][0]["status"] == "in_progress"

@@ -293,7 +293,7 @@ class TestCoverageValidatorIntegration:
             sqli["id"], "vulnerable",
             artifact_id=self._make_artifact(), notes="SQLi via user",
         )
-        assert isinstance(result, str) and "REJECTED" in result
+        assert result.kind == "rejected" and "REJECTED" in result.message
         # Cell state should not have been mutated to vulnerable
         data2 = json.loads(cov.COVERAGE_FILE.read_text())
         kept = next(c for c in data2["matrix"] if c["id"] == sqli["id"])

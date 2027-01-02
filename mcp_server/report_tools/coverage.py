@@ -91,7 +91,7 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
         artifact_id=data.get("artifact_id", ""),
         reason=data.get("reason", ""),
     )
-    if result is False:
+    if result.kind in ("not_found", "invalid_status"):
         # Common after context compaction: Smith carried the cell ID across a
         # turn boundary, the matrix on disk still has the cell, but the
         # in-context ID was lost OR Smith reconstructed it incorrectly. Point
@@ -105,8 +105,8 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
             "the response. DO NOT re-register endpoints; the cells are still "
             "on disk."
         )
-    if isinstance(result, str):
-        return result  # passes through REJECTED messages directly
+    if not result.applied:
+        return result.message
     # smith-event: coverage transition (training-data Plane A) — fire-and-forget, fail-soft
     try:
         from mcp_server.scan_engine.smith_events import emit_coverage_transition
@@ -115,23 +115,12 @@ async def _do_coverage_tested(data: dict, cov: Any) -> str:
                                    "injection_type", "param_name", "endpoint_path", "method")})
     except Exception:
         pass
-    return f"Cell updated: {data.get('cell_id')}"
+    return result.message or f"Cell updated: {data.get('cell_id')}"
 
 
 async def _do_coverage_bulk(data: dict, cov: Any) -> str:
     """Handle coverage type='bulk_tested': update multiple cells at once."""
-    # WS-A6: `na_basis` marks an N/A as EVIDENCED by an app-wide fact and is the widest
-    # drain path — an agent that supplies a plausible-but-false na_basis closes a whole
-    # class with no artifact and no fan-out check (na_is_evidenced short-circuits WS-A5).
-    # na_basis is a SYSTEM-derived field (autoclose sets "method"/"fact" via its own
-    # bulk_update call, which doesn't pass through here); it is NOT an agent parameter.
-    # Strip it from every agent-supplied update so only the system can set it.
-    raw = data.get("updates", [])
-    updates = [
-        {k: v for k, v in u.items() if k != "na_basis"} if isinstance(u, dict) else u
-        for u in (raw or [])
-    ]
-    result = await cov.bulk_update(updates)
+    result = await cov.bulk_update([u for u in (data.get("updates") or []) if isinstance(u, dict)])
     await _emit_coverage_event()
     # smith-event: one coverage transition per updated cell — fire-and-forget, fail-soft
     if result.get("updated"):

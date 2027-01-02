@@ -367,8 +367,8 @@ def _validate_crosscutting_closure(
     ``injection_type`` in ``_NO_AUTOCLOSER_TYPES`` and status not_applicable/skipped.
 
     * ``not_applicable`` passes only when EVIDENCED — an ``artifact_id`` that exists on
-      disk, or a substantive SYSTEM ``na_basis`` (agent na_basis is stripped at the tool
-      boundary, so this is an app-wide autoclose fact, never an agent claim).
+      disk, or a substantive SYSTEM ``na_basis`` (an agent's na_basis is dropped by
+      ``closure.Proposal``, so this is an app-wide autoclose fact, never an agent claim).
     * ``skipped`` is NEVER accepted (WS-A7): these cells carry no completion penalty when
       left PENDING, so a skip stamp adds no information a `pending` doesn't — it only
       masks the gap. The canonical-reason hatch WS-A6 allowed was a free-text reroute
@@ -418,6 +418,27 @@ def _validate_crosscutting_closure(
 # ---------------------------------------------------------------------------
 
 
+# Canonical `skipped` reasons — a skipped cell is an explicit GAP, not clean/untested.
+# agent_policy_block: the orchestrating agent's own safety classifier stopped the
+# payload client-side, so nothing reached the target (issue #249).
+SKIP_REASONS = {"agent_policy_block", "operator_declined", "out_of_scope",
+                "needs_tooling", "needs_credentials", "rate_limited",
+                # WS-A2: an N/A on a probeable injection class with neither an
+                # app-wide fact basis nor a probe artifact — reclassified from
+                # not_applicable so an unproven claim can't count as addressed.
+                "unverified_na"}
+
+
+def skip_reason_from_notes(notes: str) -> str:
+    """Pull a canonical skip reason out of free-text notes (e.g. notes that start
+    'agent_policy_block: …'), else ''."""
+    low = (notes or "").lower()
+    for r in SKIP_REASONS:
+        if r in low:
+            return r
+    return ""
+
+
 def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> str:
     """Reject a `skipped` closure that names no canonical operational reason.
 
@@ -430,9 +451,8 @@ def _validate_skip_reason(status: str, cell: dict, notes: str, reason: str) -> s
     inj = cell.get("injection_type", "")
     if inj in _NO_AUTOCLOSER_TYPES:
         return ""  # owned by _validate_crosscutting_closure (stricter: never skippable)
-    from core.coverage.operations import SKIP_REASONS, _skip_reason_from_notes
     r = (reason or "").strip().lower()
-    if r in SKIP_REASONS or _skip_reason_from_notes(notes) in SKIP_REASONS:
+    if r in SKIP_REASONS or skip_reason_from_notes(notes) in SKIP_REASONS:
         return ""
     return (
         f"REJECTED: `skipped` on '{inj}' needs a canonical operational reason — it records an "
@@ -674,6 +694,16 @@ def llm_needs_reproduction(artifact_id: str, status: str, cell: dict | None) -> 
     if cell.get("injection_type", "") not in _tax.LLM_REDTEAM_TYPES:
         return False
     return not _evidence.reproduced(artifact_id)
+
+
+def reproduction_warning(cell: dict) -> str:
+    return (
+        f"NEEDS REPRODUCTION: cell {cell.get('id','?')} "
+        f"({cell.get('injection_type','')}) is marked vulnerable off a single attempt "
+        f"(n=1). LLM output is non-deterministic — re-run with reproduce_n>=5 "
+        f"(redteam feedback_attack/indirect_attack) and attach the k/N artifact to "
+        f"confirm the rate, or downgrade. Tagged needs_reproduction."
+    )
 
 
 def _blocking_codes(inj_type: str) -> tuple[int, ...]:

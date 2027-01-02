@@ -180,13 +180,7 @@ async def _autolink_finding_to_cell(finding_id: str, title: str, description: st
             notes=f"Auto-linked from finding: {title[:80]}",
             finding_id=finding_id, artifact_id=artifact_id,
         )
-        # update_cell returns True, False, a REJECTED string, a PERSISTENCE FAULT string
-        # (write did not land), or a non-fatal warning string (write landed). Only the
-        # first and the last are a successful link.
-        updated = res is True or (
-            isinstance(res, str)
-            and not res.startswith(("REJECTED", "PERSISTENCE FAULT")))
-        return cell["id"] if updated else None
+        return cell["id"] if res.applied else None
     except Exception:
         return None
 
